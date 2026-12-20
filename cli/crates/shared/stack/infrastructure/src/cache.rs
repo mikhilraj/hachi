@@ -338,17 +338,19 @@ fn hash_dir(
     hasher: &mut Sha256,
     buf: &mut [u8],
 ) -> Result<()> {
+    check_cancelled()?;
     if kind == TreeKind::Published && dir.is_writable()? {
         return Err(writable_entry(dir.path()));
     }
     let mut entries: Vec<(String, bool)> = Vec::new();
-    for raw in dir.entry_names()? {
+    dir.for_each_entry(&mut |raw| {
+        check_cancelled()?;
         let name = utf8_component(&raw, dir.path())?.to_string();
         let rel = join_rel(rel_dir, &name);
         let path = dir.path().join(&name);
         if excluded_from_export(rel_dir, &name) {
             if kind == TreeKind::Working {
-                continue;
+                return Ok(());
             }
             return Err(HachiError::StackTree(format!(
                 "cached stack tree holds '{rel}' ({}), which the export never writes",
@@ -379,7 +381,8 @@ fn hash_dir(
                 )));
             }
         }
-    }
+        Ok(())
+    })?;
     if kind != TreeKind::Working && entries.is_empty() {
         return Err(HachiError::StackTree(format!(
             "cached stack tree holds the empty directory {}, which the export never writes",
@@ -389,6 +392,7 @@ fn hash_dir(
     entries.sort_by(digest_order);
 
     for (name, is_dir) in entries {
+        check_cancelled()?;
         let rel = join_rel(rel_dir, &name);
         let path = dir.path().join(&name);
         if is_dir {
@@ -480,6 +484,7 @@ fn hash_file(
     hasher.update(b"\0");
     let mut remaining = len;
     loop {
+        check_cancelled()?;
         let want = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
         // With nothing left to hash, one more byte means the file grew.
         let probe = if want == 0 { 1 } else { want };
@@ -576,6 +581,7 @@ pub(crate) fn ensure_cached_with(pin: &HachiPin, access: CacheAccess) -> Result<
     let mut legacy_digest: Option<String> = None;
     let mut fetched = false;
     for _ in 0..MAX_OPEN_ATTEMPTS {
+        check_cancelled()?;
         // Offline, a key with neither an entry nor a lock file is a plain miss, found without
         // taking a lock: no fetch of it is under way (a fetch creates its lock file first), and
         // the shared lock would leave a lock file behind for every version looked up but never
@@ -614,6 +620,7 @@ pub(crate) fn ensure_cached_with(pin: &HachiPin, access: CacheAccess) -> Result<
             });
         }
 
+        check_cancelled()?;
         fs::create_dir_all(&base).map_err(|e| HachiError::io(&base, e))?;
         let _exclusive = acquire_os_lock(&base, &key)?;
         // A concurrent process may have published the entry while this one waited for the lock.
@@ -942,6 +949,9 @@ fn load_existing(entry: &EntryPaths, pin: &HachiPin, offline: bool) -> Result<Lo
     };
     let actual = match tree_sha256_of(&stack, TreeKind::Published) {
         Ok(sha) => sha,
+        // Cancellation says nothing about the tree's integrity. Even online,
+        // never translate it into a cache miss that triggers a replacement.
+        Err(HachiError::Cancelled) => return Err(HachiError::Cancelled),
         Err(err) => return refuse(err),
     };
     if actual != meta.sha256 {
@@ -3311,6 +3321,54 @@ mod tests {
             "{err}"
         );
         remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn cancelling_a_tree_walk_never_requests_a_cache_rebuild() {
+        use std::sync::atomic::AtomicBool;
+
+        let base = scratch("cancel-hash");
+        let entry = EntryPaths::new(&base, "v0.10.0-0123456789abcdef");
+        let path = entry.stack_dir.join("_cross_target/a.toml");
+        write(&path, "a = 1\n");
+        set_read_only_recursive(&entry.version_dir).unwrap();
+        let pin = HachiPin {
+            repo: "https://example.invalid/team/hachi.git".into(),
+            version: "v0.10.0".into(),
+            sha256: Some(exported_tree_sha256(&entry.stack_dir).unwrap()),
+        };
+        let meta = CacheMeta {
+            repo: pin.repo.clone(),
+            version: pin.version.clone(),
+            resolved_commit: "c".repeat(40),
+            sha256: pin.sha256.clone().unwrap(),
+            fetched_at_unix: 1,
+            export_format: EXPORT_FORMAT,
+            legacy_sha256: None,
+        };
+        write(&entry.meta_path, &serde_json::to_string(&meta).unwrap());
+        make_file_read_only(&entry.meta_dir, &entry.meta_name).unwrap();
+        {
+            let _scope = CancelScope::enter(Arc::new(AtomicBool::new(true)));
+            for offline in [false, true] {
+                assert!(matches!(
+                    load_existing(&entry, &pin, offline),
+                    Err(HachiError::Cancelled)
+                ));
+            }
+            // Cancellation also reaches a file that is already open.
+            let file = File::open(&path).unwrap();
+            let len = file.metadata().unwrap().len();
+            assert!(matches!(
+                hash_file(&mut Sha256::new(), "a.toml", file, len, &path, &mut [0; 4]),
+                Err(HachiError::Cancelled)
+            ));
+        }
+        assert!(matches!(
+            load_existing(&entry, &pin, true),
+            Ok(Lookup::Verified { .. })
+        ));
+        remove_read_only_tree(&base).unwrap();
     }
 
     #[test]
