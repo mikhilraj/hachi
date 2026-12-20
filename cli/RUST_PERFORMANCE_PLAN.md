@@ -75,3 +75,21 @@ A second comparison used the same archive of `2468932c` for both release binarie
 The optimized worker reuses one buffer to walk TOML paths and skips expensive searches when a required literal is absent. It stores compact token positions for snippets shorter than 65,535 bytes and uses native-width positions for larger inputs. Two exploratory probes showed higher CPU use during declaration resolution with compact positions. Faster extraction and configuration checks offset this cost across each full run.
 
 All 60 pairs had identical stdout, stderr and exit status. The alternate application and failing cases also matched. A separate supervised CLI check with only Git on the executable search path compared the integrated change on `1d3959f8` and the final script-era archive `56b5e3b3`. The full, onboarding and binding reports matched their respective baselines. Module, boundary and identity checks passed on both archives.
+
+## Scoped MCP search
+
+Full Unicode case folding now uses the standard ASCII lowercase operation for ASCII text and for ASCII characters inside mixed text. A direct comparison covered every Unicode scalar individually and all of them concatenated. The change leaves the graph, ranking and cache keys unchanged.
+
+The reference was `1d3959f8`. Both release binaries used a disposable offline consumer with two active targets, an inactive target, 90 rules and 90 templates per active target, and 22 applicable cross-target rules. Half the active rule documents included mixed scripts. Twenty alternating pairs per workload produced 280 server launches and 1,680 byte-matched responses. Fresh timings include the handshake. Repeated timings start at the request write and end at the last response byte.
+
+| Operation | Samples per build | Median wall time | p95 wall time |
+|---|---:|---:|---:|
+| Fresh search, one target | 20 | 26.34 → 18.11 ms | 38.24 → 24.19 ms |
+| Fresh search, both active targets | 20 | 53.59 → 34.28 ms | 74.15 → 47.84 ms |
+| Repeated search, one target | 80 | 20.63 → 13.39 ms | 31.62 → 17.70 ms |
+| Repeated search, mixed scripts | 80 | 20.55 → 13.40 ms | 32.62 → 17.20 ms |
+| Repeated search, both active targets | 80 | 44.92 → 29.93 ms | 72.00 → 38.71 ms |
+| First task pack in a mixed session | 20 | 89.20 → 96.64 ms | 116.82 → 117.68 ms |
+| Warm task pack | 60 | 3.05 → 3.05 ms | 4.71 → 4.71 ms |
+
+Across 36 requests in one process, median server CPU fell from 648 to 502 ms and median peak RSS rose from 19.02 to 19.13 MiB. The gain was concentrated in search. Rule detail and unfiltered listing were slightly slower. Same-length edits, additions, removals, renames, scope changes and local overrides still invalidated the affected results.

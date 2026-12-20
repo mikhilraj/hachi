@@ -321,6 +321,11 @@ const EXPANSIONS: [(char, &str); 104] = [
 
 /// Append the full case folding of `c` to `out`.
 fn fold_char_into(c: char, out: &mut String) {
+    // The only full folds in ASCII are A-Z, including in mixed-script text.
+    if c.is_ascii() {
+        out.push(c.to_ascii_lowercase());
+        return;
+    }
     if let Ok(found) = EXPANSIONS.binary_search_by_key(&c, |&(from, _)| from) {
         out.push_str(EXPANSIONS[found].1);
         return;
@@ -341,6 +346,9 @@ fn fold_char_into(c: char, out: &mut String) {
 /// The full case folding of `text`: two strings that differ only in letter case, in any script,
 /// fold to the same string (`Straße`, `STRASSE` and `straẞe` all fold to `strasse`).
 pub fn case_fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut folded = String::with_capacity(text.len());
     for c in text.chars() {
         fold_char_into(c, &mut folded);
@@ -389,6 +397,18 @@ mod tests {
         assert_eq!(
             digest,
             "65e9c44c11ea632c34929832a6313df093918f1615445194a6e7332b22a83831"
+        );
+    }
+
+    #[test]
+    fn ascii_folds_identically_inside_unicode_text() {
+        let ascii: String = (0..=127u8).map(char::from).collect();
+        let expected = ascii.to_ascii_lowercase();
+        assert_eq!(case_fold(""), "");
+        assert_eq!(case_fold(&ascii), expected);
+        assert_eq!(
+            case_fold(&format!("Straße{ascii}İΣ🦀{ascii}ﬀ")),
+            format!("strasse{expected}i\u{307}σ🦀{expected}ff")
         );
     }
 
