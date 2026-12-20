@@ -1082,7 +1082,7 @@ pub fn cmd_fetch(
 
     let sha = match &resolved.sha256 {
         Some(existing) => existing.clone(),
-        None => working_tree_sha256(&resolved.stack_dir)?,
+        None => working_tree_sha256(resolved.stack_dir())?,
     };
 
     let output = if print_sha256 {

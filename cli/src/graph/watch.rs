@@ -46,33 +46,24 @@ pub(super) struct Watch {
 impl Watch {
     pub(super) fn new(resolved: &ResolvedStack) -> Result<Self> {
         let mut watch = Self {
-            stack: resolved.stack_dir.identity()?,
-            app: resolved
-                .app_dir
-                .as_ref()
-                .map(|d| d.identity())
-                .transpose()?,
+            stack: resolved.stack_dir().identity()?,
+            app: resolved.app_dir().map(|d| d.identity()).transpose()?,
             directories: BTreeSet::new(),
             stats: Vec::new(),
             has_neutral_lock: resolved.repo_root.join("contracts.lock.json").is_file(),
             #[cfg(target_os = "macos")]
             events: darwin::Events::new(),
         };
-        watch.track_dir(&resolved.stack_dir)?;
-        if let Some(app) = &resolved.app_dir {
+        watch.track_dir(resolved.stack_dir())?;
+        if let Some(app) = resolved.app_dir() {
             watch.track_dir(app)?;
         }
         Ok(watch)
     }
 
     pub(super) fn current(&self, resolved: &ResolvedStack) -> Result<bool> {
-        if self.stack != resolved.stack_dir.identity()?
-            || self.app
-                != resolved
-                    .app_dir
-                    .as_ref()
-                    .map(|d| d.identity())
-                    .transpose()?
+        if self.stack != resolved.stack_dir().identity()?
+            || self.app != resolved.app_dir().map(|d| d.identity()).transpose()?
         {
             return Ok(false);
         }

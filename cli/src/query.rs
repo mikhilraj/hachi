@@ -817,7 +817,6 @@ fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
 /// The worked example is a consumer directory within a stack checkout. Open both
 /// from the same handle, without following links below the checkout.
 fn library_example(path: &Path) -> Result<Option<ResolvedStack>> {
-    use std::sync::Arc;
     let Some(example_name) = path.file_name().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
@@ -854,19 +853,12 @@ fn library_example(path: &Path) -> Result<Option<ResolvedStack>> {
     {
         return Ok(None);
     }
-    Ok(Some(ResolvedStack {
-        repo_root: app.path().to_owned(),
-        app_root: app.path().to_owned(),
-        stack_root,
-        mode: ResolutionMode::LocalOverride,
-        version: crate::pin::stack_version_in_dir(&stack).unwrap_or_else(|| "local".to_owned()),
-        repo_url: None,
-        sha256: None,
-        cache_version_dir: None,
-        cache_lease: None,
-        app_dir: Some(Arc::new(app)),
-        stack_dir: Arc::new(stack),
-    }))
+    Ok(Some(ResolvedStack::from_local(
+        app.path().to_owned(),
+        app.path().to_owned(),
+        Some(app),
+        stack,
+    )))
 }
 
 fn query_context(resolved: ResolvedStack) -> Result<QueryContext> {
@@ -874,9 +866,9 @@ fn query_context(resolved: ResolvedStack) -> Result<QueryContext> {
     // `stack/` directory its digest was verified on (while the resolution keeps the entry's shared
     // lock), and the config directory the pin was read through.
     let stack = QueryRoot {
-        dir: resolved.stack_dir.try_clone()?,
+        dir: resolved.stack_dir().try_clone()?,
     };
-    let app = match &resolved.app_dir {
+    let app = match resolved.app_dir() {
         Some(app) => Some(QueryRoot {
             dir: app.try_clone()?,
         }),

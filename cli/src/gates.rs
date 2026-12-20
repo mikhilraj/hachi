@@ -41,7 +41,7 @@ impl SealedScript {
         check_cancelled()?;
         let shown = resolved.stack_root.join(folder).join(name);
         let missing = || HachiError::NotFound(format!("missing {name} at {}", shown.display()));
-        let parent = resolved.stack_dir.open_dir(folder)?.ok_or_else(missing)?;
+        let parent = resolved.stack_dir().open_dir(folder)?.ok_or_else(missing)?;
         let (file, len) = parent.open_file(name)?.ok_or_else(missing)?;
         let too_large = || {
             HachiError::InvalidManifest(format!(
@@ -554,25 +554,21 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
-        let root = std::env::temp_dir().join(format!("hachi-gate-seal-{}", std::process::id()));
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("resolve the temporary directory")
+            .join(format!("hachi-gate-seal-{}", std::process::id()));
         let stack = root.join("stack");
         let script = stack.join("scripts/check_config.py");
         fs::create_dir_all(script.parent().expect("parent")).expect("mkdir");
         let checked = b"print('checked')  # accepts --stack-root\n";
         fs::write(&script, checked).expect("write");
-        let resolved = ResolvedStack {
-            repo_root: root.clone(),
-            app_root: root.join(".code-generation-config"),
-            stack_root: stack.clone(),
-            mode: ResolutionMode::LocalOverride,
-            version: "local".to_string(),
-            repo_url: None,
-            sha256: None,
-            cache_version_dir: None,
-            cache_lease: None,
-            app_dir: None,
-            stack_dir: Arc::new(crate::dir::Dir::open(&stack).expect("open the stack")),
-        };
+        let resolved = ResolvedStack::from_local(
+            root.clone(),
+            root.join(".code-generation-config"),
+            None,
+            crate::dir::Dir::open(&stack).expect("open the stack"),
+        );
         {
             let _scope = CancelScope::enter(Arc::new(AtomicBool::new(true)));
             assert!(matches!(
