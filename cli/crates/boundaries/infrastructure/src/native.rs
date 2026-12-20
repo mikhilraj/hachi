@@ -6,19 +6,13 @@ mod resolve;
 
 use boundaries_domain::{Finding, native};
 use resolve::{Headers, normalize};
-use shared_serialization_infrastructure::toml::Table;
-use std::collections::{BTreeMap, BTreeSet};
-
-const CONTRACTS: &str = ".hachi/contracts.toml";
-const LEGACY: &str = ".code-generation-config/contracts.toml";
+use std::collections::BTreeSet;
 
 pub fn is_input(path: &str) -> bool {
-    matches!(path, CONTRACTS | LEGACY)
-        || matches!(
-            path.rsplit_once('.'),
-            Some((_, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp"))
-        )
-        || (path.starts_with("cpp-") && path.ends_with(".hh"))
+    matches!(
+        path.rsplit_once('.'),
+        Some((_, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp"))
+    ) || (path.starts_with("cpp-") && path.ends_with(".hh"))
         || (path.ends_with("/CMakeLists.txt")
             && path
                 .split_once('/')
@@ -41,27 +35,15 @@ pub fn local_includes(path: &str, source: &str, tracked: &BTreeSet<String>) -> B
 
 pub fn check<'a, 'r>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    artifact: bool,
     tracked: &BTreeSet<String>,
     root: &str,
     target_for_path: impl Fn(&str) -> Option<&'r str>,
     edge_allowed: impl Fn(&str, &str) -> bool,
 ) -> Vec<(&'a str, Finding)> {
-    let files: BTreeMap<_, _> = files
-        .into_iter()
-        .filter(|(path, _)| is_input(path))
-        .collect();
-    let artifact = tracked.contains("contracts.lock.json")
-        || files
-            .get(CONTRACTS)
-            .or_else(|| files.get(LEGACY))
-            .and_then(|s| s.parse::<Table>().ok())
-            .is_some_and(|doc| doc.get("mode").and_then(|m| m.as_str()) == Some("artifact"));
     let headers = Headers::index(tracked, &target_for_path);
     let mut findings = Vec::new();
-    for (path, source) in files {
-        if matches!(path, CONTRACTS | LEGACY) {
-            continue;
-        }
+    for (path, source) in files.into_iter().filter(|(path, _)| is_input(path)) {
         let src = target_for_path(path).unwrap_or("");
         if path.ends_with("/CMakeLists.txt") {
             findings.extend(cmake::check(src, source).into_iter().map(|f| (path, f)));

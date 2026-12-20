@@ -1,4 +1,5 @@
 use super::*;
+use crate::inspect::{CONTRACTS, LEGACY, artifact_mode};
 
 fn owner(path: &str) -> Option<&'static str> {
     match path.split('/').next()? {
@@ -17,9 +18,18 @@ fn owner(path: &str) -> Option<&'static str> {
 
 fn scan<'a>(files: &[(&'a str, &'a str)]) -> Vec<(&'a str, Finding)> {
     let tracked = files.iter().map(|(path, _)| path.to_string()).collect();
-    check(files.iter().copied(), &tracked, "/repo", owner, |_, _| {
-        false
-    })
+    let docs = files
+        .iter()
+        .map(|(p, s)| (p.to_string(), s.to_string()))
+        .collect();
+    check(
+        files.iter().copied(),
+        artifact_mode(&tracked, &docs).unwrap(),
+        &tracked,
+        "/repo",
+        owner,
+        |_, _| false,
+    )
 }
 
 #[test]
