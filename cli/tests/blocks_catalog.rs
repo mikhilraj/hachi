@@ -2872,7 +2872,7 @@ fn discovery_scaling_hard_4kib_cap_folded_exclusions_cursor_and_ambiguity_at_6_1
         v_inst["excluded_by_reason"]["metadata_only"]
             .as_u64()
             .unwrap()
-            >= 4
+            >= 3
     );
 
     // 2. Synthetic 100-entry and 1,000-entry catalogs with JSON-escaping-heavy text + duplicate-id warning.
@@ -4054,7 +4054,7 @@ fn stack_catalog_index_and_rust_clock_manifest_integrity_is_verified() {
         "stack catalog rust-identity search failed:\n{out_ids}\n{err_ids}"
     );
     let id_search: Value = serde_json::from_str(&out_ids).unwrap();
-    assert_eq!(id_search["matched"], 1);
+    assert!(id_search["matched"].as_u64().unwrap() >= 1);
     assert_eq!(id_search["hits"][0]["id"], "rust-identity");
     assert_eq!(id_search["hits"][0]["availability"], "installable");
 
@@ -4072,6 +4072,43 @@ fn stack_catalog_index_and_rust_clock_manifest_integrity_is_verified() {
     assert!(id_show["distribution_file_count"].as_u64().unwrap() >= 30);
     assert_eq!(id_show["reference"]["package_name"], "hachi-identity");
     assert_eq!(id_show["reuse_kernel_port"], true);
+
+    // Verify `rust-observability` (Wave-1 #2) is installable with verified template/distribution digests.
+    let (ok_obs, out_obs, err_obs) = run_hachi(
+        &consumer,
+        &[
+            "blocks",
+            "search",
+            "tracing",
+            "--installable-only",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_obs,
+        "stack catalog rust-observability search failed:\n{out_obs}\n{err_obs}"
+    );
+    let obs_search: Value = serde_json::from_str(&out_obs).unwrap();
+    assert!(obs_search["matched"].as_u64().unwrap() >= 1);
+    assert_eq!(obs_search["hits"][0]["id"], "rust-observability");
+    assert_eq!(obs_search["hits"][0]["availability"], "installable");
+
+    let (ok_obsh, out_obsh, err_obsh) = run_hachi(
+        &consumer,
+        &["blocks", "show", "rust-observability", "--format", "json"],
+    );
+    assert!(
+        ok_obsh,
+        "stack catalog rust-observability show failed:\n{out_obsh}\n{err_obsh}"
+    );
+    let obs_show: Value = serde_json::from_str(&out_obsh).unwrap();
+    assert_eq!(obs_show["id"], "rust-observability");
+    assert_eq!(obs_show["template_file_count"], 3);
+    assert!(obs_show["distribution_file_count"].as_u64().unwrap() >= 45);
+    assert_eq!(obs_show["reference"]["package_name"], "hachi-observability");
+    assert_eq!(obs_show["reference"]["optional_features"], json!(["json"]));
+    assert_eq!(obs_show["reuse_kernel_port"], false);
 }
 
 #[test]
@@ -10376,4 +10413,3562 @@ pub use ports::*;
         !ok_bl,
         "overlapping wildcards resolving to two distinct local structs MUST fail:\n{out_bl}"
     );
+}
+
+#[test]
+fn rust_observability_all_targets_default_json_and_tracing_owner_conflict() {
+    let tmp = TempDir::new("observability-all-targets");
+    let dist_repo = tmp.path().join("dist-hachi-observability");
+    fs::create_dir_all(&dist_repo).unwrap();
+    run_git(&dist_repo, &["init", "-q", "-b", "main"]);
+    run_git(&dist_repo, &["config", "user.name", "Rusty"]);
+    run_git(
+        &dist_repo,
+        &[
+            "config",
+            "user.email",
+            "5301274+mikhilraj@users.noreply.github.com",
+        ],
+    );
+
+    // Self-contained zero-network offline `hachi-observability` fixture matching the real API
+    // surface (including opt-in `json` feature), paired with the REAL bundled
+    // `catalog/templates/rust-observability/*` templates!
+    let domain_lib = r#"//! Purpose: Exposes pure zero-dependency observability domain contracts for structured
+//! telemetry across backend, SDK, and runtime targets without leaking external tracing crates.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Title: Observability Domain Root Module
+
+Module Description: Declares the pure domain observability errors, interfaces, and models
+submodules exposing TelemetryPort, TelemetryEvent, SpanContext, TelemetryLevel,
+TelemetryLimits, CorrelationId, AttributeValue, TelemetryAttribute, and ObservabilityError
+with zero external dependencies across backend, SDK, and runtime targets cleanly.
+
+Purpose: Declares the domain observability errors, interfaces, and models submodules
+containing the inward Hexagonal TelemetryPort trait, domain errors, and bounded value
+objects implemented by concrete infrastructure tracing, recording, and no-op adapters while
+keeping domain and application layers decoupled from third-party tracing crates across
+backend, SDK, and runtime workspaces.
+
+Architecture Layer: Domain layer (shared observability capability).
+
+Bounded Context: Shared portable structured telemetry and span correlation context.
+
+Domain Responsibility: Defines the pure inward port and bounded value objects through which
+domain and application logic emits redacted structured events without importing tracing.
+
+Business Rules:
+- Structured telemetry events and spans must stay strictly within configured TelemetryLimits.
+- Domain and application crates must never depend directly on tracing or tracing-subscriber.
+
+Cross-Cutting Usage: Consumed by domain services, application handlers, and owning
+infrastructure adapters implementing TelemetryPort across workspace crates.
+
+Key Constants: MAX_ALLOWED_ATTRIBUTES_PER_RECORD and bounded byte ceilings live in limits.
+
+Usage Guidelines:
+- Inject &dyn TelemetryPort, Arc<dyn TelemetryPort>, or generic TelemetryPort bounds into
+  application services and wire TracingTelemetry, RecordingTelemetry, or NoopTelemetry at
+  the composition root.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod errors;
+
+/*
+Module Title: Observability Domain Interfaces Module
+
+Module Description: Declares the pure domain observability interfaces submodule exposing
+the object-safe Send + Sync TelemetryPort trait implemented by concrete tracing, recording,
+and no-op adapters without exposing third-party tracing crates across backend, SDK, and
+runtime targets cleanly.
+
+Purpose: Declares the domain observability interfaces submodule containing Hachi's inward
+Hexagonal TelemetryPort trait implemented by single-owner infrastructure adapters while
+keeping domain and application layers completely free of tracing dependencies across all
+workspace targets.
+
+Architecture Layer: Domain layer (shared observability interfaces).
+
+Bounded Context: Shared portable structured telemetry and span correlation context.
+
+Domain Responsibility: Defines the pure inward port contract through which domain and
+application code emits bounded redacted events and scopes spans safely.
+
+Business Rules:
+- All structured telemetry emission and span scoping flows strictly through TelemetryPort.
+
+Cross-Cutting Usage: Consumed by domain services, application handlers, and infrastructure adapters.
+
+Key Constants: None declared in interfaces; bounds live in TelemetryLimits.
+
+Usage Guidelines:
+- Inject &dyn TelemetryPort, Arc<dyn TelemetryPort>, or generic TelemetryPort bounds into
+  application services and wire TracingTelemetry, RecordingTelemetry, or NoopTelemetry at
+  the composition root.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod interfaces;
+
+/*
+Module Title: Observability Domain Models Module
+
+Module Description: Declares the pure domain observability models submodule exposing
+TelemetryLevel, TelemetryLimits, CorrelationId, AttributeValue, TelemetryAttribute,
+TelemetryEvent, and SpanContext value objects with zero external crate dependencies across
+backend, SDK, and runtime targets cleanly.
+
+Purpose: Declares the domain observability models submodule containing all pure domain
+observability value objects, safety budgets, and bounded event and span descriptors shared
+cleanly across domain, application, and infrastructure layers with zero external crates.
+
+Architecture Layer: Domain layer (shared observability models).
+
+Bounded Context: Shared portable structured telemetry and span correlation context.
+
+Domain Responsibility: Encapsulates validated severity levels, resource budgets, correlation
+identifiers, redacted attributes, events, and span descriptors.
+
+Business Rules:
+- All identifiers, names, and attributes obey configured byte limits and ASCII hygiene.
+
+Cross-Cutting Usage: Consumed by domain services, TelemetryPort signatures, and infrastructure adapters.
+
+Key Constants: Shipped default limits live on TelemetryLimits::default_limits().
+
+Usage Guidelines:
+- Construct validated CorrelationId, TelemetryEvent, and SpanContext instances through their
+  fallible domain constructors using shipped or custom TelemetryLimits budgets before passing
+  borrowed references into TelemetryPort across backend, SDK, and runtime application
+  handlers cleanly.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod models;
+
+pub use errors::ObservabilityError;
+pub use interfaces::TelemetryPort;
+pub use models::{
+    AttributeValue, CorrelationId, SpanContext, TelemetryAttribute, TelemetryEvent, TelemetryLevel,
+    TelemetryLimits,
+};
+"#;
+
+    let domain_errors_mod = r#"//! Purpose: Exposes pure domain observability errors submodule.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Title: Observability Domain Errors Module
+
+Module Description: Declares the observability_error submodule containing the pure domain
+ObservabilityError enumeration shared across models, interfaces, and infrastructure adapters
+without leaking external tracing or subscriber parser error types across domain boundaries.
+
+Purpose: Declares the observability_error submodule exposing the pure domain ObservabilityError
+enumeration shared across observability domain models, TelemetryPort contracts, and
+infrastructure adapters without coupling business logic to third-party tracing crates.
+
+Architecture Layer: Domain layer (shared observability error catalog).
+
+Bounded Context: Shared portable structured telemetry and span correlation context.
+
+Domain Responsibility: Defines typed domain validation, safety limit, and subscriber
+initialization failure variants deterministically across all Rust workspace targets.
+
+Business Rules Enforced:
+- Reject invalid span names, keys, correlation IDs, limit budgets, and duplicate subscriber init fail-closed.
+
+Error Categories:
+- Validation failures, limit budget errors, filter errors, and subscriber lifecycle failures.
+
+Error Context:
+Returned by fallible observability domain value constructors (CorrelationId, TelemetryEvent,
+SpanContext, TelemetryLimits) and composition-root global or thread-scoped subscriber
+bootstrap helpers whenever input hygiene, limit ceilings, filter parsing, or registration
+invariants fail across backend, SDK, and runtime targets.
+
+Key Errors:
+- ObservabilityError enumerating all seven typed observability failure conditions.
+
+Recovery Patterns:
+- Reject bad config at startup; treat SubscriberAlreadyInitialized idempotently when expected.
+
+Usage Context:
+Re-exported at crate root for domain models, application services, composition-root startup
+bootstrap handlers, and infrastructure facades so callers match concrete failure variants
+deterministically without importing external tracing or tracing-subscriber error types.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod observability_error;
+
+pub use observability_error::ObservabilityError;
+"#;
+
+    let domain_errors_file = r#"//! Purpose: Defines pure domain ObservabilityError enumeration.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Purpose: ObservabilityError enumerates the seven pure domain failure modes for telemetry
+validation, limit configuration, filter directives, and fail-closed global subscriber
+initialization across backend, SDK, and runtime workspaces without allocating heap memory
+or leaking third-party tracing or tracing-subscriber error types across Hexagonal domain
+boundaries so callers classify, log, and recover from observability configuration, input
+validation, filter syntax rejection, and duplicate global subscriber registration failures
+deterministically across every workspace crate, composition root, integration test harness,
+and target architecture cleanly without panicking or losing diagnostic fidelity.
+
+Error Categories:
+- Validation, limit budget, filter syntax, and subscriber lifecycle failures.
+
+Business Implications:
+- Rejects malformed inputs and duplicate global subscriber bootstrap fail-closed.
+
+Recovery Guidance:
+- Reject invalid configuration at startup; handle SubscriberAlreadyInitialized idempotently.
+
+Usage Context:
+Returned by fallible telemetry constructors and global/scoped subscriber bootstrap helpers.
+
+Variants:
+- InvalidSpanName: rejected empty, oversized, or control-character span or event target name.
+- InvalidAttributeKey: rejected empty, oversized, or disallowed structured attribute key.
+- InvalidCorrelationId: rejected empty, whitespace, or control-character correlation identifier.
+- InvalidLimitConfig: rejected zero or out-of-range TelemetryLimits configuration.
+- InvalidFilterDirective: rejected oversized, control-character, or malformed filter directive.
+- SubscriberAlreadyInitialized: global tracing subscriber was already registered in this process.
+- SubscriberInitFailed: underlying global tracing subscriber installation failed.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - Copy enum with no lifetime parameters.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservabilityError {
+    InvalidSpanName,
+    InvalidAttributeKey,
+    InvalidCorrelationId,
+    InvalidLimitConfig,
+    InvalidFilterDirective,
+    SubscriberAlreadyInitialized,
+    SubscriberInitFailed,
+}
+"#;
+
+    let domain_models_mod = r#"//! Purpose: Exposes pure domain observability value objects submodule.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Title: Observability Domain Models Module
+
+Module Description: Declares the telemetry_models submodule exposing TelemetryLevel,
+TelemetryLimits, CorrelationId, AttributeValue, TelemetryAttribute, TelemetryEvent, and
+SpanContext value objects with zero external crate dependencies across backend, SDK, and
+runtime workspaces so domain and application callers build bounded, redacted structured
+telemetry records cleanly without ever importing third-party tracing libraries directly.
+
+Purpose: Declares the telemetry_models submodule containing all pure domain observability
+value objects, safety limits, and bounded event and span models shared cleanly across
+domain, application, and infrastructure crates without depending on third-party tracing
+libraries.
+
+Architecture Layer: Domain layer (shared observability models).
+
+Bounded Context: Shared portable structured telemetry and span correlation context.
+
+Domain Responsibility: Encapsulates validated severity levels, bounded resource budgets,
+correlation IDs, redacted attributes, events, and spans with strict invariants.
+
+Business Rules:
+- All identifiers and attributes obey configured byte ceilings and printable ASCII hygiene.
+
+Key Aggregates:
+- TelemetryLimits, CorrelationId, TelemetryAttribute, TelemetryEvent, and SpanContext value objects.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod telemetry_models;
+
+pub use telemetry_models::{
+    AttributeValue, CorrelationId, SpanContext, TelemetryAttribute, TelemetryEvent, TelemetryLevel,
+    TelemetryLimits,
+};
+"#;
+
+    let domain_interfaces_mod = r#"//! Purpose: Groups inward Hexagonal domain observability port traits inside interfaces.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Purpose: Declares and re-exports the telemetry_port submodule containing Hachi's
+canonical inward Hexagonal TelemetryPort trait so backend, SDK, and runtime workspaces
+decouple structured logging, event emission, and correlated span scoping completely from
+external tracing and tracing-subscriber crates while preserving automatic sensitive-key
+redaction, bounded memory caps, and deterministic testing across every architectural layer
+and deployment profile cleanly.
+
+Purpose: Declares the telemetry_port submodule exporting the inward Hexagonal TelemetryPort
+trait implemented by single-owner observability infrastructure adapters without leaking
+external tracing dependencies across backend, SDK, and runtime workspace layers.
+
+Contract Philosophy: Global tracing subscribers and log sinks are impure infrastructure
+concerns that break test determinism when called directly inside business logic. Modeling
+observability strictly behind an object-safe Send + Sync TelemetryPort keeps domain crates
+zero-dependency and enables deterministic RecordingTelemetry and NoopTelemetry test doubles.
+
+Design Principles:
+- Keep TelemetryPort minimal and object-safe with three focused operations (is_enabled, emit,
+  and synchronous closure-scoped with_span) so callers never handle non-Send span guards.
+- Enforce Send + Sync supertraits so shared telemetry handles compose cleanly across concurrent
+  async tasks and multi-threaded worker pools.
+- Keep zero external crate dependencies on the trait definition and all parameter models.
+
+Key Contracts:
+- TelemetryPort: inward Hexagonal trait emitting bounded events and scoping spans safely.
+
+Implementation Location: Implemented strictly inside the owning shared observability
+infrastructure crate via TracingTelemetry, RecordingTelemetry, and NoopTelemetry.
+
+Related Modules:
+- Crate root lib.rs: re-exports TelemetryPort and supporting domain value objects for all callers.
+- Owning infrastructure facade: implements TelemetryPort over pinned hachi-observability.
+
+Usage Patterns:
+- Accept &dyn TelemetryPort, Arc<dyn TelemetryPort>, or generic TelemetryPort bounds inside
+  domain services and application handlers so production composition roots inject
+  TracingTelemetry wired to a global subscriber, while unit and integration tests inject
+  RecordingTelemetry or NoopTelemetry cleanly without mutating global subscriber state or
+  coupling business logic to tracing.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod telemetry_port;
+
+pub use telemetry_port::TelemetryPort;
+"#;
+
+    let domain_models_file = r#"//! Purpose: Defines minimal zero-dep observability domain value objects matching the
+//! exact public surface consumed by catalog/templates/rust-observability/ref_facade.rs.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+use crate::ObservabilityError;
+
+/*
+Purpose: TelemetryLevel defines the five ordered pure domain severity levels Trace, Debug,
+Info, Warn, and Error used by TelemetryPort implementations, structured telemetry events,
+scoped spans, and subscriber configuration builders across backend, SDK, and runtime
+workspaces without exposing external tracing::Level types across domain layer boundaries
+so severity threshold checks, minimum-level filtering, canonical lowercase ASCII
+formatting, and case-insensitive directive parsing remain deterministic, total, compile-time
+exhaustive, and completely allocation-free across every workspace crate, composition root,
+service bootstrap routine, and unit or integration testing harness across all supported
+Rust workspace targets cleanly.
+
+Implements:
+Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, and PartialOrd.
+
+Entries:
+- Trace, Debug, Info, Warn, Error ordered from most verbose to highest severity.
+
+Entry Data:
+All five TelemetryLevel variants are zero-sized unit enum variants carrying no associated
+payload fields, strings, or heap buffers, so severity values occupy a single discriminant
+byte and copy freely in CPU registers across every workspace layer without allocations.
+
+Variants:
+- Trace, Debug, Info, Warn, Error.
+
+Variant Data:
+Unit variants with zero heap allocations.
+
+Business Rules:
+- Ordering satisfies Trace < Debug < Info < Warn < Error.
+
+State Transitions:
+TelemetryLevel is an immutable Copy value enumeration representing an event or span severity
+classification at construction time with zero mutable internal state and no runtime
+state-machine transitions; callers select higher or lower thresholds solely by constructing
+distinct values or comparing existing levels via total Ord ordering across adapters.
+
+Default Behavior:
+Defaults explicitly to TelemetryLevel::Info via #[default], providing balanced operational
+visibility across production services and test harnesses without verbose debug noise or
+silencing normal lifecycle events.
+
+Serialization:
+Infrastructure adapters serialize TelemetryLevel deterministically to canonical lowercase
+ASCII strings ("trace", "debug", "info", "warn", "error") for structured logs, JSON fields,
+and EnvFilter directives without depending on serde or third-party tracing::Level formatting
+across domain crate boundaries in any backend, SDK, or runtime workspace.
+
+Pattern Matching:
+Callers and single-owner infrastructure adapters match exhaustively across all five closed
+TelemetryLevel variants (Trace, Debug, Info, Warn, Error) with zero wildcard catch-all arms
+so any future severity change fails at compile time rather than silently misclassifying
+structured telemetry records.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - Copy enum with no lifetime parameters.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TelemetryLevel {
+    Trace,
+    Debug,
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+/*
+Purpose: AttributeValue represents the typed, bounded, control-character-sanitized, or
+automatically sensitive-redacted value attached to a structured telemetry attribute inside
+TelemetryEvent or SpanContext across backend, SDK, and runtime workspaces without retaining
+raw secret strings or unbounded text payloads inside telemetry records, preserving
+deterministic zero-surprise formatting across text strings, signed 64-bit integers, unsigned
+64-bit integers, boolean flags, and explicitly redacted sensitive fields across every
+infrastructure tracing bridge, in-memory ring recorder, and single-owner facade converter
+without leaking third-party tracing field types or exposing unredacted credentials to any
+downstream log collector or test capture.
+
+Implements:
+Clone, Debug, Eq, and PartialEq.
+
+Entries:
+- Text(String), Int(i64), Uint(u64), Bool(bool), and Redacted.
+
+Entry Data:
+Text holds a bounded sanitized UTF-8 String; Int holds i64; Uint holds u64; Bool holds bool;
+Redacted is a zero-sized unit variant retaining zero raw secret bytes anywhere in memory.
+
+Variants:
+- Text, Int, Uint, Bool, Redacted.
+
+Variant Data:
+Bounded scalar or String payloads with Redacted carrying no secret bytes.
+
+Business Rules:
+- Sensitive keys always store AttributeValue::Redacted with zero raw secret retention.
+
+State Transitions:
+AttributeValue is an immutable domain value object constructed once during attribute
+validation and redaction with zero runtime state transitions; sensitive keys transition
+irreversibly to AttributeValue::Redacted prior to storage so original secret payloads can
+never be recovered, mutated, or logged by downstream infrastructure adapters.
+
+Default Behavior:
+AttributeValue intentionally implements no Default variant so domain callers must choose an
+explicit typed scalar or sanitized text representation (or automatic Redacted replacement)
+at construction rather than emitting ambiguous empty placeholder attributes.
+
+Serialization:
+Infrastructure formatters serialize Text as bounded sanitized UTF-8 without control bytes,
+Int and Uint as base-10 decimal numerals, Bool as lowercase "true"/"false", and Redacted
+unconditionally as the static "[REDACTED]" placeholder across both plain text and opt-in JSON
+structured log sinks.
+
+Pattern Matching:
+Single-owner infrastructure adapters and facade converters match exhaustively across all five
+AttributeValue variants (Text, Int, Uint, Bool, Redacted) without catch-all arms, routing
+Redacted entries strictly to safe placeholder or empty-input redaction paths so secrets never
+leak into external tracing sinks.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - owns any String payload directly.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AttributeValue {
+    Text(String),
+    Int(i64),
+    Uint(u64),
+    Bool(bool),
+    Redacted,
+}
+
+/*
+Purpose: TelemetryLimits encapsulates the nine validated per-instance resource budgets
+governing structured attribute counts, attribute key byte lengths, text value byte lengths,
+structured event message byte lengths, span and target name byte lengths, active
+per-thread span nesting depth, correlation ID byte lengths, in-memory recording ring
+capacities, and subscriber filter directive byte limits across backend, SDK, and runtime
+workspaces so structured observability stays strictly bounded in heap memory and worker
+stack depth under both normal traffic and adversarial telemetry floods without depending on
+any third-party crates.
+
+Aggregate Boundaries:
+Standalone Copy value object passed by value into telemetry constructors, adapters, and
+subscriber builders across domain and infrastructure layers without managing external
+handles, locks, or persistent storage resources of any kind.
+
+Business Rules:
+- Every field is strictly positive and bounded by hard domain safety ceilings.
+
+Invariants:
+- default_limits() returns documented positive ceilings valid for all adapters.
+
+Implements:
+Clone, Copy, Debug, Default, Eq, and PartialEq.
+
+Fields:
+- max_attributes_per_record (usize): cap on attributes per event or span.
+- max_key_bytes (usize): cap on attribute key length in bytes.
+- max_value_bytes (usize): cap on UTF-8 text attribute value length in bytes.
+- max_message_bytes (usize): cap on UTF-8 event message length in bytes.
+- max_span_name_bytes (usize): cap on span or target name length in bytes.
+- max_span_depth (usize): cap on active nested spans per OS thread.
+- max_correlation_id_bytes (usize): cap on correlation ID length in bytes.
+- max_recorded_events (usize): FIFO ring-buffer cap for recording adapters.
+- max_filter_bytes (usize): cap on subscriber EnvFilter directive length in bytes.
+
+Methods:
+- default_limits() and const getters for all nine validated usize limit fields.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - Copy value struct with no lifetime parameters.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TelemetryLimits {
+    max_attributes_per_record: usize,
+    max_key_bytes: usize,
+    max_value_bytes: usize,
+    max_message_bytes: usize,
+    max_span_name_bytes: usize,
+    max_span_depth: usize,
+    max_correlation_id_bytes: usize,
+    max_recorded_events: usize,
+    max_filter_bytes: usize,
+}
+
+impl Default for TelemetryLimits {
+    /*
+    Purpose: Returns the shipped default TelemetryLimits budget via default_limits() so
+    composition roots, domain constructors, and test harnesses construct valid bounded
+    observability safety budgets consistently across backend, SDK, and runtime targets
+    without repeating magic numeric constants or failing range checks at initialization.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Delegates directly to Self::default_limits().
+
+    Validation Steps:
+    1. Return shipped positive constants guaranteed within hard ceilings.
+
+    Business Rules Applied:
+    - Shipped defaults always satisfy all nine safety bounds.
+
+    Business Impact:
+    Ensures deterministic bounded memory and stack safety by default across every workspace.
+
+    Domain Errors:
+    None - infallible default constructor returns Self directly.
+
+    Parameters:
+    None - takes no explicit arguments.
+
+    Returns:
+    Self populated with shipped positive observability safety limits across all nine fields.
+
+    Side Effects:
+    Pure stack value initialization performing zero heap allocations or external I/O.
+
+    Pre/Post Conditions:
+    - Pre: None required.
+    - Post: Every returned limit is strictly positive and within hard ceilings.
+
+    Performance:
+    O(1) constant-time stack initialization with zero allocations.
+
+    Thread Safety:
+    Pure Copy constructor safely callable concurrently across all threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - returns owned Copy struct.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn default() -> Self {
+        Self::default_limits()
+    }
+}
+
+impl TelemetryLimits {
+    /*
+    Purpose: Constructs the documented shipped default TelemetryLimits budget as a const
+    value with positive attribute, key, value, message, span name, nesting depth,
+    correlation ID, recording ring, and filter directive limits so static composition-root
+    configurations initialize bounded observability settings with zero runtime overhead
+    across backend, SDK, and runtime targets.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Initializes all nine fields with shipped positive default constants.
+
+    Validation Steps:
+    1. Populate every limit field with compile-time valid positive defaults.
+
+    Business Rules Applied:
+    - Every shipped default respects hard domain ceilings.
+
+    Business Impact:
+    Prevents unbounded telemetry allocations and recursive span exhaustion by default.
+
+    Domain Errors:
+    None - infallible const constructor returns Self directly.
+
+    Parameters:
+    None - takes no explicit arguments.
+
+    Returns:
+    Self populated with shipped positive observability limits across all nine fields.
+
+    Side Effects:
+    Pure const initialization performing zero heap allocations or external side effects.
+
+    Pre/Post Conditions:
+    - Pre: None required.
+    - Post: Every field holds a valid positive safety limit.
+
+    Performance:
+    O(1) compile-time const initialization with zero runtime overhead.
+
+    Thread Safety:
+    Pure Copy const constructor safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - returns owned Copy struct.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn default_limits() -> Self {
+        Self {
+            max_attributes_per_record: 32,
+            max_key_bytes: 64,
+            max_value_bytes: 512,
+            max_message_bytes: 1024,
+            max_span_name_bytes: 128,
+            max_span_depth: 32,
+            max_correlation_id_bytes: 128,
+            max_recorded_events: 1024,
+            max_filter_bytes: 512,
+        }
+    }
+
+    /*
+    Purpose: Returns the validated maximum number of structured attributes retained per
+    TelemetryEvent or SpanContext record before overflow attributes are counted rather than
+    appended so infrastructure facades and domain builders enforce strict per-record heap
+    bounds consistently across backend, SDK, and runtime workspaces.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_attributes_per_record.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Bounds per-record structured attribute cardinality strictly.
+
+    Business Impact:
+    Prevents unbounded attribute floods from exhausting process memory.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum structured attributes retained per telemetry record.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_attributes_per_record(&self) -> usize {
+        self.max_attributes_per_record
+    }
+
+    /*
+    Purpose: Returns the validated maximum ASCII byte length permitted for structured
+    telemetry attribute keys enforced prior to heap allocation so oversized untrusted keys
+    are rejected deterministically across backend, SDK, and runtime workspaces without
+    consuming unbounded memory in structured log sinks.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_key_bytes.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Bounds structured attribute key byte length strictly.
+
+    Business Impact:
+    Protects structured logging pipelines from oversized key allocations.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum structured attribute key length in bytes.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_key_bytes(&self) -> usize {
+        self.max_key_bytes
+    }
+
+    /*
+    Purpose: Returns the validated maximum UTF-8 byte length permitted for sanitized text
+    attribute values before char-boundary truncation occurs so single-owner infrastructure
+    facades and domain builders bound worst-case per-attribute heap allocation cleanly across
+    backend, SDK, and runtime workspaces.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_value_bytes.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Bounds structured text attribute payload sizes strictly.
+
+    Business Impact:
+    Prevents megabyte text attributes from bloating structured log lines.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum UTF-8 text attribute value length in bytes.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_value_bytes(&self) -> usize {
+        self.max_value_bytes
+    }
+
+    /*
+    Purpose: Returns the validated maximum UTF-8 byte length permitted for sanitized
+    TelemetryEvent messages before char-boundary truncation occurs so every structured log
+    line emitted through TelemetryPort stays strictly bounded across backend, SDK, and
+    runtime workspaces without risking unbounded memory growth.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_message_bytes.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Bounds structured event message byte length strictly.
+
+    Business Impact:
+    Guarantees bounded log-line payloads across all telemetry adapters.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum UTF-8 event message length in bytes.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_message_bytes(&self) -> usize {
+        self.max_message_bytes
+    }
+
+    /*
+    Purpose: Returns the validated maximum printable ASCII byte length permitted for
+    SpanContext names and TelemetryEvent targets enforced fail-closed prior to allocation so
+    observability adapters across backend, SDK, and runtime workspaces preserve bounded,
+    injection-safe span and subsystem labels.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_span_name_bytes.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Bounds span and event target name length strictly.
+
+    Business Impact:
+    Prevents oversized untrusted span identifiers from polluting trace backends.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum printable ASCII span or target name length in bytes.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_span_name_bytes(&self) -> usize {
+        self.max_span_name_bytes
+    }
+
+    /*
+    Purpose: Returns the validated maximum active nested span depth permitted per OS thread
+    so TracingTelemetry and RecordingTelemetry degrade safely inline once depth reaches cap
+    without risking stack overflow or unbounded span-stack growth under deeply recursive call
+    graphs across backend, SDK, and runtime workspaces.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_span_depth.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Caps thread-local span recursion depth strictly.
+
+    Business Impact:
+    Protects constrained worker stacks from span-induced stack exhaustion.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum active nested span levels allowed per OS thread.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_span_depth(&self) -> usize {
+        self.max_span_depth
+    }
+
+    /*
+    Purpose: Returns the validated maximum printable non-whitespace ASCII byte length allowed
+    for CorrelationId values enforced fail-closed prior to allocation so request and workflow
+    correlation headers stay bounded across backend, SDK, and runtime telemetry boundaries.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_correlation_id_bytes.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Bounds correlation identifier byte length strictly.
+
+    Business Impact:
+    Prevents oversized correlation headers from bloating every log event.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum correlation identifier length in bytes.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_correlation_id_bytes(&self) -> usize {
+        self.max_correlation_id_bytes
+    }
+
+    /*
+    Purpose: Returns the validated maximum number of events and entered span names retained
+    inside bounded FIFO in-memory recording adapters such as RecordingTelemetry before oldest
+    entries are evicted deterministically so long test loops stay bounded across backend,
+    SDK, and runtime test harnesses.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_recorded_events.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Caps in-memory recording ring buffer capacity strictly.
+
+    Business Impact:
+    Guarantees test double memory stays bounded under burst telemetry loops.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum recorded events retained before oldest eviction occurs.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_recorded_events(&self) -> usize {
+        self.max_recorded_events
+    }
+
+    /*
+    Purpose: Returns the validated maximum printable ASCII byte length allowed for subscriber
+    EnvFilter directive strings enforced fail-closed prior to handing any caller-configured
+    directive text to tracing-subscriber parsers across backend, SDK, and runtime composition
+    roots so pathological or oversized filter expressions never exhaust startup parser
+    memory or panic during bootstrap.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.max_filter_bytes.
+
+    Validation Steps:
+    1. Return pre-validated positive usize limit directly.
+
+    Business Rules Applied:
+    - Bounds subscriber filter directive byte length strictly.
+
+    Business Impact:
+    Protects startup subscriber initialization from pathological filter directive strings.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum subscriber filter directive length in bytes.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const field read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_filter_bytes(&self) -> usize {
+        self.max_filter_bytes
+    }
+}
+
+/*
+Purpose: CorrelationId holds a validated immutable printable non-whitespace ASCII request
+or workflow correlation identifier attached optionally to TelemetryEvent and SpanContext
+records across backend, SDK, and runtime workspaces so structured logs and distributed
+traces correlate cleanly across request handlers, background jobs, and service hops without
+risking newline or control-character log injection or unbounded string allocations inside
+telemetry sinks, keeping the underlying owned String strictly private behind fallible
+constructors and read-only slice accessors across every workspace crate, composition root,
+and integration test harness without ever leaking unvalidated external header payloads.
+
+Aggregate Boundaries:
+Standalone immutable value object embedded optionally inside TelemetryEvent and SpanContext
+to propagate validated request and workflow correlation IDs across domain, application, and
+infrastructure boundaries without owning persistent storage, mutexes, subscriber state, or
+external I/O handles of any kind.
+
+Business Rules:
+- Must be non-empty printable non-whitespace ASCII within configured bounds.
+
+Invariants:
+- Internal String is strictly validated before storage.
+
+Implements:
+Clone, Debug, Eq, and PartialEq.
+
+Fields:
+- value (private String): stores the validated bounded printable non-whitespace ASCII
+  correlation identifier string exposed strictly read-only through as_str() so no caller
+  can bypass byte hygiene or length invariants after construction.
+
+Methods:
+- new(&str) -> Result<Self, ObservabilityError> and as_str(&self) -> &str.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - owns its validated String buffer.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CorrelationId {
+    value: String,
+}
+
+impl CorrelationId {
+    /*
+    Purpose: Constructs a validated CorrelationId value object verifying that raw is
+    non-empty printable non-whitespace ASCII within default byte ceilings before allocating
+    the owned String so untrusted headers or control characters are rejected fail-closed at
+    request boundaries across backend, SDK, and runtime workspaces.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Checks raw non-empty and printable non-whitespace ASCII before allocating String.
+
+    Validation Steps:
+    1. Reject empty strings or non-printable/whitespace ASCII bytes.
+    2. Allocate owned String only after validation passes.
+
+    Business Rules Applied:
+    - Enforces printable non-whitespace ASCII correlation ID hygiene.
+
+    Business Impact:
+    Prevents newline log injection through untrusted correlation headers.
+
+    Domain Errors:
+    Returns ObservabilityError::InvalidCorrelationId when raw violates byte or length rules.
+
+    Parameters:
+    - raw: Candidate UTF-8 correlation identifier string slice.
+
+    Returns:
+    Result<Self, ObservabilityError> holding validated CorrelationId or InvalidCorrelationId.
+
+    Side Effects:
+    Allocates bounded String only after all validation checks succeed.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides any UTF-8 string slice.
+    - Post: Returned CorrelationId is guaranteed printable non-whitespace ASCII.
+
+    Performance:
+    O(raw.len()) validation pass with zero allocation on rejection.
+
+    Thread Safety:
+    Pure stateless constructor safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Borrows raw only during validation and bounded copy.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    pub fn new(raw: &str) -> Result<Self, ObservabilityError> {
+        if raw.is_empty() || !raw.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            return Err(ObservabilityError::InvalidCorrelationId);
+        }
+        Ok(Self {
+            value: raw.to_string(),
+        })
+    }
+
+    /*
+    Purpose: Borrows the validated printable non-whitespace ASCII correlation identifier as a
+    read-only string slice without allocating heap memory so tracing facades, recording test
+    adapters, and diagnostic formatters forward correlation metadata cleanly across crate
+    boundaries with zero runtime overhead.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.value directly as a borrowed &str slice.
+
+    Validation Steps:
+    1. Return pre-validated immutable string slice directly.
+
+    Business Rules Applied:
+    - Exposes correlation identifier read-only preserving construction invariants.
+
+    Business Impact:
+    Enables zero-allocation correlation propagation into structured telemetry sinks.
+
+    Domain Errors:
+    None - infallible borrow getter returns &str directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &str slice borrowing the validated printable ASCII correlation identifier.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or state mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated CorrelationId receiver.
+    - Post: Returned slice is non-empty printable non-whitespace ASCII.
+
+    Performance:
+    O(1) constant-time zero-allocation string slice borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned slice borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+}
+
+/*
+Purpose: TelemetryAttribute pairs a validated ASCII structured field key with a bounded,
+sanitized, or automatically sensitive-redacted AttributeValue inside TelemetryEvent and
+SpanContext records across backend, SDK, and runtime workspaces so structured logs stay
+protected against key injection, control characters, unbounded text payloads, and accidental
+credential or token leaks across every telemetry adapter, keeping both key and value
+strictly private behind validated constructors and read-only accessors so no downstream
+adapter, facade converter, or test harness can mutate or un-redact sensitive attributes
+after domain construction cleanly across all targets.
+
+Aggregate Boundaries:
+Immutable value object owned strictly inside TelemetryEvent and SpanContext attribute
+vectors across domain, application, and infrastructure layers without managing external
+resources, subscriber handles, synchronization locks, or persistent database storage of any
+kind.
+
+Business Rules:
+- Key is validated ASCII [a-zA-Z0-9._-] and sensitive keys store AttributeValue::Redacted.
+
+Invariants:
+- Key and value remain immutable after construction.
+
+Implements:
+Clone, Debug, Eq, and PartialEq.
+
+Fields:
+- key (private String): validated ASCII structured field key guaranteed safe for all log sinks.
+- value (private AttributeValue): bounded, sanitized, or automatically sensitive-redacted
+  typed value exposed strictly read-only via value().
+
+Methods:
+- key(&self) -> &str and value(&self) -> &AttributeValue.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - owns its validated key and value buffers.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TelemetryAttribute {
+    key: String,
+    value: AttributeValue,
+}
+
+impl TelemetryAttribute {
+    /*
+    Purpose: Borrows the validated ASCII structured attribute key as a read-only string slice
+    without allocating heap memory so tracing bridges, recording test doubles, and facade
+    converters inspect structured field names safely across crate boundaries while preserving
+    construction-time key hygiene invariants.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.key directly as a borrowed &str slice.
+
+    Validation Steps:
+    1. Return pre-validated immutable key slice directly.
+
+    Business Rules Applied:
+    - Exposes validated attribute key read-only.
+
+    Business Impact:
+    Enables zero-allocation field key forwarding to tracing adapters.
+
+    Domain Errors:
+    None - infallible borrow getter returns &str directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &str slice borrowing the validated ASCII structured attribute key.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryAttribute receiver.
+    - Post: Returned key is non-empty safe ASCII.
+
+    Performance:
+    O(1) constant-time zero-allocation string slice borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned slice borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /*
+    Purpose: Borrows an immutable reference to the bounded, sanitized, or automatically
+    sensitive-redacted AttributeValue stored in this TelemetryAttribute so infrastructure
+    adapters and facade converters forward structured field values safely across workspace
+    boundaries with zero extra heap allocation.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.value directly as a shared reference.
+
+    Validation Steps:
+    1. Return pre-validated immutable AttributeValue reference directly.
+
+    Business Rules Applied:
+    - Exposes bounded and redacted attribute value read-only.
+
+    Business Impact:
+    Ensures every infrastructure adapter preserves automatic sensitive-key redaction and bounded payload guarantees consistently.
+
+    Domain Errors:
+    None - infallible borrow getter returns &AttributeValue directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &AttributeValue borrowing the bounded or redacted attribute payload.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryAttribute receiver.
+    - Post: Returned reference matches construction-time bounded or redacted value.
+
+    Performance:
+    O(1) constant-time zero-allocation shared reference borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned reference borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn value(&self) -> &AttributeValue {
+        &self.value
+    }
+}
+
+/*
+Purpose: TelemetryEvent encapsulates a validated, bounded structured telemetry log record
+carrying severity level, printable ASCII subsystem target, sanitized UTF-8 message, optional
+CorrelationId, bounded redacted TelemetryAttribute entries, and exact dropped-attribute
+overflow count passed into TelemetryPort::emit across backend, SDK, and runtime workspaces
+without exposing third-party tracing event types across domain layer boundaries so every
+emitted log record enforces strict memory bounds, injection safety, and automatic secret
+redaction consistently before reaching any live tracing subscriber, bounded test ring
+buffer, or zero-cost no-op infrastructure sink cleanly.
+
+Aggregate Boundaries:
+Immutable value record constructed by domain and application callers and handed by shared
+reference into TelemetryPort::emit without owning I/O handles, subscriber state, or
+persistent database resources across any workspace layer.
+
+Business Rules:
+- Target is validated printable ASCII; attributes remain strictly bounded with overflow counted.
+
+Invariants:
+- Validated at construction and read-only through accessor methods.
+
+Implements:
+Clone, Debug, Eq, and PartialEq.
+
+Fields:
+- level (TelemetryLevel): immutable severity classification of this event.
+- target (String): validated printable ASCII subsystem target label.
+- message (String): bounded sanitized UTF-8 diagnostic message body.
+- correlation_id (Option<CorrelationId>): optional validated request or workflow correlation ID.
+- attributes (Vec<TelemetryAttribute>): bounded redacted structured attributes.
+- dropped_attributes (usize): exact saturating count of attributes dropped at cap.
+
+Methods:
+- new, level, target, message, correlation_id, attributes, and dropped_attributes.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - owns its bounded Strings and attribute Vec.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TelemetryEvent {
+    level: TelemetryLevel,
+    target: String,
+    message: String,
+    correlation_id: Option<CorrelationId>,
+    attributes: Vec<TelemetryAttribute>,
+    dropped_attributes: usize,
+}
+
+impl TelemetryEvent {
+    /*
+    Purpose: Constructs a validated TelemetryEvent verifying that target is non-empty
+    printable ASCII before storing level, target, and message so domain and application
+    services build clean structured telemetry records without depending on tracing crates
+    across backend, SDK, and runtime workspaces.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Validates target is non-empty printable ASCII, then builds owned TelemetryEvent.
+
+    Validation Steps:
+    1. Reject empty or non-printable target names fail-closed.
+    2. Construct owned TelemetryEvent with empty attributes and zero dropped count.
+
+    Business Rules Applied:
+    - Enforces printable ASCII event target hygiene before allocation.
+
+    Business Impact:
+    Prevents malformed targets from injecting control sequences into structured logs.
+
+    Domain Errors:
+    Returns ObservabilityError::InvalidSpanName when target is empty or contains control bytes.
+
+    Parameters:
+    - level: Severity level of the event.
+    - target: Logical subsystem target name.
+    - message: Event diagnostic message text.
+
+    Returns:
+    Result<Self, ObservabilityError> holding the validated TelemetryEvent or InvalidSpanName.
+
+    Side Effects:
+    Allocates bounded target and message Strings only after validation succeeds.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides target and message slices.
+    - Post: Returned event satisfies printable ASCII target invariants.
+
+    Performance:
+    O(target.len() + message.len()) single-pass construction.
+
+    Thread Safety:
+    Pure stateless constructor safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Borrows target and message only during validation and copy.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    pub fn new(
+        level: TelemetryLevel,
+        target: &str,
+        message: &str,
+    ) -> Result<Self, ObservabilityError> {
+        if target.is_empty() || !target.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(ObservabilityError::InvalidSpanName);
+        }
+        Ok(Self {
+            level,
+            target: target.to_string(),
+            message: message.to_string(),
+            correlation_id: None,
+            attributes: Vec::new(),
+            dropped_attributes: 0,
+        })
+    }
+
+    /*
+    Purpose: Returns the immutable TelemetryLevel severity assigned to this TelemetryEvent
+    so live tracing facades, bounded in-memory recording test doubles, and minimum-severity
+    filters evaluate event priority deterministically with zero heap allocations across
+    backend, SDK, and runtime targets before formatting or cloning any payload fields.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.level.
+
+    Validation Steps:
+    1. Return stored Copy TelemetryLevel directly.
+
+    Business Rules Applied:
+    - Preserves immutable event severity after construction.
+
+    Business Impact:
+    Allows immediate severity short-circuiting on disabled log levels.
+
+    Domain Errors:
+    None - infallible const getter returns TelemetryLevel directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    TelemetryLevel Copy severity enum assigned to this event.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryEvent receiver.
+    - Post: Matches construction-time severity level.
+
+    Performance:
+    O(1) const read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn level(&self) -> TelemetryLevel {
+        self.level
+    }
+
+    /*
+    Purpose: Borrows the validated printable ASCII target label of this TelemetryEvent as a
+    read-only string slice without allocating heap memory so tracing facades and recording
+    adapters attribute emitted events to their originating subsystem reliably across all
+    workspace targets.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.target directly as a borrowed &str slice.
+
+    Validation Steps:
+    1. Return pre-validated immutable target slice directly.
+
+    Business Rules Applied:
+    - Exposes validated event target read-only.
+
+    Business Impact:
+    Supports clean subsystem attribution in structured logs without extra copies.
+
+    Domain Errors:
+    None - infallible borrow getter returns &str directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &str slice borrowing the validated printable ASCII event target name.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryEvent receiver.
+    - Post: Returned target slice is non-empty printable ASCII.
+
+    Performance:
+    O(1) constant-time zero-allocation string slice borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned slice borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /*
+    Purpose: Borrows the bounded sanitized UTF-8 message body of this TelemetryEvent as a
+    read-only string slice without allocating heap memory so tracing facades and recording
+    test adapters forward log bodies safely across crate boundaries.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.message directly as a borrowed &str slice.
+
+    Validation Steps:
+    1. Return stored immutable message slice directly.
+
+    Business Rules Applied:
+    - Exposes bounded event message read-only.
+
+    Business Impact:
+    Avoids unnecessary string copies while forwarding structured log messages.
+
+    Domain Errors:
+    None - infallible borrow getter returns &str directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &str slice borrowing the bounded UTF-8 event message text.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryEvent receiver.
+    - Post: Returned message matches validated construction state.
+
+    Performance:
+    O(1) constant-time zero-allocation string slice borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned slice borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /*
+    Purpose: Borrows the optional validated CorrelationId attached to this TelemetryEvent
+    without cloning or allocating heap memory so live tracing adapters, single-owner facades,
+    and deterministic recording snapshots include request and workflow correlation identifiers
+    cleanly across layer boundaries with zero extra String copies.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns self.correlation_id.as_ref() directly.
+
+    Validation Steps:
+    1. Return optional shared reference directly.
+
+    Business Rules Applied:
+    - Preserves optional correlation linkage read-only.
+
+    Business Impact:
+    Enables end-to-end request correlation across structured log lines.
+
+    Domain Errors:
+    None - infallible borrow getter returns Option<&CorrelationId> directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    Option<&CorrelationId> referencing the attached CorrelationId when present.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryEvent receiver.
+    - Post: Returns Some only when a validated CorrelationId was attached.
+
+    Performance:
+    O(1) constant-time zero-allocation optional reference borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned reference borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn correlation_id(&self) -> Option<&CorrelationId> {
+        self.correlation_id.as_ref()
+    }
+
+    /*
+    Purpose: Borrows the bounded slice of validated, sanitized, and sensitive-key-redacted
+    TelemetryAttribute entries stored on this TelemetryEvent so single-owner infrastructure
+    sinks, tracing bridges, and facade converters iterate and format structured key-value
+    fields cleanly across workspace layers without allocating intermediate vectors or
+    exposing mutable internal storage.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.attributes directly as a borrowed slice.
+
+    Validation Steps:
+    1. Return immutable attribute slice directly.
+
+    Business Rules Applied:
+    - Exposes strictly bounded redacted attributes read-only.
+
+    Business Impact:
+    Allows adapters to iterate structured fields with zero extra copies.
+
+    Domain Errors:
+    None - infallible borrow getter returns &[TelemetryAttribute] directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &[TelemetryAttribute] slice of bounded structured attributes on this event.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryEvent receiver.
+    - Post: Slice length obeys configured record attribute caps.
+
+    Performance:
+    O(1) constant-time zero-allocation string slice borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned slice borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn attributes(&self) -> &[TelemetryAttribute] {
+        &self.attributes
+    }
+
+    /*
+    Purpose: Returns the exact saturating count of excess structured attributes dropped after
+    this TelemetryEvent reached its configured attribute ceiling so observability sinks and
+    diagnostic assertions surface attribute-cap pressure deterministically across backend,
+    SDK, and runtime targets.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.dropped_attributes.
+
+    Validation Steps:
+    1. Return stored usize overflow count directly.
+
+    Business Rules Applied:
+    - Tracks dropped attribute overflow explicitly rather than silently discarding data.
+
+    Business Impact:
+    Gives operators visibility when records exceed structured attribute limits.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize exact count of excess attributes dropped at record capacity.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryEvent receiver.
+    - Post: Matches exact saturating overflow count accumulated on this event.
+
+    Performance:
+    O(1) const read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn dropped_attributes(&self) -> usize {
+        self.dropped_attributes
+    }
+}
+
+/*
+Purpose: SpanContext describes a validated, bounded telemetry span passed into
+TelemetryPort::with_span carrying printable ASCII span name, severity level, optional
+CorrelationId, bounded redacted TelemetryAttribute entries, and exact dropped-attribute
+overflow count across backend, SDK, and runtime workspaces without exposing third-party
+tracing::Span handles or non-Send EnteredSpan guards across domain layer boundaries so
+every nested operation carries injection-safe span names, automatic secret redaction, and
+bounded metadata across all live tracing subscribers, bounded test recorders, and no-op
+infrastructure sinks cleanly across all targets and concurrent execution contexts cleanly.
+
+Aggregate Boundaries:
+Immutable descriptor value object constructed by domain or application callers and borrowed
+by TelemetryPort::with_span without owning tracing span guards, OS threads, locks, or
+persistent storage resources across any workspace layer.
+
+Business Rules:
+- Span name is validated printable ASCII; attributes remain strictly bounded with overflow counted.
+
+Invariants:
+- Validated at construction and read-only through accessor methods.
+
+Implements:
+Clone, Debug, Eq, and PartialEq.
+
+Fields:
+- name (String): validated printable ASCII span or operation identifier.
+- level (TelemetryLevel): immutable severity classification of this span.
+- correlation_id (Option<CorrelationId>): optional validated request or workflow correlation ID.
+- attributes (Vec<TelemetryAttribute>): bounded redacted structured span attributes.
+- dropped_attributes (usize): exact saturating count of attributes dropped at cap.
+
+Methods:
+- new, name, level, correlation_id, attributes, and dropped_attributes.
+
+Generics:
+None - declares no generic type parameters.
+
+Lifetimes:
+None - owns its bounded name String and attribute Vec.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpanContext {
+    name: String,
+    level: TelemetryLevel,
+    correlation_id: Option<CorrelationId>,
+    attributes: Vec<TelemetryAttribute>,
+    dropped_attributes: usize,
+}
+
+impl SpanContext {
+    /*
+    Purpose: Constructs a validated SpanContext verifying that name is non-empty printable
+    ASCII before storing level and name so domain and application workflows open scoped
+    tracing spans cleanly without coupling to third-party tracing crates across backend, SDK,
+    and runtime workspaces.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Validates name is non-empty printable ASCII, then builds owned SpanContext.
+
+    Validation Steps:
+    1. Reject empty or non-printable span names fail-closed.
+    2. Construct owned SpanContext with empty attributes and zero dropped count.
+
+    Business Rules Applied:
+    - Enforces printable ASCII span name hygiene before allocation.
+
+    Business Impact:
+    Prevents malformed span names from injecting control sequences into trace output.
+
+    Domain Errors:
+    Returns ObservabilityError::InvalidSpanName when name is empty or contains control bytes.
+
+    Parameters:
+    - level: Severity level of the span.
+    - name: Logical operation or span name.
+
+    Returns:
+    Result<Self, ObservabilityError> holding the validated SpanContext or InvalidSpanName.
+
+    Side Effects:
+    Allocates bounded name String only after validation succeeds.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides span name slice.
+    - Post: Returned SpanContext satisfies printable ASCII name invariants.
+
+    Performance:
+    O(name.len()) single-pass validation and allocation.
+
+    Thread Safety:
+    Pure stateless constructor safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Borrows name only during validation and copy.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    pub fn new(level: TelemetryLevel, name: &str) -> Result<Self, ObservabilityError> {
+        if name.is_empty() || !name.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            return Err(ObservabilityError::InvalidSpanName);
+        }
+        Ok(Self {
+            name: name.to_string(),
+            level,
+            correlation_id: None,
+            attributes: Vec::new(),
+            dropped_attributes: 0,
+        })
+    }
+
+    /*
+    Purpose: Borrows the validated printable ASCII span name of this SpanContext as a
+    read-only string slice without allocating heap memory so tracing facades and recording
+    adapters open and record spans cleanly across crate boundaries.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.name directly as a borrowed &str slice.
+
+    Validation Steps:
+    1. Return pre-validated immutable span name slice directly.
+
+    Business Rules Applied:
+    - Exposes validated span name read-only.
+
+    Business Impact:
+    Enables zero-allocation span name inspection in adapters and tests.
+
+    Domain Errors:
+    None - infallible borrow getter returns &str directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &str slice borrowing the validated printable ASCII span name.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated SpanContext receiver.
+    - Post: Returned span name is non-empty printable ASCII.
+
+    Performance:
+    O(1) constant-time zero-allocation string slice borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned slice borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /*
+    Purpose: Returns the immutable TelemetryLevel severity assigned to this SpanContext so
+    tracing facades, recording test doubles, and severity filters decide whether to enter
+    this span deterministically with zero allocations across backend, SDK, and runtime targets.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.level.
+
+    Validation Steps:
+    1. Return stored Copy TelemetryLevel directly.
+
+    Business Rules Applied:
+    - Preserves immutable span severity after construction.
+
+    Business Impact:
+    Allows immediate inline bypass when span severity is filtered out.
+
+    Domain Errors:
+    None - infallible const getter returns TelemetryLevel directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    TelemetryLevel Copy severity enum assigned to this span.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated SpanContext receiver.
+    - Post: Matches construction-time severity level.
+
+    Performance:
+    O(1) const read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn level(&self) -> TelemetryLevel {
+        self.level
+    }
+
+    /*
+    Purpose: Borrows the optional validated CorrelationId attached to this SpanContext
+    without cloning or allocating heap memory so live tracing adapters, single-owner facades,
+    and deterministic recording snapshots carry request and workflow correlation identifiers
+    cleanly across nested span scopes with zero extra String copies.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns self.correlation_id.as_ref() directly.
+
+    Validation Steps:
+    1. Return optional shared reference directly.
+
+    Business Rules Applied:
+    - Preserves optional correlation linkage read-only.
+
+    Business Impact:
+    Enables end-to-end trace correlation across nested service operations.
+
+    Domain Errors:
+    None - infallible borrow getter returns Option<&CorrelationId> directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    Option<&CorrelationId> referencing the attached CorrelationId when present.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated SpanContext receiver.
+    - Post: Returns Some only when a validated CorrelationId was attached.
+
+    Performance:
+    O(1) constant-time zero-allocation optional reference borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned reference borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn correlation_id(&self) -> Option<&CorrelationId> {
+        self.correlation_id.as_ref()
+    }
+
+    /*
+    Purpose: Borrows the bounded slice of validated, sanitized, and sensitive-key-redacted
+    TelemetryAttribute entries stored on this SpanContext so single-owner infrastructure
+    adapters, tracing bridges, and facade converters attach structured span fields cleanly
+    across workspace layers without allocating intermediate vectors or exposing mutable
+    internal storage.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Returns &self.attributes directly as a borrowed slice.
+
+    Validation Steps:
+    1. Return immutable attribute slice directly.
+
+    Business Rules Applied:
+    - Exposes strictly bounded redacted span attributes read-only.
+
+    Business Impact:
+    Allows adapters to serialize span attributes with zero extra copies.
+
+    Domain Errors:
+    None - infallible borrow getter returns &[TelemetryAttribute] directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    &[TelemetryAttribute] slice of bounded structured attributes on this span.
+
+    Side Effects:
+    Pure read-only borrow performing zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated SpanContext receiver.
+    - Post: Slice length obeys configured record attribute caps.
+
+    Performance:
+    O(1) constant-time zero-allocation string slice borrow.
+
+    Thread Safety:
+    Shared &self getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    Returned slice borrows &self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn attributes(&self) -> &[TelemetryAttribute] {
+        &self.attributes
+    }
+
+    /*
+    Purpose: Returns the exact saturating count of excess structured attributes dropped after
+    this SpanContext reached its configured attribute ceiling so observability adapters and
+    diagnostic tests detect span attribute budget overflow deterministically across backend,
+    SDK, and runtime targets.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const field read returning self.dropped_attributes.
+
+    Validation Steps:
+    1. Return stored usize overflow count directly.
+
+    Business Rules Applied:
+    - Tracks dropped span attribute overflow explicitly rather than silently dropping data.
+
+    Business Impact:
+    Gives operators visibility when spans exceed structured attribute limits.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize exact count of excess attributes dropped at span record capacity.
+
+    Side Effects:
+    Pure read-only field access with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated SpanContext receiver.
+    - Post: Matches exact saturating overflow count accumulated on this span.
+
+    Performance:
+    O(1) const read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn dropped_attributes(&self) -> usize {
+        self.dropped_attributes
+    }
+}
+"#;
+
+    let domain_telemetry_port = r#"//! Purpose: Defines Hachi's inward Hexagonal TelemetryPort trait with zero external crates.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+use crate::{SpanContext, TelemetryEvent, TelemetryLevel};
+
+/*
+Description: TelemetryPort is Hachi's canonical inward Hexagonal domain observability trait
+through which domain services and application handlers query active severity interest, emit
+validated bounded TelemetryEvent records, and execute synchronous business operations inside
+depth-bounded correlated spans without importing tracing or tracing-subscriber directly,
+preserving strict dependency purity and enabling deterministic test doubles across backend,
+SDK, and runtime workspaces cleanly.
+
+Purpose: Defines the object-safe, thread-safe inward observability boundary implemented by
+single-owner infrastructure adapters (TracingTelemetry, RecordingTelemetry, and NoopTelemetry)
+across backend, SDK, and runtime workspaces with zero external crate dependencies.
+
+Persistence Rules:
+TelemetryPort performs strictly non-transactional, best-effort structured observability
+reporting and never writes to business databases, mutates persistent domain aggregates, or
+participates in transactional rollback boundaries. Implementations must bound memory and
+stack depth deterministically using TelemetryLimits without blocking business workflows or
+corrupting persistent application state on subscriber saturation or depth overflow.
+
+Persistence Impact:
+Zero persistent storage mutation; telemetry output flows strictly to process log sinks or
+bounded in-memory ring buffers for diagnostics and automated testing.
+
+Persistence Errors:
+None - TelemetryPort methods are infallible best-effort reporting calls that degrade cleanly
+under depth or buffer caps without returning storage errors.
+
+Persistence Standards:
+Follows Hachi Hexagonal single-owner observability isolation keeping tracing crates strictly
+confined to owning infrastructure adapters.
+
+Contract Guarantees:
+- Object-safe Send + Sync trait callable concurrently through &dyn TelemetryPort or Arc<dyn TelemetryPort>.
+- Synchronous closure-scoped with_span guarantees exact execution of caller work and panic-safe span cleanup.
+- Best-effort emit and with_span degrade cleanly under depth or buffer caps without panicking.
+
+Implementation Responsibilities:
+- Single-owner infrastructure adapters isolate all tracing and tracing-subscriber imports internally.
+- Enforce per-thread max_span_depth restoration via RAII guards on both normal exit and panic unwind.
+- Short-circuit disabled severity levels before allocating formatted attribute summaries.
+
+Usage Context:
+Injected into domain services and application command handlers across backend, SDK, and
+runtime workspaces with TracingTelemetry wired at production composition roots and
+RecordingTelemetry or NoopTelemetry wired in tests and benchmarks.
+
+Methods:
+- is_enabled(&self, TelemetryLevel) -> bool: reports whether severity is active.
+- emit(&self, &TelemetryEvent): emits one validated bounded structured event.
+- with_span(&self, &SpanContext, &mut dyn FnMut()): runs action synchronously inside span.
+
+Generics:
+None - TelemetryPort declares no generic type parameters so &dyn TelemetryPort stays object-safe.
+
+Lifetimes:
+None - methods borrow receiver, event, span, and closure references transiently.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub trait TelemetryPort: Send + Sync {
+    /*
+    Description: Queries whether the concrete telemetry adapter currently accepts structured
+    events or spans at the requested TelemetryLevel severity so domain and application callers
+    avoid allocating messages and attributes whenever verbose severity levels are filtered out
+    by the active subscriber or test double configuration.
+
+    Purpose: Reports whether structured telemetry records at level will be processed by this
+    adapter so callers skip constructing unused diagnostic payloads on filtered severity levels.
+
+    Algorithm:
+    Concrete infrastructure adapters inspect the active process or thread-local tracing filter
+    or compare level directly against a configured min_level severity threshold in O(1) time
+    without allocating heap memory or mutating shared state.
+
+    Persistence Rules:
+    Read-only in-memory severity interest evaluation performing zero database reads, writes,
+    or transactional state mutations across any persistence store, ensuring observability
+    checks never interfere with business repository transactions or lock acquisition order
+    under concurrent request workloads across backend, SDK, and runtime workspaces.
+
+    Persistence Impact:
+    Zero persistent storage or business database impact; operates strictly on in-memory
+    subscriber filter metadata or local threshold fields without opening handles, taking
+    repository locks, or performing disk or network I/O.
+
+    Persistence Errors:
+    None - infallible read-only interest query returning bool directly without storage errors.
+
+    Persistence Standards:
+    Pure non-persistent observability boundary keeping telemetry decoupled from storage layers.
+
+    Validation Steps:
+    1. Evaluate severity interest strictly via read-only subscriber or configured min_level threshold checks.
+    2. Return immediately without mutating adapter state, cloning strings, or allocating heap memory.
+
+    Parameters:
+    - level: Ordered local domain TelemetryLevel severity requested by the caller before constructing an event, sanitizing messages, or opening a scoped telemetry span across any workspace layer.
+
+    Returns:
+    Returns true when the concrete adapter or active tracing subscriber will process telemetry
+    records at level, and false when callers may skip payload construction immediately.
+
+    Pre-conditions:
+    - The concrete TelemetryPort implementation has been initialized cleanly by the composition
+      root or test harness and remains valid for concurrent shared reads through &self.
+
+    Post-conditions:
+    - Returns a deterministic boolean interest answer matching the active tracing filter or
+      configured minimum severity without mutating adapter state, acquiring exclusive locks,
+      or performing I/O.
+
+    Side Effects:
+    Read-only severity interest check performing zero heap allocations or persistent mutations.
+
+    Performance:
+    O(1) constant-time interest check with zero heap allocations.
+
+    Thread Safety:
+    Safe for concurrent calls across multiple threads via the trait's Send + Sync supertraits.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self receiver lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn is_enabled(&self, level: TelemetryLevel) -> bool;
+
+    /*
+    Description: Dispatches one validated, control-character-sanitized, and sensitive-redacted
+    TelemetryEvent through the concrete infrastructure adapter (live tracing subscriber,
+    bounded in-memory FIFO test recorder, or zero-cost no-op sink) without blocking domain
+    invariants, mutating persistent aggregates, or leaking third-party tracing types into
+    domain and application caller crates across backend, SDK, and runtime workspaces.
+
+    Purpose: Emits a single validated bounded structured TelemetryEvent through the configured
+    infrastructure sink while preserving redaction, correlation IDs, and memory bounds.
+
+    Algorithm:
+    Concrete adapters short-circuit immediately when is_enabled returns false, otherwise
+    forward or retain bounded validated event fields while enforcing configured attribute,
+    message, and ring-buffer capacity limits deterministically without panicking.
+
+    Persistence Rules:
+    Non-transactional best-effort telemetry dispatch that never writes to business databases,
+    participates in repository rollbacks, or blocks domain persistence commits; sink saturation
+    or ring-buffer eviction degrades cleanly inside the observability adapter without mutating
+    persistent domain aggregates or surfacing storage errors to application callers.
+
+    Persistence Impact:
+    Zero business storage or database impact; structured telemetry writes flow solely to the
+    configured process log sink or bounded in-memory FIFO recording ring buffer without
+    touching persistent domain aggregates.
+
+    Persistence Errors:
+    None - infallible best-effort event emission never returns persistence errors.
+
+    Persistence Standards:
+    Strict Hexagonal observability boundary isolating telemetry sinks from persistence layers.
+
+    Validation Steps:
+    1. Check active severity interest via is_enabled before formatting attributes or copying strings.
+    2. Enforce configured adapter buffer, field-summary, and FIFO ring capacity limits cleanly without panicking.
+
+    Parameters:
+    - event: Borrowed validated local domain TelemetryEvent carrying severity, printable ASCII target, sanitized message, optional correlation ID, redacted attributes, and dropped-attribute overflow count.
+
+    Returns:
+    None - returns unit () unconditionally after dispatching, recording, or filtering the supplied
+    validated TelemetryEvent without surfacing best-effort sink saturation as domain errors.
+
+    Pre-conditions:
+    - Caller supplies a borrowed TelemetryEvent constructed through validated domain builders
+      enforcing printable ASCII target hygiene, UTF-8 message bounds, and sensitive-key redaction.
+
+    Post-conditions:
+    - Event has been dispatched to the active tracing subscriber, appended to the bounded
+      recording ring with oldest-first eviction, or dropped cleanly with zero allocations if disabled.
+
+    Side Effects:
+    Writes one bounded structured record to the active telemetry sink or recording ring buffer.
+
+    Performance:
+    O(1) when disabled; bounded strictly by TelemetryLimits attribute and message byte ceilings.
+
+    Thread Safety:
+    Safe for concurrent calls across multiple threads via the trait's Send + Sync supertraits.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided receiver and event lifetimes.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn emit(&self, event: &TelemetryEvent);
+
+    /*
+    Description: Executes the caller-supplied synchronous closure exactly once inside a
+    depth-bounded telemetry span described by span while guaranteeing panic-safe restoration
+    of thread-local span depth and tracing dispatcher context upon return or unwind, without
+    ever exposing non-Send EnteredSpan guards across trait boundaries.
+
+    Purpose: Runs action synchronously within a bounded correlated span scope so nested
+    telemetry events inherit span context cleanly while enforcing max_span_depth safety caps.
+
+    Algorithm:
+    Concrete adapters execute action inline when disabled or once thread-local depth reaches
+    max_span_depth, otherwise install an RAII depth guard, enter a thread-scoped span with
+    bounded redacted metadata, invoke action once, and restore depth unconditionally on exit.
+
+    Persistence Rules:
+    Non-transactional synchronous span scoping that never opens database transactions, holds
+    persistent locks, or alters domain persistence state; hitting max_span_depth executes the
+    caller closure inline cleanly so observability depth caps never abort or roll back
+    business workflows or repository operations across backend, SDK, and runtime services.
+
+    Persistence Impact:
+    Zero business storage or database impact; manages strictly transient thread-local span
+    scoping context and bounded in-memory ring records without touching persistent domain
+    aggregates or transactional handles.
+
+    Persistence Errors:
+    None - infallible best-effort span scoping propagates only panics from the caller closure.
+
+    Persistence Standards:
+    Synchronous closure-scoped span boundary preventing non-Send guard leakage across layers.
+
+    Validation Steps:
+    1. Check severity interest and thread-local span depth before entering a new span.
+    2. Restore span depth unconditionally via RAII drop on normal exit or panic unwind.
+
+    Parameters:
+    - span: Borrowed validated SpanContext describing span severity, name, correlation ID, and redacted attributes.
+    - action: Synchronous closure executed once inside the bounded span scope.
+
+    Returns:
+    None - returns unit () unconditionally after executing action exactly once either inside the
+    entered bounded span or inline when disabled or at max_span_depth.
+
+    Pre-conditions:
+    - Caller supplies a validated SpanContext constructed through domain builders alongside a
+      synchronous FnMut closure ready to execute once inside the bounded span scope.
+
+    Post-conditions:
+    - Caller action executed exactly once and active thread-local span nesting depth plus any
+      entered tracing span context are restored identically on normal return or panic unwind.
+
+    Side Effects:
+    Temporarily activates a thread-scoped span while running caller action once.
+
+    Performance:
+    Zero allocations when disabled; bounded strictly by max_span_depth and field format caps.
+
+    Thread Safety:
+    Safe for concurrent calls across multiple threads; active span guards stay thread-local.
+
+    Generics:
+    None - uses &mut dyn FnMut() to preserve object safety for &dyn TelemetryPort.
+
+    Lifetimes:
+    None - uses elided receiver, span, and closure lifetimes.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn with_span(&self, span: &SpanContext, action: &mut dyn FnMut());
+}
+"#;
+
+    let upstream_lib = r#"
+pub const MAX_ALLOWED_ATTRIBUTES_PER_RECORD: usize = 128;
+pub const MAX_ALLOWED_KEY_BYTES: usize = 256;
+pub const MAX_ALLOWED_VALUE_BYTES: usize = 4_096;
+pub const MAX_ALLOWED_MESSAGE_BYTES: usize = 8_192;
+pub const MAX_ALLOWED_SPAN_NAME_BYTES: usize = 256;
+pub const MAX_ALLOWED_CORRELATION_ID_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum TelemetryLevel { Trace, Debug, #[default] Info, Warn, Error }
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TelemetryFormat {
+    #[default]
+    Compact,
+    Full,
+    #[cfg(feature = "json")]
+    Json,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObservabilityError {
+    InvalidSpanName, InvalidAttributeKey, InvalidCorrelationId, InvalidLimitConfig,
+    InvalidFilterDirective, SubscriberAlreadyInitialized, SubscriberInitFailed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TelemetryLimits;
+impl TelemetryLimits {
+    pub const fn default_limits() -> Self { Self }
+    pub const fn with_max_attributes_per_record(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_key_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_value_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_message_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_span_name_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_span_depth(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_correlation_id_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_recorded_events(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_filter_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CorrelationId(String);
+impl CorrelationId {
+    pub fn with_limits(s: &str, _: TelemetryLimits) -> Result<Self, ObservabilityError> { Ok(Self(s.to_string())) }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TelemetryEvent(String);
+impl TelemetryEvent {
+    pub fn with_limits(_: TelemetryLevel, _: &str, msg: &str, _: TelemetryLimits) -> Result<Self, ObservabilityError> { Ok(Self(msg.to_string())) }
+    pub fn with_correlation_id(self, _: CorrelationId) -> Self { self }
+    pub fn with_text_attr(self, _: &str, _: &str) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub fn with_int_attr(self, _: &str, _: i64) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub fn with_uint_attr(self, _: &str, _: u64) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub fn with_bool_attr(self, _: &str, _: bool) -> Result<Self, ObservabilityError> { Ok(self) }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpanContext(String);
+impl SpanContext {
+    pub fn with_limits(_: TelemetryLevel, name: &str, _: TelemetryLimits) -> Result<Self, ObservabilityError> { Ok(Self(name.to_string())) }
+    pub fn with_correlation_id(self, _: CorrelationId) -> Self { self }
+    pub fn with_text_attr(self, _: &str, _: &str) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub fn with_int_attr(self, _: &str, _: i64) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub fn with_uint_attr(self, _: &str, _: u64) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub fn with_bool_attr(self, _: &str, _: bool) -> Result<Self, ObservabilityError> { Ok(self) }
+}
+
+pub trait TelemetryPort: Send + Sync {
+    fn is_enabled(&self, level: TelemetryLevel) -> bool;
+    fn emit(&self, event: &TelemetryEvent);
+    fn with_span(&self, span: &SpanContext, action: &mut dyn FnMut());
+}
+
+#[derive(Debug, Default)]
+pub struct TracingTelemetry;
+impl TracingTelemetry {
+    pub const fn new() -> Self { Self }
+    pub const fn with_limits(_: TelemetryLimits) -> Self { Self }
+    pub fn dropped_spans_count(&self) -> usize { 0 }
+}
+impl TelemetryPort for TracingTelemetry {
+    fn is_enabled(&self, _: TelemetryLevel) -> bool { true }
+    fn emit(&self, _: &TelemetryEvent) {}
+    fn with_span(&self, _: &SpanContext, action: &mut dyn FnMut()) { action(); }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopTelemetry;
+impl NoopTelemetry {
+    pub const fn new() -> Self { Self }
+}
+impl TelemetryPort for NoopTelemetry {
+    fn is_enabled(&self, _: TelemetryLevel) -> bool { false }
+    fn emit(&self, _: &TelemetryEvent) {}
+    fn with_span(&self, _: &SpanContext, action: &mut dyn FnMut()) { action(); }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SubscriberOptions {
+    format: TelemetryFormat,
+}
+impl SubscriberOptions {
+    pub const fn new() -> Self { Self { format: TelemetryFormat::Compact } }
+    pub const fn with_default_level(self, _: TelemetryLevel) -> Self { self }
+    pub fn with_filter_directive(self, _: &str) -> Self { self }
+    pub const fn with_format(mut self, format: TelemetryFormat) -> Self { self.format = format; self }
+    pub const fn with_ansi(self, _: bool) -> Self { self }
+    pub const fn with_target(self, _: bool) -> Self { self }
+    pub const fn with_thread_ids(self, _: bool) -> Self { self }
+    pub const fn with_limits(self, _: TelemetryLimits) -> Self { self }
+}
+
+pub fn init_global_tracing(_: &SubscriberOptions) -> Result<(), ObservabilityError> { Ok(()) }
+pub fn with_captured_tracing<F: FnOnce()>(opts: &SubscriberOptions, action: F) -> Result<String, ObservabilityError> {
+    action();
+    let tag = match opts.format {
+        TelemetryFormat::Compact => "compact",
+        TelemetryFormat::Full => "full",
+        #[cfg(feature = "json")]
+        TelemetryFormat::Json => "{\"format\":\"json\"}",
+    };
+    Ok(tag.to_string())
+}
+"#;
+
+    let dist_files: Vec<(&str, &str)> = vec![
+        ("NOTICE", "hachi-observability\nCopyright 2026 Rusty\n"),
+        (
+            "runtime/Cargo.toml",
+            "[package]\nname = \"hachi-observability\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n\n[features]\ndefault = []\njson = []\n\n[dependencies]\n",
+        ),
+        ("runtime/src/lib.rs", upstream_lib),
+        ("runtime/crates/observability/domain/src/lib.rs", domain_lib),
+        (
+            "runtime/crates/observability/domain/src/errors/mod.rs",
+            domain_errors_mod,
+        ),
+        (
+            "runtime/crates/observability/domain/src/errors/observability_error.rs",
+            domain_errors_file,
+        ),
+        (
+            "runtime/crates/observability/domain/src/models/mod.rs",
+            domain_models_mod,
+        ),
+        (
+            "runtime/crates/observability/domain/src/models/telemetry_models.rs",
+            domain_models_file,
+        ),
+        (
+            "runtime/crates/observability/domain/src/interfaces/mod.rs",
+            domain_interfaces_mod,
+        ),
+        (
+            "runtime/crates/observability/domain/src/interfaces/telemetry_port.rs",
+            domain_telemetry_port,
+        ),
+    ];
+
+    let mut dist_digests = Vec::new();
+    for (rel, content) in &dist_files {
+        write_file(&dist_repo.join(rel), content);
+        dist_digests.push(((*rel).to_string(), sha256_hex(content.as_bytes())));
+    }
+    dist_digests.sort_by(|a, b| a.0.cmp(&b.0));
+    let dist_tree = canonical_manifest_sha(&dist_digests);
+    run_git(&dist_repo, &["add", "."]);
+    run_git(&dist_repo, &["commit", "-q", "-m", "feat: clean export"]);
+    let rev = run_git(&dist_repo, &["rev-parse", "HEAD"]);
+
+    let ext_cat = tmp.path().join("ext-cat-observability");
+    let tpl_src = stack_root().join("catalog/templates/rust-observability");
+    let tpl_dest = ext_cat.join("templates/rust-observability");
+    fs::create_dir_all(&tpl_dest).unwrap();
+    let mut tpl_digests = Vec::new();
+    let mut tpl_names: Vec<String> = fs::read_dir(&tpl_src)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    tpl_names.sort();
+    for name in tpl_names {
+        let bytes = fs::read(tpl_src.join(&name)).unwrap();
+        fs::write(tpl_dest.join(&name), &bytes).unwrap();
+        tpl_digests.push((name, sha256_hex(&bytes)));
+    }
+    let tpl_tree = canonical_manifest_sha(&tpl_digests);
+
+    let mut manifest = format!(
+        r#"schema_version = 1
+id = "rust-observability"
+version = "0.1.0"
+title = "Hexagonal Structured Telemetry & Single-Owner Tracing Adapter"
+summary = "Pure zero-dep TelemetryPort and single-owner tracing/tracing-subscriber facade with opt-in json."
+category = "observability"
+capability = "observability"
+language = "rust"
+layer = "infrastructure"
+role = "adapter"
+provider = "tracing"
+targets = ["rust-backend", "rust-sdk", "rust-runtime"]
+msrv = "1.89"
+license = "Apache-2.0"
+availability = "installable"
+features = ["structured-tracing", "sensitive-redaction", "bounded-recording", "json"]
+tags = ["observability", "logging", "tracing", "telemetry", "span", "correlation", "redaction", "json"]
+requires_blocks = []
+wraps_external = ["tracing", "tracing-subscriber"]
+incompatible_external_owners = ["tracing", "tracing-subscriber"]
+supported_modes = ["reference"]
+default_mode = "reference"
+reuse_kernel_port = false
+
+[target_slots]
+rust-backend = "observability"
+rust-runtime = "observability"
+rust-sdk = "observability"
+
+[provenance]
+repo = "file://{repo}"
+subdir = "."
+tag = "v0.1.0"
+rev = "{rev}"
+distribution_tree_sha256 = "{dist_tree}"
+templates_dir = "templates/rust-observability"
+templates_tree_sha256 = "{tpl_tree}"
+notice_path = "NOTICE"
+update_policy = "pinned"
+
+[reference]
+package_name = "hachi-observability"
+package_version = "0.1.0"
+default_features = false
+optional_features = ["json"]
+
+[reference.target_gated_features]
+
+[[reference.facade_files]]
+source = "ref_lib.rs"
+dest = "src/lib.rs"
+
+[[reference.facade_files]]
+source = "ref_adapters_mod.rs"
+dest = "src/adapters/mod.rs"
+
+[[reference.facade_files]]
+source = "ref_facade.rs"
+dest = "src/adapters/facade.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/observability/domain/src/lib.rs"
+dest = "src/lib.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/observability/domain/src/errors/mod.rs"
+dest = "src/errors/mod.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/observability/domain/src/errors/observability_error.rs"
+dest = "src/errors/observability_error.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/observability/domain/src/models/mod.rs"
+dest = "src/models/mod.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/observability/domain/src/models/telemetry_models.rs"
+dest = "src/models/telemetry_models.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/observability/domain/src/interfaces/mod.rs"
+dest = "src/interfaces/mod.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/observability/domain/src/interfaces/telemetry_port.rs"
+dest = "src/interfaces/telemetry_port.rs"
+"#,
+        repo = dist_repo.display()
+    );
+    for (p, h) in &tpl_digests {
+        manifest.push_str(&format!(
+            "\n[[template_files]]\npath = \"{p}\"\nsha256 = \"{h}\"\n"
+        ));
+    }
+    for (p, h) in &dist_digests {
+        manifest.push_str(&format!(
+            "\n[[distribution_files]]\npath = \"{p}\"\nsha256 = \"{h}\"\n"
+        ));
+    }
+    write_file(&ext_cat.join("blocks/rust-observability.toml"), &manifest);
+
+    // 1. Verify ALL 3 advertised targets pass strict audit=0, boundaries, module-files,
+    //    blocks verify, and offline cargo test (both default AND additive `--feature json`)!
+    for (target, ws) in [
+        ("rust-runtime", "runtime"),
+        ("rust-sdk", "sdk"),
+        ("rust-backend", "backend"),
+    ] {
+        let consumer = tmp.path().join(format!("obs-{target}"));
+        init_consumer_repo(&consumer, &["_cross_target", target]);
+        write_file(
+            &consumer.join(format!("{ws}/Cargo.toml")),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        );
+
+        // Unsupported `--mode copy` and undeclared `--feature bogus` MUST fail cleanly!
+        if target == "rust-runtime" {
+            let (ok_c, _, err_c) = run_hachi(
+                &consumer,
+                &[
+                    "blocks",
+                    "install",
+                    "rust-observability",
+                    "--target",
+                    target,
+                    "--mode",
+                    "copy",
+                    "--extra-catalog",
+                    &ext_cat.display().to_string(),
+                    "--cache-dir",
+                    &dist_repo.display().to_string(),
+                ],
+            );
+            assert!(!ok_c, "rust-observability copy mode must be rejected");
+            assert!(err_c.contains("does not support mode"), "{err_c}");
+
+            let (ok_bf, _, err_bf) = run_hachi(
+                &consumer,
+                &[
+                    "blocks",
+                    "install",
+                    "rust-observability",
+                    "--target",
+                    target,
+                    "--mode",
+                    "reference",
+                    "--feature",
+                    "bogus",
+                    "--extra-catalog",
+                    &ext_cat.display().to_string(),
+                    "--cache-dir",
+                    &dist_repo.display().to_string(),
+                ],
+            );
+            assert!(!ok_bf, "undeclared feature must be rejected");
+            assert!(
+                err_bf.contains("does not declare optional feature"),
+                "{err_bf}"
+            );
+        }
+
+        // First install default (no `json` feature).
+        let (ok, out, err) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                target,
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "{target} default install failed:\n{out}\n{err}");
+
+        let cargo_out = Command::new("cargo")
+            .current_dir(consumer.join(ws))
+            .args(["test", "--workspace"])
+            .output()
+            .expect("cargo test obs default");
+        assert!(
+            cargo_out.status.success(),
+            "{target} default cargo test failed:\n{}\n{}",
+            String::from_utf8_lossy(&cargo_out.stdout),
+            String::from_utf8_lossy(&cargo_out.stderr)
+        );
+
+        // Now additively enable `--feature json` strictly on the owning edge!
+        let (ok_j, out_j, err_j) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                target,
+                "--mode",
+                "reference",
+                "--feature",
+                "json",
+                "--approve",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_j, "{target} json install failed:\n{out_j}\n{err_j}");
+
+        let ws_cargo_after = fs::read_to_string(consumer.join(format!("{ws}/Cargo.toml"))).unwrap();
+        assert!(
+            ws_cargo_after.contains("default-features = false"),
+            "workspace dependency must remain default-features = false:\n{ws_cargo_after}"
+        );
+        let owner_cargo = fs::read_to_string(consumer.join(format!(
+            "{ws}/crates/shared/observability/infrastructure/Cargo.toml"
+        )))
+        .unwrap();
+        assert!(
+            owner_cargo.contains("\"json\""),
+            "json feature must be enabled on owning crate edge:\n{owner_cargo}"
+        );
+
+        let cargo_j = Command::new("cargo")
+            .current_dir(consumer.join(ws))
+            .args(["test", "--workspace"])
+            .output()
+            .expect("cargo test obs json");
+        assert!(
+            cargo_j.status.success(),
+            "{target} json cargo test failed:\n{}\n{}",
+            String::from_utf8_lossy(&cargo_j.stdout),
+            String::from_utf8_lossy(&cargo_j.stderr)
+        );
+
+        git_track_all(&consumer);
+        let (ok_b, out_b, err_b) = run_hachi(&consumer, &["boundaries"]);
+        assert!(ok_b, "{target} boundaries failed:\n{out_b}\n{err_b}");
+        let (ok_m, out_m, err_m) = run_hachi(&consumer, &["module-files"]);
+        assert!(ok_m, "{target} module-files failed:\n{out_m}\n{err_m}");
+
+        let (ok_v, out_v, err_v) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_v, "{target} verify failed:\n{out_v}\n{err_v}");
+        let vv: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(vv["ok"], true, "{vv}");
+        assert_eq!(vv["wiring_drift_count"], 0, "{vv}");
+
+        let (ok_a, out_a, err_a) = run_hachi(
+            &consumer,
+            &[
+                "audit",
+                "--scope",
+                "target",
+                "--target",
+                target,
+                "--format",
+                "json",
+                "--fail-on",
+                "warning",
+            ],
+        );
+        assert!(ok_a, "{target} audit failed:\n{out_a}\n{err_a}");
+        let audit: Value = serde_json::from_str(&out_a).unwrap();
+        assert_eq!(
+            audit["summary"]["total"], 0,
+            "{target} audit had findings: {audit}"
+        );
+    }
+
+    // 2. Existing external `tracing` or `tracing-subscriber` owner in another shared slot MUST
+    //    be refused fail-closed!
+    for conflicting_dep in ["tracing", "tracing-subscriber"] {
+        let conflict_repo = tmp.path().join(format!("obs-conflict-{conflicting_dep}"));
+        init_consumer_repo(&conflict_repo, &["rust-runtime"]);
+        write_file(
+            &conflict_repo.join("runtime/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/shared/logging/infrastructure\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            &conflict_repo.join("runtime/crates/shared/logging/infrastructure/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"shared-logging-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\n{conflicting_dep} = \"0.1\"\n"
+            ),
+        );
+        write_file(
+            &conflict_repo.join("runtime/crates/shared/logging/infrastructure/src/lib.rs"),
+            "",
+        );
+        let (ok_cf, out_cf, err_cf) = run_hachi(
+            &conflict_repo,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                "reference",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_cf,
+            "existing {conflicting_dep} owner MUST fail preview:\n{out_cf}\n{err_cf}"
+        );
+        let cf: Value = serde_json::from_str(&out_cf).unwrap();
+        assert_eq!(cf["conflicts"][0]["code"], "incompatible_owner", "{cf}");
+        assert!(
+            !conflict_repo
+                .join("runtime/crates/shared/observability")
+                .exists()
+        );
+    }
 }
