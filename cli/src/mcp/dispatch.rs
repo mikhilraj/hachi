@@ -48,7 +48,10 @@ impl McpServer {
         // `repo_path` selects the repository, so it is used byte-for-byte as given: trimming
         // would silently redirect `consumer ` to its sibling `consumer`. It must be absolute, as
         // advertised: a relative path would resolve against this server's working directory.
-        let repo_key = if graph_fields(name).is_some() || name == "hachi_workflow_start" {
+        let repo_key = if graph_fields(name).is_some()
+            || name == "hachi_workflow_start"
+            || name.starts_with("hachi_blocks_")
+        {
             "repo_dir"
         } else {
             "repo_path"
@@ -331,6 +334,135 @@ impl McpServer {
                 // carries the full report (`passed`, `exit_code`, `timed_out`, `stdout`, `stderr`).
                 let is_error = !res.passed || res.timed_out;
                 to_pretty_json(&res).map(|text| ToolBody { text, is_error })
+            }
+            "hachi_blocks_search" => {
+                let repo = repo_path()?;
+                let str_vec = |key: &str| -> std::result::Result<Vec<String>, ToolCallError> {
+                    Ok(paths(key)?.into_iter().map(str::to_owned).collect())
+                };
+                let path_vec =
+                    |key: &str| -> std::result::Result<Vec<std::path::PathBuf>, ToolCallError> {
+                        Ok(paths(key)?
+                            .into_iter()
+                            .map(std::path::PathBuf::from)
+                            .collect())
+                    };
+                let installable_only = match args.get("installable_only") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(ToolCallError::InvalidParams(
+                            "installable_only must be a boolean".into(),
+                        ));
+                    }
+                };
+                let query = blocks_application::domain::search::SearchQuery {
+                    query: opt_str("query")?.unwrap_or_default().to_owned(),
+                    target: opt_str("target")?.map(str::to_owned),
+                    language: opt_str("language")?.map(str::to_owned),
+                    layer: opt_str("layer")?.map(str::to_owned),
+                    role: crate::blocks::parse_opt_role(opt_str("role")?).map_err(invalid)?,
+                    provider: opt_str("provider")?.map(str::to_owned),
+                    msrv: opt_str("msrv")?.map(str::to_owned),
+                    license_allowlist: str_vec("licenses")?,
+                    mode: crate::blocks::parse_opt_mode(opt_str("mode")?).map_err(invalid)?,
+                    installable_only,
+                    required_features: str_vec("features")?,
+                    cursor: opt_str("cursor")?.map(str::to_owned),
+                    limit: opt_uint("limit", 1)?.unwrap_or(10),
+                    max_bytes: max_bytes()?,
+                };
+                let text = crate::blocks::mcp_search(
+                    repo,
+                    offline,
+                    query,
+                    path_vec("extra_catalogs")?,
+                    path_vec("cache_dirs")?,
+                )
+                .map_err(ToolCallError::ToolError)?;
+                Ok(ToolBody::ok(text))
+            }
+            "hachi_blocks_show" => {
+                let repo = repo_path()?;
+                let id = req_str("id")?;
+                let path_vec =
+                    |key: &str| -> std::result::Result<Vec<std::path::PathBuf>, ToolCallError> {
+                        Ok(paths(key)?
+                            .into_iter()
+                            .map(std::path::PathBuf::from)
+                            .collect())
+                    };
+                let val = crate::blocks::mcp_show(
+                    repo,
+                    offline,
+                    id,
+                    path_vec("extra_catalogs")?,
+                    path_vec("cache_dirs")?,
+                )
+                .map_err(ToolCallError::ToolError)?;
+                to_pretty_json(&val).map(ToolBody::ok)
+            }
+            "hachi_blocks_install" => {
+                let repo = repo_path()?;
+                let str_vec = |key: &str| -> std::result::Result<Vec<String>, ToolCallError> {
+                    Ok(paths(key)?.into_iter().map(str::to_owned).collect())
+                };
+                let path_vec =
+                    |key: &str| -> std::result::Result<Vec<std::path::PathBuf>, ToolCallError> {
+                        Ok(paths(key)?
+                            .into_iter()
+                            .map(std::path::PathBuf::from)
+                            .collect())
+                    };
+                let ref_source = crate::blocks::parse_ref_source(
+                    opt_str("reference_source")?.unwrap_or("git-rev"),
+                )
+                .map_err(invalid)?;
+                let req = blocks_application::install::InstallRequest {
+                    block_id: req_str("id")?.to_owned(),
+                    target: req_str("target")?.to_owned(),
+                    workspace_root: opt_str("workspace_root")?.map(str::to_owned),
+                    mode: crate::blocks::parse_opt_mode(opt_str("mode")?).map_err(invalid)?,
+                    reference_source: ref_source,
+                    reference_git_override: opt_str("reference_git_url")?.map(str::to_owned),
+                    requested_features: str_vec("features")?,
+                    msrv: opt_str("msrv")?.map(str::to_owned),
+                    license_allowlist: str_vec("licenses")?,
+                };
+                let (val, ok) = crate::blocks::mcp_install_preview(
+                    &self.graphs,
+                    repo,
+                    offline,
+                    req,
+                    path_vec("extra_catalogs")?,
+                    path_vec("cache_dirs")?,
+                )
+                .map_err(ToolCallError::ToolError)?;
+                to_pretty_json(&val).map(|text| ToolBody {
+                    text,
+                    is_error: !ok,
+                })
+            }
+            "hachi_blocks_verify" => {
+                let repo = repo_path()?;
+                let path_vec =
+                    |key: &str| -> std::result::Result<Vec<std::path::PathBuf>, ToolCallError> {
+                        Ok(paths(key)?
+                            .into_iter()
+                            .map(std::path::PathBuf::from)
+                            .collect())
+                    };
+                let (val, ok) = crate::blocks::mcp_verify(
+                    repo,
+                    offline,
+                    path_vec("extra_catalogs")?,
+                    path_vec("cache_dirs")?,
+                )
+                .map_err(ToolCallError::ToolError)?;
+                to_pretty_json(&val).map(|text| ToolBody {
+                    text,
+                    is_error: !ok,
+                })
             }
             other => Err(ToolCallError::InvalidParams(format!(
                 "unknown tool '{other}'"

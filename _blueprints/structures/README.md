@@ -23,7 +23,7 @@ cargo run --manifest-path cli/Cargo.toml -p hachi-devtools -- serve --stack-root
 
 | Target | Total | folder-structures | design-rules | code-structures | comment-structures | compliance |
 |---|---:|---:|---:|---:|---:|---:|
-| [`_cross_target`](_cross_target.md) | 37 | 10 | 23 | 0 | 3 | 1 |
+| [`_cross_target`](_cross_target.md) | 38 | 10 | 24 | 0 | 3 | 1 |
 | [`rust-backend`](rust-backend.md) | 782 | 54 | 93 | 114 | 520 | 1 |
 | [`rust-sdk`](rust-sdk.md) | 614 | 38 | 88 | 79 | 408 | 1 |
 | [`kotlin-sdk`](kotlin-sdk.md) | 493 | 34 | 87 | 81 | 290 | 1 |
@@ -52,7 +52,7 @@ cargo run --manifest-path cli/Cargo.toml -p hachi-devtools -- serve --stack-root
 | [`goose-sdk`](goose-sdk.md) | 100 | 19 | 22 | 18 | 40 | 1 |
 | [`goose-runtime`](goose-runtime.md) | 97 | 18 | 22 | 20 | 36 | 1 |
 
-**5808 files across the 28 generated target folders.**
+**5809 files across the 28 generated target folders.**
 
 ## Planned repository layout
 

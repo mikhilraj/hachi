@@ -150,10 +150,13 @@ impl McpServer {
                     "isError": body.is_error
                 });
                 if self.structured_output()
-                    && (!body.is_error || name == "hachi_apply_plan")
+                    && (!body.is_error
+                        || name == "hachi_apply_plan"
+                        || name.starts_with("hachi_blocks_"))
                     && (graph_fields(name).is_some()
                         || compiler::keys(name).is_some()
-                        || name.starts_with("hachi_workflow_"))
+                        || name.starts_with("hachi_workflow_")
+                        || name.starts_with("hachi_blocks_"))
                 {
                     // Parse the exact budgeted text so truncation and counters agree.
                     let Ok(value @ Value::Object(_)) = serde_json::from_str(&body.text) else {

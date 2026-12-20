@@ -200,9 +200,9 @@ args = ["mcp"]
 </details>
 
 <details>
-<summary><strong>MCP tools &amp; protocol details (25 tools)</strong></summary>
+<summary><strong>MCP tools &amp; protocol details (29 tools)</strong></summary>
 
-`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 25 tools.
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes 29 tools.
 
 | Tool | Read-Only | Purpose |
 |---|---|---|
@@ -231,6 +231,10 @@ args = ["mcp"]
 | `hachi_apply_plan` | No | Applies an explicitly approved preview change plan with path containment, SHA-256 preconditions, and rollback |
 | `hachi_export_clean` | No | Previews files, removed markers and remaining traces. Only `approve: true` writes to an absolute `output_dir` outside `repo_dir`. |
 | `hachi_check_commits` | Yes | Shows local guidelines or validates a message or Git history with the same rules as `hachi check-commits` |
+| `hachi_blocks_search` | Yes | Checks workspace-local owners first, then searches the pre-indexed building-block catalog under a strict byte budget |
+| `hachi_blocks_show` | Yes | Inspects one building block's full manifest, availability, target slots, provenance and digest counts |
+| `hachi_blocks_install` | Yes | Previews a verified `hachi.change_plan/v1` for adopting a building block (apply exclusively via `hachi_apply_plan`) |
+| `hachi_blocks_verify` | Yes | Verifies `.hachi/blocks.lock.toml` file hashes, catalog digest integrity, local edit drift and live Cargo/owner wiring |
 
 ### Prepare a release
 
@@ -260,6 +264,7 @@ The `hachi.agent/v1` envelope contains `token`, `workflow`, `scope`, `snapshot_i
 | `scaffold` | `layout` of `skeleton`, `stub` or `complete` | A layout or module exists and module names are unique per target |
 | `documentation` | `audience` string array | Applicable comment templates or checklist rows exist |
 | `review` | `public_api` boolean | Contract index and active target bindings resolve |
+| `blocks` | `capability` string | Reuse-first building-block discovery, ownership check, preview plan and lock verification |
 
 Choose a scope and supply only its listed selection arguments. If omitted, `repo_dir` defaults to the server working directory.
 

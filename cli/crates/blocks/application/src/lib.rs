@@ -1,0 +1,8 @@
+//! Application use cases and hexagonal ports for Hachi's building-block catalog.
+
+pub mod install;
+pub mod ports;
+pub mod search;
+pub mod verify;
+
+pub use blocks_domain as domain;

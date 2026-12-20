@@ -1,0 +1,415 @@
+//! Core domain types for immutable catalog indexes, block manifests, local owners, and lockfiles.
+
+use std::collections::BTreeMap;
+
+/// Architectural role played by a building block inside Hexagonal DDD.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum BlockRole {
+    Port,
+    Adapter,
+    Facade,
+}
+
+impl BlockRole {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "port" => Some(Self::Port),
+            "adapter" => Some(Self::Adapter),
+            "facade" => Some(Self::Facade),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Port => "port",
+            Self::Adapter => "adapter",
+            Self::Facade => "facade",
+        }
+    }
+}
+
+/// Adoption mode for a building block.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum InstallMode {
+    Reference,
+    Copy,
+    Create,
+}
+
+impl InstallMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "reference" => Some(Self::Reference),
+            "copy" => Some(Self::Copy),
+            "create" => Some(Self::Create),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reference => "reference",
+            Self::Copy => "copy",
+            Self::Create => "create",
+        }
+    }
+}
+
+/// Controlled upgrade policy pinned in manifests and consumer lockfiles.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum UpdatePolicy {
+    Pinned,
+    SemverMinor,
+    ManualAudit,
+}
+
+impl UpdatePolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pinned" => Some(Self::Pinned),
+            "semver-minor" => Some(Self::SemverMinor),
+            "manual-audit" => Some(Self::ManualAudit),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::SemverMinor => "semver-minor",
+            Self::ManualAudit => "manual-audit",
+        }
+    }
+}
+
+/// Layered catalog origin ordered from lowest to highest precedence.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CatalogSourceKind {
+    Stack,
+    External,
+    ProjectLocal,
+}
+
+impl CatalogSourceKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "stack" => Some(Self::Stack),
+            "external" => Some(Self::External),
+            "project-local" => Some(Self::ProjectLocal),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stack => "stack",
+            Self::External => "external",
+            Self::ProjectLocal => "project-local",
+        }
+    }
+}
+
+/// Whether a catalog entry carries a verified installable bundle or is metadata-only.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum BlockAvailability {
+    Installable,
+    MetadataOnly,
+}
+
+impl BlockAvailability {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "installable" => Some(Self::Installable),
+            "metadata_only" => Some(Self::MetadataOnly),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Installable => "installable",
+            Self::MetadataOnly => "metadata_only",
+        }
+    }
+}
+
+/// Lightweight pre-indexed metadata entry loaded from `catalog/index.toml` during search.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogIndexEntry {
+    pub source_kind: CatalogSourceKind,
+    pub id: String,
+    pub version: String,
+    pub manifest_path: String,
+    pub manifest_sha256: String,
+    pub title: String,
+    pub summary: String,
+    pub category: String,
+    pub capability: String,
+    pub language: String,
+    pub layer: String,
+    pub role: BlockRole,
+    pub provider: String,
+    pub targets: Vec<String>,
+    pub msrv: String,
+    pub license: String,
+    pub availability: BlockAvailability,
+    pub features: Vec<String>,
+    pub tags: Vec<String>,
+    pub requires_blocks: Vec<String>,
+    pub wraps_external: Vec<String>,
+    pub supported_modes: Vec<InstallMode>,
+    pub default_mode: InstallMode,
+    pub reuse_kernel_port: bool,
+}
+
+/// Immutable catalog metadata snapshot keyed deterministically by `(source_kind, id, version)`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CatalogSnapshot {
+    pub catalog_id: String,
+    pub catalog_version: String,
+    pub index_sha256: String,
+    pub entries: Vec<CatalogIndexEntry>,
+    pub warnings: Vec<String>,
+}
+
+/// Provenance and cryptographic digests pinned in a full block manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockProvenance {
+    pub source_kind: CatalogSourceKind,
+    pub repo: String,
+    pub subdir: String,
+    pub tag: String,
+    pub rev: String,
+    pub distribution_tree_sha256: String,
+    pub templates_dir: String,
+    pub templates_tree_sha256: String,
+    pub notice_path: String,
+    pub update_policy: UpdatePolicy,
+}
+
+/// File copy mapping from a verified template or distribution root into a consumer crate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CopyMapping {
+    pub from: CopySource,
+    pub source: String,
+    pub dest: String,
+}
+
+/// Source tree for a `CopyMapping`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopySource {
+    Template,
+    Distribution,
+}
+
+impl CopySource {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "template" => Some(Self::Template),
+            "distribution" => Some(Self::Distribution),
+            _ => None,
+        }
+    }
+}
+
+/// Pinned external package coordinates and thin facade mappings for `reference` mode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferenceSpec {
+    pub package_name: String,
+    pub package_version: String,
+    pub default_features: bool,
+    pub optional_features: Vec<String>,
+    pub target_gated_features: BTreeMap<String, String>,
+    pub facade_files: Vec<CopyMapping>,
+    pub kernel_facade_files: Vec<CopyMapping>,
+}
+
+/// Expected SHA-256 digest of one file in a verified tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileDigest {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// Complete block manifest loaded on demand for `show`, `install`, and `verify`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlockManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub version: String,
+    pub title: String,
+    pub summary: String,
+    pub category: String,
+    pub capability: String,
+    pub language: String,
+    pub layer: String,
+    pub role: BlockRole,
+    pub provider: String,
+    pub targets: Vec<String>,
+    pub msrv: String,
+    pub license: String,
+    pub availability: BlockAvailability,
+    pub features: Vec<String>,
+    pub tags: Vec<String>,
+    pub requires_blocks: Vec<String>,
+    pub wraps_external: Vec<String>,
+    pub incompatible_external_owners: Vec<String>,
+    pub supported_modes: Vec<InstallMode>,
+    pub default_mode: InstallMode,
+    pub reuse_kernel_port: bool,
+    pub target_slots: BTreeMap<String, String>,
+    pub provenance: BlockProvenance,
+    pub reference: Option<ReferenceSpec>,
+    pub port_copy_files: Vec<CopyMapping>,
+    pub copy_files: Vec<CopyMapping>,
+    pub kernel_copy_files: Vec<CopyMapping>,
+    pub template_files: Vec<FileDigest>,
+    pub distribution_files: Vec<FileDigest>,
+}
+
+impl BlockManifest {
+    /// Resolve the capability slot name for `target` (e.g. `time` on `rust-backend`, `clock` on `rust-runtime`).
+    pub fn slot_for_target(&self, target: &str) -> String {
+        self.target_slots
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| self.capability.clone())
+    }
+
+    pub fn rust_crate_rel_dir(&self, workspace_root: &str, slot: &str, layer: &str) -> String {
+        format!("{workspace_root}/crates/shared/{slot}/{layer}")
+    }
+
+    pub fn rust_package_name(slot: &str, layer: &str) -> String {
+        format!("shared-{slot}-{layer}")
+    }
+
+    pub fn rust_lib_name(slot: &str, layer: &str) -> String {
+        format!(
+            "shared_{}_{}",
+            slot.replace('-', "_"),
+            layer.replace('-', "_")
+        )
+    }
+
+    pub fn resolve_mode(&self, requested: Option<InstallMode>) -> Result<InstallMode, String> {
+        let mode = match requested {
+            Some(InstallMode::Create) => {
+                return Err("cannot install a catalog block in create mode".into());
+            }
+            Some(explicit) => explicit,
+            None => self.default_mode,
+        };
+        if !self.supported_modes.contains(&mode) {
+            let supported = self
+                .supported_modes
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "block '{}' does not support mode '{}' (supported: {})",
+                self.id,
+                mode.as_str(),
+                supported
+            ));
+        }
+        Ok(mode)
+    }
+}
+
+/// Workspace-local owner discovered before consulting the shared catalog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalOwner {
+    pub target: String,
+    pub workspace_root: String,
+    pub slot: String,
+    pub layer: String,
+    pub crate_path: String,
+    pub package_name: String,
+    pub owns_external: Vec<String>,
+    pub source: String,
+    pub is_kernel_port: bool,
+}
+
+/// Snapshot of workspace-local owners & existing Cargo metadata (invalidated on workspace changes).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkspaceLocalView {
+    pub has_shared_kernel_domain: bool,
+    pub owners: Vec<LocalOwner>,
+}
+
+/// One locked file tracked in `.hachi/blocks.lock.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockedFile {
+    pub path: String,
+    pub base_sha256: String,
+}
+
+/// One installed building block recorded in `.hachi/blocks.lock.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LockedBlock {
+    pub id: String,
+    pub version: String,
+    pub target: String,
+    pub workspace_root: String,
+    pub slot: String,
+    pub capability: String,
+    pub mode: InstallMode,
+    pub used_kernel_port: bool,
+    pub license: String,
+    pub msrv: String,
+    pub source_kind: CatalogSourceKind,
+    pub repo: String,
+    pub tag: String,
+    pub rev: String,
+    pub distribution_tree_sha256: String,
+    pub templates_tree_sha256: String,
+    pub notice_sha256: Option<String>,
+    pub update_policy: UpdatePolicy,
+    pub reference_package: Option<String>,
+    pub reference_version: Option<String>,
+    pub reference_features: Vec<String>,
+    pub target_gated_features: BTreeMap<String, String>,
+    pub installed_members: Vec<String>,
+    pub owner_key: String,
+    pub files: Vec<LockedFile>,
+}
+
+/// Consumer lockfile persisted at `.hachi/blocks.lock.toml`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BlocksLock {
+    pub schema_version: u32,
+    pub blocks: BTreeMap<String, LockedBlock>,
+}
+
+impl BlocksLock {
+    pub fn new() -> Self {
+        Self {
+            schema_version: 1,
+            blocks: BTreeMap::new(),
+        }
+    }
+
+    pub fn key(target: &str, block_id: &str) -> String {
+        format!("{target}::{block_id}")
+    }
+
+    pub fn installed_ids_for_target(&self, target: &str) -> Vec<String> {
+        self.blocks
+            .values()
+            .filter(|b| b.target == target)
+            .map(|b| b.id.clone())
+            .collect()
+    }
+
+    pub fn find_file_base_sha256(&self, repo_rel_path: &str) -> Option<(&LockedBlock, &str)> {
+        for block in self.blocks.values() {
+            if let Some(entry) = block.files.iter().find(|f| f.path == repo_rel_path) {
+                return Some((block, entry.base_sha256.as_str()));
+            }
+        }
+        None
+    }
+}

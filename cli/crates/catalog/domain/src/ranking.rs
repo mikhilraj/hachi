@@ -132,6 +132,30 @@ fn is_dep_task(task_lc: &str) -> bool {
     .any(|kw| task_lc.contains(kw))
 }
 
+fn is_capability_task(task_lc: &str) -> bool {
+    [
+        "block",
+        "catalog",
+        "capability",
+        "reusable",
+        "clock",
+        "network",
+        "identity",
+        "crypto",
+        "observability",
+        "wrapper",
+        "crate",
+        "package",
+        "cargo.toml",
+        "package.json",
+        "owner",
+        "firewall",
+        "external",
+    ]
+    .iter()
+    .any(|kw| task_lc.contains(kw))
+}
+
 fn is_layer_task(task_lc: &str) -> bool {
     [
         "layer",
@@ -178,6 +202,7 @@ pub struct TaskRequirements<'a> {
     layer_indexes: Vec<String>,
     layers: bool,
     dependencies: bool,
+    capabilities: bool,
     terms: &'a [String],
 }
 
@@ -196,6 +221,7 @@ impl<'a> TaskRequirements<'a> {
                 .collect(),
             layers: has_files || !matched_layers.is_empty() || is_layer_task(&task),
             dependencies: is_dep_task(&task),
+            capabilities: is_capability_task(&task),
             terms,
         }
     }
@@ -224,6 +250,9 @@ impl<'a> TaskRequirements<'a> {
         }
         if rule.path.starts_with("product/overrides/") {
             return Some(ActiveOverride);
+        }
+        if self.capabilities && rule.target == ARBITER && id == "reusable-building-blocks" {
+            return Some(DependencyOwnership);
         }
         if rule.target == ARBITER && SAFETY_CRITICAL_RULES.contains(&id.as_str()) {
             let category = rule.category.to_ascii_lowercase();

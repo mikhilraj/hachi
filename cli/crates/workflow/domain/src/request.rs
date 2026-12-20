@@ -21,7 +21,8 @@ macro_rules! choices {
 
 choices!(Workflow {
     Contracts => "contracts", Scaffold => "scaffold",
-    Documentation => "documentation", Review => "review"
+    Documentation => "documentation", Review => "review",
+    Blocks => "blocks"
 });
 choices!(Scope {
     Repository => "repository", Target => "target", Module => "module",
@@ -145,6 +146,12 @@ impl Workflow {
                 "Public API",
                 Kind::Boolean,
                 "Does this affect a public API?",
+            ),
+            Workflow::Blocks => (
+                "capability",
+                "Capability",
+                Kind::Text,
+                "Which shared capability or block are you adopting (check local owners first, then hachi_blocks_search -> hachi_blocks_show -> hachi_blocks_install -> hachi_apply_plan -> hachi_blocks_verify, or hachi_scaffold on miss)?",
             ),
         };
         Blank {

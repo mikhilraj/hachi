@@ -162,6 +162,12 @@ pub enum Command {
         fail_on: String,
     },
 
+    /// Search, inspect, preview/install, and verify reusable shared building blocks.
+    Blocks {
+        #[command(subcommand)]
+        action: BlocksAction,
+    },
+
     /// Manage and verify cross-repository versioned contract artifacts (S-69).
     Contracts {
         #[command(subcommand)]
@@ -186,10 +192,100 @@ pub enum Command {
     /// Use `repo_path` or `repo_dir` on queries and a token for workflow steps. The server reads no
     /// repository at startup. The offline setting applies to the server's cache mode.
     ///
-    /// Use tools/list for the 25 tools, prompts/list for guided workflows and
+    /// Use tools/list for the 29 tools, prompts/list for guided workflows and
     /// resources/templates/list for the read-only
     /// summary, target and contract resources of the last eight graph snapshots.
     Mcp,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BlocksAction {
+    /// Discover local owners first, then search the immutable catalog index within a strict byte cap.
+    Search {
+        /// Free-text capability/provider intent (optional when browsing by filters).
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        layer: Option<String>,
+        #[arg(long, value_parser = ["port", "adapter", "facade"])]
+        role: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        msrv: Option<String>,
+        #[arg(long = "license")]
+        licenses: Vec<String>,
+        #[arg(long, value_parser = ["reference", "copy"])]
+        mode: Option<String>,
+        #[arg(long)]
+        installable_only: bool,
+        #[arg(long = "feature")]
+        features: Vec<String>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        #[arg(long, default_value_t = 16_384)]
+        max_bytes: usize,
+        #[arg(long = "extra-catalog")]
+        extra_catalogs: Vec<PathBuf>,
+        #[arg(long = "cache-dir")]
+        cache_dirs: Vec<PathBuf>,
+        #[arg(long, default_value = "json", value_parser = ["json", "text"])]
+        format: String,
+    },
+    /// Show full manifest, provenance, availability, and digests for one block ID on demand.
+    Show {
+        id: String,
+        #[arg(long = "extra-catalog")]
+        extra_catalogs: Vec<PathBuf>,
+        #[arg(long = "cache-dir")]
+        cache_dirs: Vec<PathBuf>,
+        #[arg(long, default_value = "json", value_parser = ["json", "text"])]
+        format: String,
+    },
+    /// Preview a `hachi.change_plan/v1` (default) or apply atomically via `hachi_apply_plan` (`--approve`).
+    Install {
+        id: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        workspace_root: Option<String>,
+        #[arg(long, value_parser = ["reference", "copy"])]
+        mode: Option<String>,
+        #[arg(long, default_value = "git-rev", value_parser = ["git-rev", "version"])]
+        reference_source: String,
+        #[arg(long)]
+        reference_git_url: Option<String>,
+        #[arg(long = "feature")]
+        features: Vec<String>,
+        #[arg(long)]
+        msrv: Option<String>,
+        #[arg(long = "license")]
+        licenses: Vec<String>,
+        /// Apply the previewed ChangePlan via Hachi's transactional journal (returns compact receipt).
+        #[arg(long)]
+        approve: bool,
+        #[arg(long = "extra-catalog")]
+        extra_catalogs: Vec<PathBuf>,
+        #[arg(long = "cache-dir")]
+        cache_dirs: Vec<PathBuf>,
+        #[arg(long, default_value = "json", value_parser = ["json", "text"])]
+        format: String,
+    },
+    /// Verify `.hachi/blocks.lock.toml`, catalog integrity, local edit drift, and actual Cargo/owner wiring.
+    Verify {
+        #[arg(long = "extra-catalog")]
+        extra_catalogs: Vec<PathBuf>,
+        #[arg(long = "cache-dir")]
+        cache_dirs: Vec<PathBuf>,
+        #[arg(long, default_value = "json", value_parser = ["json", "text"])]
+        format: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -96,6 +96,10 @@ impl Evidence {
                 self.comments > 0 || self.checks > 0,
             ),
             Workflow::Review => ("Product contract index passes review", self.contracts_ok),
+            Workflow::Blocks => (
+                "Active target scope ready for local-owner check, catalog search, preview install, transactional apply, and verification",
+                self.modules_ok && (self.targets > 0 || self.layouts > 0),
+            ),
         };
         [
             (

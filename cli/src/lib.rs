@@ -1,5 +1,6 @@
 //! Clone-independent CLI and scoped MCP server for the hachi reusable stack (S-67).
 
+pub mod blocks;
 pub mod cache;
 pub mod commands;
 mod commits;

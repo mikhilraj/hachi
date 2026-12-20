@@ -1,0 +1,789 @@
+//! Preview-only building-block install planner emitting operations for `hachi_apply_plan`.
+
+use crate::ports::{
+    CatalogStore, CrateDepEdgeSpec, DigestPort, OwnerEntrySpec, WorkspaceDepSpec, WorkspaceStore,
+};
+use blocks_domain::closure::resolve_closure;
+use blocks_domain::model::{
+    BlockAvailability, BlockManifest, BlocksLock, CopySource, InstallMode, LockedBlock, LockedFile,
+};
+use blocks_domain::plan::{
+    BlockInstallPlan, InstallConflict, PlanAction, PlannedOp, ResolvedPackagePin,
+    canonical_tree_manifest, unified_diff,
+};
+use blocks_domain::semver::msrv_compatible;
+use shared_kernel_domain::error::{HachiError, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const LOCK_REL_PATH: &str = ".hachi/blocks.lock.toml";
+
+/// Explicit source reference style for `reference` mode (`git` rev vs version pin).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReferenceSourceMode {
+    /// Exact Git repo URL + full 40-char commit rev (`git = "...", rev = "..."`).
+    #[default]
+    GitRev,
+    /// Exact SemVer version pin (`version = "=0.1.0"`, e.g. registry or prepared offline cache).
+    VersionPin,
+}
+
+#[derive(Clone, Debug)]
+pub struct InstallRequest {
+    pub block_id: String,
+    pub target: String,
+    pub workspace_root: Option<String>,
+    pub mode: Option<InstallMode>,
+    pub reference_source: ReferenceSourceMode,
+    /// Optional local git URL override (e.g. `file:///...` for isolated offline git testing).
+    pub reference_git_override: Option<String>,
+    pub requested_features: Vec<String>,
+    pub msrv: Option<String>,
+    pub license_allowlist: Vec<String>,
+}
+
+pub fn default_workspace_root(target: &str) -> Result<&'static str> {
+    match target {
+        "rust-backend" => Ok("backend"),
+        "rust-sdk" => Ok("sdk"),
+        "rust-runtime" => Ok("runtime"),
+        "wasm-runtime" => Ok("wasm"),
+        "desktop" => Ok("desktop"),
+        "graphics" => Ok("graphics"),
+        other => Err(HachiError::InvalidArgument(format!(
+            "unsupported Rust target '{other}' (expected rust-backend, rust-sdk, rust-runtime, wasm-runtime, desktop, or graphics)"
+        ))),
+    }
+}
+
+/// Build a preview-only `BlockInstallPlan` bound to the active catalog snapshot and live files.
+///
+/// Never mutates disk; callers execute approved plans exclusively through `hachi_apply_plan`.
+pub fn plan_install(
+    catalog: &impl CatalogStore,
+    workspace: &impl WorkspaceStore,
+    digest: &impl DigestPort,
+    request: &InstallRequest,
+) -> Result<BlockInstallPlan> {
+    let index = catalog.load_index()?;
+    let ws_root = match &request.workspace_root {
+        Some(explicit) if !explicit.trim().is_empty() => {
+            explicit.trim().trim_end_matches('/').to_string()
+        }
+        _ => default_workspace_root(&request.target)?.to_string(),
+    };
+
+    // Load the requested manifest and any transitive `requires_blocks` on demand.
+    let mut loaded: BTreeMap<String, BlockManifest> = BTreeMap::new();
+    let mut stack = vec![request.block_id.clone()];
+    while let Some(id) = stack.pop() {
+        if loaded.contains_key(&id) {
+            continue;
+        }
+        let manifest = catalog.load_manifest(&id)?;
+        for req in &manifest.requires_blocks {
+            if !loaded.contains_key(req) {
+                stack.push(req.clone());
+            }
+        }
+        loaded.insert(id, manifest);
+    }
+    let closure = resolve_closure(&loaded, &request.block_id)?;
+
+    let local_view = workspace.scan_local_owners(Some(&request.target))?;
+    let existing_lock = workspace.read_lock()?;
+    let mut updated_lock = existing_lock.clone();
+    if updated_lock.schema_version == 0 {
+        updated_lock.schema_version = 1;
+    }
+
+    let mut operations: Vec<PlannedOp> = Vec::new();
+    let mut conflicts: Vec<InstallConflict> = Vec::new();
+    let mut warnings: Vec<String> = index.warnings.clone();
+    let mut new_members: Vec<String> = Vec::new();
+    let mut new_ws_deps: Vec<WorkspaceDepSpec> = Vec::new();
+    let mut new_owners: Vec<OwnerEntrySpec> = Vec::new();
+    let mut resolved_packages: Vec<ResolvedPackagePin> = Vec::new();
+
+    for &block in &closure {
+        validate_block_compatibility(block, request)?;
+
+        let mode = block
+            .resolve_mode(if block.id == request.block_id {
+                request.mode
+            } else {
+                request.mode.filter(|m| block.supported_modes.contains(m))
+            })
+            .map_err(HachiError::InvalidArgument)?;
+
+        if block.language != "rust" {
+            return Err(HachiError::InvalidArgument(format!(
+                "Rust pilot installer supports language 'rust' only (got '{}' for '{}')",
+                block.language, block.id
+            )));
+        }
+
+        let slot = block.slot_for_target(&request.target);
+        let owner_key = format!("{slot}-{}", block.layer);
+
+        // Reuse existing `shared-kernel-domain` when present & supported so we NEVER duplicate Timestamp/Clock!
+        let use_kernel_port = block.reuse_kernel_port && local_view.has_shared_kernel_domain;
+
+        let needs_distribution = (!use_kernel_port && !block.port_copy_files.is_empty())
+            || match mode {
+                InstallMode::Copy => {
+                    let mappings = if use_kernel_port && !block.kernel_copy_files.is_empty() {
+                        &block.kernel_copy_files
+                    } else {
+                        &block.copy_files
+                    };
+                    mappings.iter().any(|m| m.from == CopySource::Distribution)
+                }
+                InstallMode::Reference => block
+                    .reference
+                    .as_ref()
+                    .map(|r| {
+                        let files = if use_kernel_port && !r.kernel_facade_files.is_empty() {
+                            &r.kernel_facade_files
+                        } else {
+                            &r.facade_files
+                        };
+                        files.iter().any(|m| m.from == CopySource::Distribution)
+                    })
+                    .unwrap_or(false),
+                InstallMode::Create => false,
+            };
+        verify_block_integrity(catalog, digest, block, needs_distribution)?;
+
+        // Check incompatible existing external crate owners (e.g. existing `reqwest` in `shared/http/infrastructure`).
+        for forbidden in &block.incompatible_external_owners {
+            for existing in &local_view.owners {
+                if existing.target == request.target
+                    && existing.slot != slot
+                    && existing.owns_external.iter().any(|e| e == forbidden)
+                {
+                    conflicts.push(InstallConflict {
+                        path: existing.crate_path.clone(),
+                        code: "incompatible_owner".into(),
+                        message: format!(
+                            "external crate '{forbidden}' is already owned by '{}' ({}); reuse that owner or perform an explicit migration before installing '{}'",
+                            existing.crate_path, existing.package_name, block.id
+                        ),
+                    });
+                }
+            }
+        }
+
+        if use_kernel_port {
+            warnings.push(format!(
+                "reusing existing shared-kernel-domain port for '{}' in {} (no duplicate domain crate generated)",
+                block.id, ws_root
+            ));
+        }
+
+        // Record NOTICE attribution digest (prefer live verified distribution bytes, fallback to pinned manifest digest).
+        let notice_sha256 = if !block.provenance.notice_path.is_empty() {
+            catalog
+                .read_distribution_file(block, &block.provenance.notice_path)
+                .ok()
+                .map(|b| digest.sha256_hex(&b))
+                .or_else(|| {
+                    block
+                        .distribution_files
+                        .iter()
+                        .find(|f| f.path == block.provenance.notice_path)
+                        .map(|f| f.sha256.clone())
+                })
+        } else {
+            None
+        };
+
+        let mut block_installed_members: Vec<String> = Vec::new();
+        let mut block_locked_files: Vec<LockedFile> = Vec::new();
+        let mut planned_files: BTreeMap<String, String> = BTreeMap::new();
+
+        // 1. If NOT reusing an existing kernel port, install the pure zero-dep `domain` port in `copy` mode!
+        let domain_pkg_name = if use_kernel_port {
+            let existing_wiring = workspace.inspect_workspace_wiring(&ws_root)?;
+            if !existing_wiring
+                .workspace_dep_keys
+                .contains_key("shared-kernel-domain")
+            {
+                new_ws_deps.push(WorkspaceDepSpec::LocalPath {
+                    name: "shared-kernel-domain".to_string(),
+                    rel_path: "../contracts/crates/shared/kernel/domain".to_string(),
+                });
+            }
+            "shared-kernel-domain".to_string()
+        } else {
+            let domain_member = format!("crates/shared/{slot}/domain");
+            let domain_dir = block.rust_crate_rel_dir(&ws_root, &slot, "domain");
+            let domain_pkg = BlockManifest::rust_package_name(&slot, "domain");
+            let domain_lib = BlockManifest::rust_lib_name(&slot, "domain");
+
+            if !block.port_copy_files.is_empty() {
+                for mapping in &block.port_copy_files {
+                    let bytes = catalog.read_distribution_file(block, &mapping.source)?;
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        HachiError::InvalidManifest(format!(
+                            "non-UTF-8 port file '{}'",
+                            mapping.source
+                        ))
+                    })?;
+                    planned_files.insert(format!("{domain_dir}/{}", mapping.dest), text);
+                }
+                let existing_dom_cargo =
+                    workspace.read_file(&format!("{domain_dir}/Cargo.toml"))?;
+                let dom_cargo = workspace.render_or_patch_crate_cargo_toml(
+                    existing_dom_cargo.as_deref(),
+                    &domain_pkg,
+                    &domain_lib,
+                    &[],
+                )?;
+                planned_files.insert(format!("{domain_dir}/Cargo.toml"), dom_cargo);
+
+                new_members.push(domain_member.clone());
+                block_installed_members.push(domain_member.clone());
+                new_ws_deps.push(WorkspaceDepSpec::LocalPath {
+                    name: domain_pkg.clone(),
+                    rel_path: domain_member,
+                });
+            }
+            domain_pkg
+        };
+        let domain_crate_ident = domain_pkg_name.replace('-', "_");
+
+        // 2. Install the infrastructure/presentation owning crate (`crates/shared/<slot>/<layer>/`)
+        let infra_member = format!("crates/shared/{slot}/{}", block.layer);
+        let infra_dir = block.rust_crate_rel_dir(&ws_root, &slot, &block.layer);
+        let infra_pkg = BlockManifest::rust_package_name(&slot, &block.layer);
+        let infra_lib = BlockManifest::rust_lib_name(&slot, &block.layer);
+
+        new_members.push(infra_member.clone());
+        block_installed_members.push(infra_member.clone());
+        new_ws_deps.push(WorkspaceDepSpec::LocalPath {
+            name: infra_pkg.clone(),
+            rel_path: infra_member.clone(),
+        });
+
+        let mut infra_edges: Vec<CrateDepEdgeSpec> = vec![CrateDepEdgeSpec {
+            workspace_key: domain_pkg_name.clone(),
+            features: vec![],
+            target_cfg: None,
+        }];
+        let mut owns_external = block.wraps_external.clone();
+        let mut ref_pkg_name: Option<String> = None;
+        let mut ref_pkg_version: Option<String> = None;
+        let mut resolved_features: Vec<String> = Vec::new();
+        let mut resolved_target_gated: BTreeMap<String, String> = BTreeMap::new();
+
+        match mode {
+            InstallMode::Reference => {
+                let spec = block.reference.as_ref().ok_or_else(|| {
+                    HachiError::InvalidArgument(format!(
+                        "block '{}' lacks a [reference] specification",
+                        block.id
+                    ))
+                })?;
+
+                // Validate requested features against declared optional_features.
+                for feat in &request.requested_features {
+                    if !spec.optional_features.contains(feat) {
+                        return Err(HachiError::InvalidArgument(format!(
+                            "block '{}' does not declare optional feature '{feat}' (available: [{}])",
+                            block.id,
+                            spec.optional_features.join(", ")
+                        )));
+                    }
+                }
+
+                // Union with any previously locked features for additive upgrades.
+                let lock_key = BlocksLock::key(&request.target, &block.id);
+                let mut combined_features: BTreeSet<String> = existing_lock
+                    .blocks
+                    .get(&lock_key)
+                    .map(|b| b.reference_features.iter().cloned().collect())
+                    .unwrap_or_default();
+                combined_features.extend(request.requested_features.iter().cloned());
+
+                let mut normal_feats = Vec::new();
+                let mut target_feats: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for feat in &combined_features {
+                    if let Some(cfg) = spec.target_gated_features.get(feat) {
+                        target_feats
+                            .entry(cfg.clone())
+                            .or_default()
+                            .push(feat.clone());
+                        resolved_target_gated.insert(feat.clone(), cfg.clone());
+                    } else {
+                        normal_feats.push(feat.clone());
+                    }
+                }
+                resolved_features = combined_features.into_iter().collect();
+
+                // Pin common version/git with default-features = false in [workspace.dependencies].
+                let (ver, git, rev) = match request.reference_source {
+                    ReferenceSourceMode::GitRev => (
+                        None,
+                        Some(
+                            request
+                                .reference_git_override
+                                .clone()
+                                .unwrap_or_else(|| block.provenance.repo.clone()),
+                        ),
+                        Some(block.provenance.rev.clone()),
+                    ),
+                    ReferenceSourceMode::VersionPin => {
+                        (Some(format!("={}", spec.package_version)), None, None)
+                    }
+                };
+                new_ws_deps.push(WorkspaceDepSpec::ExternalPinned {
+                    name: spec.package_name.clone(),
+                    version: ver,
+                    git,
+                    rev,
+                    default_features: spec.default_features,
+                });
+
+                // Enable features STRICTLY on the owning crate's dependency edge!
+                infra_edges.push(CrateDepEdgeSpec {
+                    workspace_key: spec.package_name.clone(),
+                    features: normal_feats,
+                    target_cfg: None,
+                });
+                for (cfg, feats) in target_feats {
+                    infra_edges.push(CrateDepEdgeSpec {
+                        workspace_key: spec.package_name.clone(),
+                        features: feats,
+                        target_cfg: Some(cfg),
+                    });
+                }
+
+                if !owns_external.contains(&spec.package_name) {
+                    owns_external.push(spec.package_name.clone());
+                }
+                ref_pkg_name = Some(spec.package_name.clone());
+                ref_pkg_version = Some(spec.package_version.clone());
+
+                let mappings = if use_kernel_port && !spec.kernel_facade_files.is_empty() {
+                    &spec.kernel_facade_files
+                } else {
+                    &spec.facade_files
+                };
+                if mappings.is_empty() {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "block '{}' has no facade_files for reference mode",
+                        block.id
+                    )));
+                }
+                for mapping in mappings {
+                    let bytes = read_mapped_source(catalog, block, mapping)?;
+                    let raw = String::from_utf8(bytes).map_err(|_| {
+                        HachiError::InvalidManifest(format!(
+                            "non-UTF-8 facade '{}'",
+                            mapping.source
+                        ))
+                    })?;
+                    let rendered = raw.replace("{{domain_crate}}", &domain_crate_ident);
+                    planned_files.insert(format!("{infra_dir}/{}", mapping.dest), rendered);
+                }
+            }
+            InstallMode::Copy => {
+                let mappings = if use_kernel_port && !block.kernel_copy_files.is_empty() {
+                    &block.kernel_copy_files
+                } else {
+                    &block.copy_files
+                };
+                if mappings.is_empty() {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "block '{}' has no copy_files for copy mode",
+                        block.id
+                    )));
+                }
+                for mapping in mappings {
+                    let bytes = read_mapped_source(catalog, block, mapping)?;
+                    let raw = String::from_utf8(bytes).map_err(|_| {
+                        HachiError::InvalidManifest(format!(
+                            "non-UTF-8 copy source '{}'",
+                            mapping.source
+                        ))
+                    })?;
+                    let rendered = raw.replace("{{domain_crate}}", &domain_crate_ident);
+                    planned_files.insert(format!("{infra_dir}/{}", mapping.dest), rendered);
+                }
+            }
+            InstallMode::Create => unreachable!(),
+        }
+
+        let existing_infra_cargo = workspace.read_file(&format!("{infra_dir}/Cargo.toml"))?;
+        let infra_cargo = workspace.render_or_patch_crate_cargo_toml(
+            existing_infra_cargo.as_deref(),
+            &infra_pkg,
+            &infra_lib,
+            &infra_edges,
+        )?;
+        planned_files.insert(format!("{infra_dir}/Cargo.toml"), infra_cargo);
+
+        // 3. Detect local edits / untracked files strictly before proposing any overwrite.
+        for (repo_path, content) in planned_files {
+            let post_sha = digest.sha256_hex(content.as_bytes());
+            let old = workspace.read_file(&repo_path)?;
+            let pre_sha = old.as_deref().map(|s| digest.sha256_hex(s.as_bytes()));
+
+            if let Some(existing_text) = old.as_deref()
+                && existing_text != content
+            {
+                let actual_sha = pre_sha.as_deref().unwrap_or_default();
+                if let Some((owner_block, base_sha)) =
+                    existing_lock.find_file_base_sha256(&repo_path)
+                {
+                    if actual_sha != base_sha {
+                        conflicts.push(InstallConflict {
+                            path: repo_path.clone(),
+                            code: "locally_modified".into(),
+                            message: format!(
+                                "refusing to overwrite locally edited file '{repo_path}' (installed by '{}'; expected base_sha256 {base_sha}, found {actual_sha})",
+                                owner_block.id
+                            ),
+                        });
+                    }
+                } else {
+                    conflicts.push(InstallConflict {
+                        path: repo_path.clone(),
+                        code: "untracked_existing_file".into(),
+                        message: format!(
+                            "refusing to overwrite existing untracked file '{repo_path}' not tracked in .hachi/blocks.lock.toml"
+                        ),
+                    });
+                }
+            }
+
+            let action = PlanAction::from_contents(old.as_deref(), &content);
+            let diff = unified_diff(&repo_path, old.as_deref(), &content);
+            let mut provenance = BTreeSet::new();
+            provenance.insert(format!(
+                "block:{}@{} ({})",
+                block.id,
+                block.version,
+                mode.as_str()
+            ));
+
+            operations.push(PlannedOp {
+                path: repo_path.clone(),
+                action,
+                owner_target: request.target.clone(),
+                pre_sha256: pre_sha.clone(),
+                base_sha256: pre_sha,
+                post_sha256: post_sha.clone(),
+                content,
+                diff,
+                provenance,
+            });
+            block_locked_files.push(LockedFile {
+                path: repo_path,
+                base_sha256: post_sha,
+            });
+        }
+
+        new_owners.push(OwnerEntrySpec {
+            owner_key: owner_key.clone(),
+            crate_path: infra_member,
+            package_name: infra_pkg,
+            block_id: block.id.clone(),
+            mode: mode.as_str().to_string(),
+            owns_external,
+            notice_sha256: notice_sha256.clone(),
+        });
+
+        resolved_packages.push(ResolvedPackagePin {
+            block_id: block.id.clone(),
+            version: block.version.clone(),
+            mode: mode.as_str().to_string(),
+            slot: slot.clone(),
+            used_kernel_port: use_kernel_port,
+            repo: block.provenance.repo.clone(),
+            rev: block.provenance.rev.clone(),
+            distribution_tree_sha256: block.provenance.distribution_tree_sha256.clone(),
+            package_name: ref_pkg_name.clone(),
+            features: resolved_features.clone(),
+        });
+
+        let lock_key = BlocksLock::key(&request.target, &block.id);
+        updated_lock.blocks.insert(
+            lock_key,
+            LockedBlock {
+                id: block.id.clone(),
+                version: block.version.clone(),
+                target: request.target.clone(),
+                workspace_root: ws_root.clone(),
+                slot,
+                capability: block.capability.clone(),
+                mode,
+                used_kernel_port: use_kernel_port,
+                license: block.license.clone(),
+                msrv: block.msrv.clone(),
+                source_kind: block.provenance.source_kind,
+                repo: block.provenance.repo.clone(),
+                tag: block.provenance.tag.clone(),
+                rev: block.provenance.rev.clone(),
+                distribution_tree_sha256: block.provenance.distribution_tree_sha256.clone(),
+                templates_tree_sha256: block.provenance.templates_tree_sha256.clone(),
+                notice_sha256,
+                update_policy: block.provenance.update_policy,
+                reference_package: ref_pkg_name,
+                reference_version: ref_pkg_version,
+                reference_features: resolved_features,
+                target_gated_features: resolved_target_gated,
+                installed_members: block_installed_members,
+                owner_key,
+                files: block_locked_files,
+            },
+        );
+    }
+
+    let resolved_ids: Vec<String> = resolved_packages
+        .iter()
+        .map(|p| p.block_id.clone())
+        .collect();
+
+    // Non-destructive patch of <ws_root>/Cargo.toml
+    let ws_cargo_path = format!("{ws_root}/Cargo.toml");
+    let old_ws_cargo = workspace.read_file(&ws_cargo_path)?.ok_or_else(|| {
+        HachiError::InvalidManifest(format!(
+            "consumer workspace manifest '{ws_cargo_path}' not found"
+        ))
+    })?;
+    let new_ws_cargo = workspace.patch_cargo_workspace_non_destructive(
+        &old_ws_cargo,
+        &new_members,
+        &new_ws_deps,
+    )?;
+    push_file_op(
+        &mut operations,
+        digest,
+        ws_cargo_path,
+        &request.target,
+        Some(&old_ws_cargo),
+        new_ws_cargo,
+        &resolved_ids,
+    );
+
+    // Non-destructive patch of <ws_root>/dependency-owners.toml
+    let owners_path = format!("{ws_root}/dependency-owners.toml");
+    let old_owners = workspace.read_file(&owners_path)?;
+    let new_owners_text =
+        workspace.patch_dependency_owners_non_destructive(old_owners.as_deref(), &new_owners)?;
+    push_file_op(
+        &mut operations,
+        digest,
+        owners_path,
+        &request.target,
+        old_owners.as_deref(),
+        new_owners_text,
+        &resolved_ids,
+    );
+
+    // Update .hachi/blocks.lock.toml
+    let old_lock_text = workspace.read_file(LOCK_REL_PATH)?;
+    let new_lock_text = workspace.render_lock(&updated_lock)?;
+    push_file_op(
+        &mut operations,
+        digest,
+        LOCK_REL_PATH.into(),
+        "_cross_target",
+        old_lock_text.as_deref(),
+        new_lock_text,
+        &resolved_ids,
+    );
+
+    let mut plan = BlockInstallPlan {
+        target: request.target.clone(),
+        workspace_root: ws_root,
+        requested_block: request.block_id.clone(),
+        catalog_snapshot: index.index_sha256,
+        resolved_packages,
+        summary: Default::default(),
+        operations,
+        conflicts,
+        warnings,
+    };
+    plan.finalize();
+    Ok(plan)
+}
+
+fn read_mapped_source(
+    catalog: &impl CatalogStore,
+    block: &BlockManifest,
+    mapping: &blocks_domain::model::CopyMapping,
+) -> Result<Vec<u8>> {
+    match mapping.from {
+        CopySource::Template => catalog.read_template_file(block, &mapping.source),
+        CopySource::Distribution => catalog.read_distribution_file(block, &mapping.source),
+    }
+}
+
+fn validate_block_compatibility(block: &BlockManifest, request: &InstallRequest) -> Result<()> {
+    if block.availability != BlockAvailability::Installable {
+        return Err(HachiError::InvalidArgument(format!(
+            "block '{}' is metadata_only and does not yet have a verified installable bundle",
+            block.id
+        )));
+    }
+    if !block.targets.iter().any(|t| t == &request.target) {
+        return Err(HachiError::InvalidArgument(format!(
+            "block '{}' does not support target '{}' (supported: {})",
+            block.id,
+            request.target,
+            block.targets.join(", ")
+        )));
+    }
+    if let Some(consumer_msrv) = &request.msrv
+        && !msrv_compatible(&block.msrv, consumer_msrv)?
+    {
+        return Err(HachiError::InvalidArgument(format!(
+            "block '{}' requires MSRV {} which exceeds consumer MSRV {}",
+            block.id, block.msrv, consumer_msrv
+        )));
+    }
+    if !request.license_allowlist.is_empty()
+        && !request
+            .license_allowlist
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&block.license))
+    {
+        return Err(HachiError::InvalidArgument(format!(
+            "block '{}' license '{}' is not in allowlist [{}]",
+            block.id,
+            block.license,
+            request.license_allowlist.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Fail-closed verification of template files (always) and canonical distribution files
+/// (always when `require_distribution` is true, or whenever the local distribution bundle is present).
+pub fn verify_block_integrity(
+    catalog: &impl CatalogStore,
+    digest: &impl DigestPort,
+    block: &BlockManifest,
+    require_distribution: bool,
+) -> Result<()> {
+    if block.availability != BlockAvailability::Installable {
+        return Err(HachiError::InvalidManifest(format!(
+            "block '{}' is metadata_only (no installable source bundle)",
+            block.id
+        )));
+    }
+
+    // 1. Verify template tree if present.
+    if !block.template_files.is_empty() || !block.provenance.templates_tree_sha256.is_empty() {
+        let mut entries = Vec::with_capacity(block.template_files.len());
+        for expected in &block.template_files {
+            let bytes = catalog.read_template_file(block, &expected.path)?;
+            let actual = digest.sha256_hex(&bytes);
+            if actual != expected.sha256 {
+                return Err(HachiError::InvalidManifest(format!(
+                    "SHA-256 template integrity mismatch for block '{}' file '{}': expected {}, got {}",
+                    block.id, expected.path, expected.sha256, actual
+                )));
+            }
+            entries.push((expected.path.clone(), actual));
+        }
+        let actual_tree = digest.sha256_hex(canonical_tree_manifest(entries).as_bytes());
+        if actual_tree != block.provenance.templates_tree_sha256 {
+            return Err(HachiError::InvalidManifest(format!(
+                "templates tree SHA-256 mismatch for block '{}': expected {}, got {}",
+                block.id, block.provenance.templates_tree_sha256, actual_tree
+            )));
+        }
+    }
+
+    // 2. Verify canonical distribution metadata is declared; verify full bundle tree when required or locally cached.
+    if block.distribution_files.is_empty() || block.provenance.distribution_tree_sha256.is_empty() {
+        return Err(HachiError::InvalidManifest(format!(
+            "block '{}' lacks a canonical distribution digest manifest",
+            block.id
+        )));
+    }
+    let manifest_dist_tree = digest.sha256_hex(
+        canonical_tree_manifest(
+            block
+                .distribution_files
+                .iter()
+                .map(|f| (f.path.clone(), f.sha256.clone()))
+                .collect(),
+        )
+        .as_bytes(),
+    );
+    if manifest_dist_tree != block.provenance.distribution_tree_sha256 {
+        return Err(HachiError::InvalidManifest(format!(
+            "manifest distribution_tree_sha256 mismatch for block '{}': expected {}, computed {}",
+            block.id, block.provenance.distribution_tree_sha256, manifest_dist_tree
+        )));
+    }
+
+    let first_probe = catalog.read_distribution_file(block, &block.distribution_files[0].path);
+    if !require_distribution && first_probe.is_err() {
+        return Ok(());
+    }
+    let mut dist_entries = Vec::with_capacity(block.distribution_files.len());
+    for (idx, expected) in block.distribution_files.iter().enumerate() {
+        let bytes = if idx == 0 {
+            first_probe.as_ref().map_err(|e| {
+                HachiError::InvalidManifest(format!(
+                    "distribution verification failed for '{}': {e}",
+                    block.id
+                ))
+            })?;
+            catalog.read_distribution_file(block, &expected.path)?
+        } else {
+            catalog.read_distribution_file(block, &expected.path)?
+        };
+        let actual = digest.sha256_hex(&bytes);
+        if actual != expected.sha256 {
+            return Err(HachiError::InvalidManifest(format!(
+                "SHA-256 distribution integrity mismatch for block '{}' file '{}': expected {}, got {}",
+                block.id, expected.path, expected.sha256, actual
+            )));
+        }
+        dist_entries.push((expected.path.clone(), actual));
+    }
+    let actual_dist_tree = digest.sha256_hex(canonical_tree_manifest(dist_entries).as_bytes());
+    if actual_dist_tree != block.provenance.distribution_tree_sha256 {
+        return Err(HachiError::InvalidManifest(format!(
+            "distribution tree SHA-256 mismatch for block '{}': expected {}, got {}",
+            block.id, block.provenance.distribution_tree_sha256, actual_dist_tree
+        )));
+    }
+    Ok(())
+}
+
+fn push_file_op(
+    operations: &mut Vec<PlannedOp>,
+    digest: &impl DigestPort,
+    path: String,
+    owner_target: &str,
+    old: Option<&str>,
+    new_content: String,
+    resolved_ids: &[String],
+) {
+    let pre_sha = old.map(|s| digest.sha256_hex(s.as_bytes()));
+    let post_sha = digest.sha256_hex(new_content.as_bytes());
+    let action = PlanAction::from_contents(old, &new_content);
+    let diff = unified_diff(&path, old, &new_content);
+    let provenance = resolved_ids
+        .iter()
+        .map(|id| format!("block:{id}"))
+        .collect();
+    operations.push(PlannedOp {
+        path,
+        action,
+        owner_target: owner_target.to_string(),
+        pre_sha256: pre_sha.clone(),
+        base_sha256: pre_sha,
+        post_sha256: post_sha,
+        content: new_content,
+        diff,
+        provenance,
+    });
+}

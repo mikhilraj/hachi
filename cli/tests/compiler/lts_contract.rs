@@ -55,6 +55,63 @@ fn tools_prompts_and_workflow_envelope() {
         &stack.join("code-structures/rust/modules/_template/domain/models/entities.toml"),
         "[metadata]\nrust_type='struct'\n",
     );
+    // Provide a minimal catalog fixture + kernel-domain marker so hachi_blocks_* tools run end-to-end.
+    let stack_root = repo.join(".code-generation-config/stack");
+    write_file(
+        &stack_root.join("catalog/index.toml"),
+        include_str!("../../../catalog/index.toml"),
+    );
+    write_file(
+        &stack_root.join("catalog/blocks/rust-clock.toml"),
+        include_str!("../../../catalog/blocks/rust-clock.toml"),
+    );
+    for (name, body) in [
+        (
+            "copy_adapters_mod.rs",
+            include_str!("../../../catalog/templates/rust-clock/copy_adapters_mod.rs"),
+        ),
+        (
+            "copy_facade.rs",
+            include_str!("../../../catalog/templates/rust-clock/copy_facade.rs"),
+        ),
+        (
+            "copy_kernel_facade.rs",
+            include_str!("../../../catalog/templates/rust-clock/copy_kernel_facade.rs"),
+        ),
+        (
+            "copy_lib.rs",
+            include_str!("../../../catalog/templates/rust-clock/copy_lib.rs"),
+        ),
+        (
+            "ref_adapters_mod.rs",
+            include_str!("../../../catalog/templates/rust-clock/ref_adapters_mod.rs"),
+        ),
+        (
+            "ref_facade.rs",
+            include_str!("../../../catalog/templates/rust-clock/ref_facade.rs"),
+        ),
+        (
+            "ref_kernel_facade.rs",
+            include_str!("../../../catalog/templates/rust-clock/ref_kernel_facade.rs"),
+        ),
+        (
+            "ref_lib.rs",
+            include_str!("../../../catalog/templates/rust-clock/ref_lib.rs"),
+        ),
+    ] {
+        write_file(
+            &stack_root.join(format!("catalog/templates/rust-clock/{name}")),
+            body,
+        );
+    }
+    write_file(
+        &repo.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &repo.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n",
+    );
     init_review_repo(repo);
     review_revision(repo, None);
     let target = "rust-backend";
@@ -87,7 +144,7 @@ fn tools_prompts_and_workflow_envelope() {
         }
         let list = s.request(request("tools/list", json!({})));
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 29);
         assert_eq!(documented.len(), tools.len(), "README tool list");
         assert_eq!(tools[24]["annotations"]["openWorldHint"], false);
         assert_eq!(tools[23]["annotations"]["openWorldHint"], false);
@@ -243,6 +300,30 @@ fn tools_prompts_and_workflow_envelope() {
                 "repo_dir",
                 "action base_ref count message",
                 json!({"repo_dir":repo,"action":"guidelines"}),
+            ),
+            (
+                "hachi_blocks_search",
+                "repo_dir",
+                "cache_dirs cursor extra_catalogs features installable_only language layer licenses limit max_bytes mode msrv provider query role target",
+                json!({"repo_dir":repo,"query":"clock"}),
+            ),
+            (
+                "hachi_blocks_show",
+                "id repo_dir",
+                "cache_dirs extra_catalogs",
+                json!({"repo_dir":repo,"id":"rust-clock"}),
+            ),
+            (
+                "hachi_blocks_install",
+                "id repo_dir target",
+                "cache_dirs extra_catalogs features licenses mode msrv reference_git_url reference_source workspace_root",
+                json!({"repo_dir":repo,"id":"rust-clock","target":"rust-backend"}),
+            ),
+            (
+                "hachi_blocks_verify",
+                "repo_dir",
+                "cache_dirs extra_catalogs",
+                json!({"repo_dir":repo}),
             ),
         ];
         assert_eq!(cases.len(), tools.len());

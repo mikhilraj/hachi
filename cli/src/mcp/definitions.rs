@@ -24,6 +24,9 @@ fn output_schema(name: &str) -> Option<Value> {
     if compiler::keys(name).is_some() {
         return Some(compiler::schema(name));
     }
+    if name.starts_with("hachi_blocks_") {
+        return Some(blocks_output_schema(name));
+    }
     let fields = graph_fields(name)?;
     let mut properties = json!({
         "snapshot_id":{"type":"string","description":"Content identifier for session snapshot resources."},
@@ -327,6 +330,90 @@ pub fn tool_definitions(offline: bool) -> Value {
                     "max_depth":{"type":"integer","minimum":1,"maximum":4,"default":2}
                 }
             }
+        },
+        {
+            "name": "hachi_blocks_search",
+            "description": "Discover workspace-local owners first, then search the immutable pre-indexed building-block catalog with hard compatibility filters and a strict serialized byte cap (folded excluded_by_reason counts and snapshot-bound cursor).",
+            "annotations": local,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["repo_dir"],
+                "properties": {
+                    "repo_dir": repo,
+                    "query": {"type": "string", "description": "Optional free-text capability/provider intent."},
+                    "target": {"type": "string", "minLength": 1, "description": "Filter by target ID (e.g. rust-runtime, rust-backend)."},
+                    "language": {"type": "string", "minLength": 1},
+                    "layer": {"type": "string", "minLength": 1},
+                    "role": {"type": "string", "enum": ["port", "adapter", "facade"]},
+                    "provider": {"type": "string", "minLength": 1},
+                    "msrv": {"type": "string", "minLength": 1, "description": "Consumer MSRV (blocks requiring newer Rust are excluded)."},
+                    "licenses": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "mode": {"type": "string", "enum": ["reference", "copy"]},
+                    "installable_only": {"type": "boolean", "default": false},
+                    "features": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "cursor": {"type": "string", "minLength": 1, "description": "Snapshot-bound continuation cursor from a previous search."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
+                    "max_bytes": bytes,
+                    "extra_catalogs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "cache_dirs": {"type": "array", "items": {"type": "string", "minLength": 1}}
+                }
+            }
+        },
+        {
+            "name": "hachi_blocks_show",
+            "description": "Inspect one building block's complete manifest, provenance, availability (installable vs metadata_only), target slots, and digest counts on demand.",
+            "annotations": local,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["repo_dir", "id"],
+                "properties": {
+                    "repo_dir": repo,
+                    "id": {"type": "string", "minLength": 1},
+                    "extra_catalogs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "cache_dirs": {"type": "array", "items": {"type": "string", "minLength": 1}}
+                }
+            }
+        },
+        {
+            "name": "hachi_blocks_install",
+            "description": "Preview-only building-block installer returning a verified hachi.change_plan/v1 bound to live snapshot_id and contract_fingerprint. Apply exclusively through transactional hachi_apply_plan.",
+            "annotations": local,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["repo_dir", "id", "target"],
+                "properties": {
+                    "repo_dir": repo,
+                    "id": {"type": "string", "minLength": 1},
+                    "target": {"type": "string", "minLength": 1},
+                    "workspace_root": {"type": "string", "minLength": 1},
+                    "mode": {"type": "string", "enum": ["reference", "copy"]},
+                    "reference_source": {"type": "string", "enum": ["git-rev", "version"], "default": "git-rev"},
+                    "reference_git_url": {"type": "string", "minLength": 1},
+                    "features": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "msrv": {"type": "string", "minLength": 1},
+                    "licenses": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "extra_catalogs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "cache_dirs": {"type": "array", "items": {"type": "string", "minLength": 1}}
+                }
+            }
+        },
+        {
+            "name": "hachi_blocks_verify",
+            "description": "Verify .hachi/blocks.lock.toml file hashes, catalog digest integrity, local edit drift, and live Cargo.toml + dependency-owners.toml wiring.",
+            "annotations": local,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["repo_dir"],
+                "properties": {
+                    "repo_dir": repo,
+                    "extra_catalogs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "cache_dirs": {"type": "array", "items": {"type": "string", "minLength": 1}}
+                }
+            }
         }
     ]);
     let tools = definitions.as_array_mut().unwrap();
@@ -338,11 +425,92 @@ pub fn tool_definitions(offline: bool) -> Value {
             json!({"type":"boolean","description":"Include a suggested workflow start."});
     }
     tools.extend(workflow::definitions(&repo, &bytes, &path));
-    // Keep the 1.0 inventory in its original order, including the two workflow tools.
+    // Keep the 1.0 inventory in its original order, including the two workflow tools,
+    // and append newer capability-catalog tools after them.
     tools.sort_by_key(|tool| match tool["name"].as_str() {
         Some("hachi_export_clean") => 1,
         Some("hachi_check_commits") => 2,
+        Some("hachi_blocks_search") => 3,
+        Some("hachi_blocks_show") => 4,
+        Some("hachi_blocks_install") => 5,
+        Some("hachi_blocks_verify") => 6,
         _ => 0,
     });
     definitions
+}
+
+fn blocks_output_schema(name: &str) -> Value {
+    let mut properties = match name {
+        "hachi_blocks_search" => json!({
+            "catalog_snapshot": {"type": "string"},
+            "query": {"type": "string"},
+            "total_catalog_blocks": {"type": "integer"},
+            "matched": {"type": "integer"},
+            "returned": {"type": "integer"},
+            "recommended_action": {"type": "string"},
+            "recommended_mode": {"type": "string"},
+            "local_owners": {"type": "array"},
+            "hits": {"type": "array"},
+            "excluded_count": {"type": "integer"},
+            "excluded_by_reason": {"type": "object"},
+            "next_cursor": {"type": ["string", "null"]},
+            "warnings": {"type": "array"},
+            "adoption_guidance": {"type": "string"},
+            "fallback": {"type": ["object", "null"]},
+            "budget": {"type": "object"},
+        }),
+        "hachi_blocks_show" => json!({
+            "schema_version": {"type": "integer"},
+            "id": {"type": "string"},
+            "version": {"type": "string"},
+            "title": {"type": "string"},
+            "summary": {"type": "string"},
+            "category": {"type": "string"},
+            "capability": {"type": "string"},
+            "language": {"type": "string"},
+            "layer": {"type": "string"},
+            "role": {"type": "string"},
+            "provider": {"type": "string"},
+            "targets": {"type": "array"},
+            "msrv": {"type": "string"},
+            "license": {"type": "string"},
+            "availability": {"type": "string"},
+            "features": {"type": "array"},
+            "tags": {"type": "array"},
+            "requires_blocks": {"type": "array"},
+            "wraps_external": {"type": "array"},
+            "incompatible_external_owners": {"type": "array"},
+            "supported_modes": {"type": "array"},
+            "default_mode": {"type": "string"},
+            "reuse_kernel_port": {"type": "boolean"},
+            "target_slots": {"type": "object"},
+            "provenance": {"type": "object"},
+            "reference": {"type": ["object", "null"]},
+            "template_files_count": {"type": "integer"},
+            "distribution_files_count": {"type": "integer"},
+        }),
+        "hachi_blocks_install" => json!({
+            "schema_version": {"type": "string"},
+            "snapshot_id": {"type": "string"},
+            "contract_fingerprint": {"type": "string"},
+            "expected_snapshot_id": {"type": "string"},
+            "expected_contract_fingerprint": {"type": "string"},
+            "replayable": {"type": "boolean"},
+            "idempotent": {"type": "boolean"},
+            "catalog_snapshot": {"type": "string"},
+            "block": {"type": "object"},
+            "summary": {"type": "object"},
+            "conflicts": {"type": "array"},
+            "warnings": {"type": "array"},
+            "operations": {"type": "array"},
+        }),
+        _ => json!({
+            "schema_version": {"type": "string"},
+            "ok": {"type": "boolean"},
+            "blocks_checked": {"type": "integer"},
+            "issues": {"type": "array"},
+        }),
+    };
+    properties["guidance"] = workflow::guidance_schema();
+    json!({"type": "object", "properties": properties})
 }

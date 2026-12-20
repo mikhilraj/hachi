@@ -1,16 +1,16 @@
 # `_cross_target/` — file structure
 
-Generated from the tree on disk. **37 files**: folder-structures 10, design-rules 23, code-structures 0, comment-structures 3, compliance 1.
+Generated from the tree on disk. **38 files**: folder-structures 10, design-rules 24, code-structures 0, comment-structures 3, compliance 1.
 
 ```text
-_cross_target/ (37 files)
+_cross_target/ (38 files)
 ├── comment-structures/ (3 files)
 │   ├── _element_map.toml
 │   ├── _rendering.toml
 │   └── _stakeholder_metadata.toml
 ├── compliance-test-prompts-for-llm-agent/ (1 files)
 │   └── design-rules-compliance-prompts.md
-├── design-rules/ (23 files)
+├── design-rules/ (24 files)
 │   ├── comments/ (1 files)
 │   │   └── cross-language-comments.toml
 │   ├── contracts/ (7 files)
@@ -30,12 +30,13 @@ _cross_target/ (37 files)
 │   │   └── project-identity.toml
 │   ├── observability/ (1 files)
 │   │   └── observability-correlation.toml
-│   ├── organization/ (5 files)
+│   ├── organization/ (6 files)
 │   │   ├── contracts-workspace.toml
 │   │   ├── cross-repo-contracts.toml
 │   │   ├── cross-workspace-owners.toml
 │   │   ├── generated-artefacts.toml
-│   │   └── monorepo-layout.toml
+│   │   ├── monorepo-layout.toml
+│   │   └── reusable-building-blocks.toml
 │   ├── principles/ (1 files)
 │   │   └── principle-matrix.toml
 │   ├── product/ (1 files)

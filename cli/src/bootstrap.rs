@@ -1,7 +1,7 @@
 //! Connect each parsed command to the local stack, repository and service adapters.
 use hachi::error::{HachiError, Result};
 use hachi::{cache, commands, mcp};
-use shared_cli_presentation::{Cli, Command, ContractsAction, print_line};
+use shared_cli_presentation::{BlocksAction, Cli, Command, ContractsAction, print_line};
 use shared_serialization_infrastructure::{serde, serde_json};
 
 pub fn dispatch(cli: Cli) -> Result<i32> {
@@ -92,6 +92,7 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
                 &fail_on,
             )
         }
+        Command::Blocks { action } => run_blocks_action(&cli.repo_dir, offline, action),
         Command::Contracts { action } => run_contracts_action(&cli.repo_dir, offline, action),
         Command::Expand {
             ids,
@@ -112,6 +113,15 @@ fn display_report(report: &impl serde::Serialize, ok: bool) -> Result<i32> {
     let output = serde_json::to_string_pretty(report)
         .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
     display(output, ok)
+}
+
+fn run_blocks_action(
+    repo_dir: &std::path::Path,
+    offline: bool,
+    action: BlocksAction,
+) -> Result<i32> {
+    let (rendered, ok) = hachi::blocks::run_blocks_action(repo_dir, offline, action)?;
+    display(rendered, ok)
 }
 
 fn run_contracts_action(

@@ -130,8 +130,11 @@ fn local(from: &Role, to: &Role, kind: Option<&str>) -> bool {
         Role::Cli => matches!(
             (owner.as_str(), *layer),
             ("workflow", Domain | Application)
-                | ("release" | "configuration", Application | Infrastructure)
-                | ("configuration" | "catalog" | "mcp", Presentation)
+                | (
+                    "blocks" | "release" | "configuration",
+                    Application | Infrastructure
+                )
+                | ("blocks" | "configuration" | "catalog" | "mcp", Presentation)
                 | (
                     "boundaries"
                         | "catalog"

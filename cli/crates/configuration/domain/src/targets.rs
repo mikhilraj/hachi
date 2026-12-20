@@ -27,6 +27,7 @@ pub fn target_folder(name: &str) -> bool {
             | "_blueprints"
             | ".github"
             | "scripts"
+            | "catalog"
             | "templates"
             | "examples"
             | "repo-scripts"
