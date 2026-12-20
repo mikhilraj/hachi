@@ -76,7 +76,7 @@ const CASES: [(&str, &str, &str); 28] = [
     ),
     (
         "desktop",
-        "desktop/crates/shell/commands/src/item.rs",
+        "desktop/crates/shell/presentation/src/commands/loans.rs",
         "modules/_template/commands/command/function",
     ),
     (
@@ -533,6 +533,61 @@ fn repository_target_and_path_evidence_agree() {
             );
         }
     }
+    s.finish();
+}
+
+#[test]
+fn desktop_commands_belong_to_shell_presentation_only() {
+    let tmp = fixture();
+    let repo = tmp.path();
+    let stack = repo.join(".code-generation-config/stack");
+    let layout = "desktop/folder-structures/commands/command.toml";
+    shipped(&stack, layout);
+    let doc = fs::read_to_string(stack.join(layout))
+        .unwrap()
+        .parse::<toml::Value>()
+        .unwrap();
+    let folder = format!(
+        "desktop/{}",
+        doc["paths"]["folder"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/')
+    );
+    let command = format!("{folder}/loans.rs");
+    for file in ["domain/src/lib.rs", "presentation/src/ipc/commands.rs"] {
+        write_file(
+            &repo.join("desktop/crates/shell").join(file),
+            source(file).1,
+        );
+    }
+    let mut s = open(repo);
+    let trace = tool_payload(&s.call("hachi_trace", json!({"target":"desktop","module":"shell"})));
+    assert_eq!(trace["files"].as_array().unwrap().len(), 1, "{trace}");
+    assert_eq!(trace["files"][0]["path"], command);
+    assert_eq!(trace["files"][0]["layer"], "commands");
+    let args = json!({"scope":"target","target":"desktop"});
+    let audit = tool_payload(&s.call("hachi_audit", args.clone()));
+    assert_eq!(audit["summary"]["by_category"]["structural"], 0, "{audit}");
+
+    let obsolete = "desktop/crates/shell/commands/src";
+    fs::create_dir_all(repo.join("desktop/crates/shell/commands")).unwrap();
+    fs::rename(repo.join(&folder), repo.join(obsolete)).unwrap();
+    let audit = tool_payload(&s.call("hachi_audit", args));
+    let findings = audit["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["code"] == "missing_module" && f["path"] == folder),
+        "{audit}"
+    );
+    let misplaced = format!("{obsolete}/loans.rs");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["code"] == "misplaced_module" && f["path"] == misplaced),
+        "{audit}"
+    );
     s.finish();
 }
 

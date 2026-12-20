@@ -186,6 +186,12 @@ pub(super) fn under(file: &str, base: &str) -> bool {
     file == base || file.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
 }
 
+// S-66: commands is a product role inside the fixed shell-presentation crate.
+// Neither the role nor the product's module name creates a Cargo member.
+fn desktop_commands(module: &ModuleSummary) -> bool {
+    module.target == "desktop" && module.layers == ["commands"]
+}
+
 // Live module layouts refine registry ownership for audits and traces only.
 // Dependency provenance continues to come from the graph's literal roots.
 fn module_base(prefix: &str, module: &ModuleSummary, project: Option<&str>) -> Option<String> {
@@ -193,6 +199,9 @@ fn module_base(prefix: &str, module: &ModuleSummary, project: Option<&str>) -> O
         return None;
     }
     Some(match module.target.as_str() {
+        "desktop" if desktop_commands(module) => {
+            format!("{prefix}/crates/shell/presentation/src/commands")
+        }
         "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" | "desktop" => {
             format!("{prefix}/crates/{}", module.name)
         }
@@ -239,6 +248,7 @@ fn module_base(prefix: &str, module: &ModuleSummary, project: Option<&str>) -> O
 
 pub(super) fn separate_layer_dirs(module: &ModuleSummary) -> bool {
     !scaffold::swift_target(&module.target)
+        && !desktop_commands(module)
         && !matches!(module.target.as_str(), "wear-app" | "kotlin-app")
         && !(module.target == "react-web"
             && module

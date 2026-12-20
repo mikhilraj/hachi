@@ -36,6 +36,22 @@ struct Layout {
     barrel: Option<Regex>,
 }
 
+// S-66 fixes these shell sources independently of any product commands.
+// IPC's commands.rs holds wire constants, not command handlers.
+fn fixed_shell_source(rel: &str) -> bool {
+    let Some((layer, path)) = rel
+        .strip_prefix("crates/shell/")
+        .and_then(|p| p.split_once("/src/"))
+    else {
+        return false;
+    };
+    match layer {
+        "domain" | "application" | "infrastructure" => true,
+        "presentation" => path == "lib.rs" || path.starts_with("ipc/"),
+        _ => false,
+    }
+}
+
 impl Compiler {
     fn layouts(&mut self, target: &str, layer: &str) -> Result<Vec<Layout>> {
         let graph = self.graph.clone();
@@ -228,6 +244,9 @@ impl Compiler {
                 .max_by_key(|r| r.len())
                 .map_or(file.path.as_str(), |root| rel_below(&file.path, root));
             let Some(module) = file.module else {
+                if target == "desktop" && fixed_shell_source(rel) {
+                    continue;
+                }
                 let misplaced = modules
                     .iter()
                     .any(|m| m.target == target && rel.split('/').any(|part| part == m.name));
