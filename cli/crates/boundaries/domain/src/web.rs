@@ -350,3 +350,31 @@ impl Package<'_> {
         self
     }
 }
+
+/// Named bans in the TypeScript SDK external-dependencies rule apply even
+/// when the dependency is renamed or never imported.
+pub fn sdk_banned_package(package: &str) -> bool {
+    matches!(package, "axios" | "got" | "react" | "vite")
+}
+
+/// Each runtime package has at most one physical shared infrastructure owner.
+#[derive(Default)]
+pub struct SdkOwners(std::collections::BTreeMap<String, String>);
+
+impl SdkOwners {
+    pub fn problem(&mut self, file: &str, package: &str) -> Option<String> {
+        let (role, module) = layer(file)?;
+        if role != "infrastructure" || !module.starts_with("shared/") {
+            return Some(format!(
+                "external npm package '{package}' in {role} must be used via a shared infrastructure owner (S-71)"
+            ));
+        }
+        let owner = self
+            .0
+            .entry(package.into())
+            .or_insert_with(|| module.into());
+        (owner != module).then(|| format!(
+            "external npm package '{package}' in {module} already has infrastructure owner {owner} (S-71)"
+        ))
+    }
+}

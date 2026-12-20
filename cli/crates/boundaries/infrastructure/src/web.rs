@@ -110,8 +110,18 @@ pub(crate) fn check_policy<'a>(
         }
         configs.insert(path, cfg);
     }
-    for (&path, cfg) in &configs {
+    for (&path, cfg) in &mut configs {
         if path.ends_with("/package.json") {
+            if current {
+                let mut scope = PackageScope {
+                    imports: std::mem::take(&mut cfg.imports),
+                    runtime: BTreeMap::new(),
+                };
+                if path.starts_with("ts-sdk/") {
+                    scope.runtime = scan.sdk_manifest(path, cfg);
+                }
+                scan.scopes.insert(parent(path), scope);
+            }
             for dep in &cfg.deps {
                 if path.starts_with("web/") {
                     scan.web_dependency(path, dep);
@@ -139,12 +149,19 @@ pub(crate) fn check_policy<'a>(
     scan.findings
 }
 
+struct PackageScope {
+    imports: config::PackageImports,
+    runtime: BTreeMap<String, String>,
+}
+
 struct Scan<'a, 'b> {
     current: bool,
     links: &'b dyn crate::paths::Links,
     edge_allowed: &'b dyn Fn(&str, &str) -> bool,
     packages: BTreeMap<String, &'a str>,
     sdk: BTreeSet<String>,
+    scopes: BTreeMap<&'a str, PackageScope>,
+    owners: web::SdkOwners,
     dirs: BTreeSet<&'a str>,
     aliases: BTreeMap<&'a str, Vec<(String, String)>>,
     graph: graph::Graph<'a>,
@@ -162,6 +179,8 @@ impl<'a, 'b> Scan<'a, 'b> {
             edge_allowed,
             packages: BTreeMap::new(),
             sdk: BTreeSet::new(),
+            scopes: BTreeMap::new(),
+            owners: web::SdkOwners::default(),
             dirs: BTreeSet::new(),
             aliases: BTreeMap::new(),
             graph: graph::Graph::default(),
@@ -178,6 +197,44 @@ impl<'a, 'b> Scan<'a, 'b> {
                 pkg.rsplit('/').next(),
                 Some("sdk" | "ts-sdk" | "typescript-sdk")
             )
+    }
+    fn sdk_manifest(&mut self, path: &'a str, cfg: &Config) -> BTreeMap<String, String> {
+        let mut packages = BTreeMap::new();
+        for dep in &cfg.deps {
+            let spec = dep.spec.trim();
+            if relative(spec)
+                || spec.starts_with("~/")
+                || matches!(
+                    spec.split_once(':').map(|p| p.0),
+                    Some("file" | "link" | "workspace")
+                )
+            {
+                continue;
+            }
+            let package = spec
+                .strip_prefix("npm:")
+                .map_or(dep.name.as_str(), package_name);
+            if web::sdk_banned_package(package) {
+                self.report(
+                    path,
+                    dep.line,
+                    format!("banned TypeScript SDK npm package '{package}' (S-71)"),
+                );
+            } else if dep.section != "devDependencies" && cfg.name.as_ref() != Some(&dep.name) {
+                packages.insert(dep.name.clone(), package.to_owned());
+            }
+        }
+        packages
+    }
+    // Even a package without its own imports or dependencies ends the search.
+    fn package_scope(&self, mut dir: &str) -> Option<(&'a str, &PackageScope)> {
+        while !dir.is_empty() {
+            if let Some((&base, scope)) = self.scopes.get_key_value(dir) {
+                return Some((base, scope));
+            }
+            dir = parent(dir);
+        }
+        None
     }
     fn sdk_dependency(&mut self, path: &'a str, dep: &Dependency) {
         let Dependency {
@@ -330,8 +387,18 @@ impl<'a, 'b> Scan<'a, 'b> {
                 }
             }
         }
-        for t in lexer::imports(&tokens) {
-            let spec = t.value.split(['?', '#']).next().unwrap();
+        let sdk_runtime = self.current
+            && path.starts_with("ts-sdk/src/")
+            && ![".d.ts", ".d.cts", ".d.mts"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix));
+        for (i, t) in lexer::imports(&tokens) {
+            // A leading '#' belongs to a package-import alias, not its fragment.
+            let start = usize::from(self.current && t.value.starts_with('#'));
+            let spec = match t.value[start..].find(['?', '#']) {
+                Some(end) => &t.value[..start + end],
+                None => &t.value,
+            };
             if relative(spec) {
                 self.path(path, t.line, spec, dir, "import specifier");
             } else if worker && self.sdk_reference(spec) {
@@ -344,6 +411,19 @@ impl<'a, 'b> Scan<'a, 'b> {
                 );
             } else if let Some(target) = self.alias(dir, spec) {
                 self.path(path, t.line, &target, "", "import specifier");
+            } else if self.current && spec.starts_with('#') {
+                if let Some((base, scope)) = self.package_scope(dir)
+                    && let Some(target) = scope.imports.local(&t.value)
+                {
+                    self.path(path, t.line, &target, base, "import specifier");
+                }
+            } else if sdk_runtime
+                && let Some((_, scope)) = self.package_scope(dir)
+                && let Some(package) = scope.runtime.get(package_name(spec)).cloned()
+                && lexer::runtime_import(&tokens, i)
+                && let Some(reason) = self.owners.problem(path, &package)
+            {
+                self.report(path, t.line, reason);
             } else if path.starts_with("web/") {
                 let pkg = package_name(spec);
                 if let Some(target) = self.packages.get(pkg) {

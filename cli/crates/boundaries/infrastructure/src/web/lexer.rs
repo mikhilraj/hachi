@@ -255,7 +255,7 @@ pub(super) fn lex(mut source: &str) -> Vec<Token<'_>> {
     tokens
 }
 
-pub(super) fn imports<'a>(tokens: &'a [Token<'_>]) -> impl Iterator<Item = &'a Token<'a>> {
+pub(super) fn imports<'a>(tokens: &'a [Token<'_>]) -> impl Iterator<Item = (usize, &'a Token<'a>)> {
     tokens.iter().enumerate().filter_map(|(i, t)| {
         if !matches!(t.code(), "import" | "require" | "from")
             || (t.code() == "import" && i > 0 && tokens[i - 1].code() == ".")
@@ -269,8 +269,113 @@ pub(super) fn imports<'a>(tokens: &'a [Token<'_>]) -> impl Iterator<Item = &'a T
             }
         }
         let value = tokens.get(j)?;
-        (value.kind == Kind::String || (j > i + 1 && value.kind == Kind::Template)).then_some(value)
+        (value.kind == Kind::String || (j > i + 1 && value.kind == Kind::Template))
+            .then_some((i, value))
     })
+}
+
+/// Direct RHS of a type alias, including a generic parameter list.
+fn type_assignment(before: &[Token<'_>]) -> bool {
+    let Some((equals, head)) = before.split_last() else {
+        return false;
+    };
+    if equals.code() != "=" {
+        return false;
+    }
+    let mut head = head.iter().rev().map(Token::code).peekable();
+    if head.peek() == Some(&">") {
+        let mut depth = 0;
+        for code in head.by_ref() {
+            match code {
+                ">" => depth += 1,
+                "<" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                ";" => return false,
+                _ => {}
+            }
+        }
+    }
+    head.nth(1) == Some("type")
+}
+
+/// Type-only edges still undergo the regular local boundary checks. Only
+/// runtime npm ownership depends on the form of the import or re-export.
+pub(super) fn runtime_import(tokens: &[Token<'_>], i: usize) -> bool {
+    let before = &tokens[..i];
+    let prev = |n| before.iter().rev().nth(n).map_or("", Token::code);
+    match tokens[i].code() {
+        "import" | "require" => {
+            if prev(0) == "." || type_assignment(before) {
+                // A property call, import type X = require(...), or type X = import(...).T
+                return false;
+            }
+            if tokens[i + 1].code() != "(" {
+                return tokens[i].code() == "import";
+            }
+            let Some(close) = tokens[i + 1].pair else {
+                return false;
+            };
+            // A string prefix of a computed argument is not a package identity.
+            let mut first = i + 2;
+            while first < close && tokens[first].code() == "(" {
+                first += 1;
+            }
+            let mut end = first + 1;
+            while end < close && tokens[end].code() == ")" {
+                end += 1;
+            }
+            if end != close && tokens[end].code() != "," {
+                return false;
+            }
+            // A colon can mark a type annotation, object property or ternary.
+            // A subsequent method call, e.g. .then(...), needs a runtime value.
+            if tokens[i].code() != "import" {
+                return true;
+            }
+            match prev(0) {
+                "as" | "satisfies" => false,
+                "typeof" => prev(1) != ":" && !type_assignment(&before[..i - 1]),
+                ":" if tokens.get(close + 1).is_some_and(|t| t.code() == ".") => {
+                    tokens.get(close + 3).is_some_and(|t| t.code() == "(")
+                }
+                _ => true,
+            }
+        }
+        "from" if prev(0) == "}" => {
+            let Some(open) = tokens[i - 1].pair else {
+                return true;
+            };
+            if open > 0 && tokens[open - 1].code() == "type" {
+                return false;
+            }
+            // A default binding or an empty import still loads the module.
+            if open == 0
+                || !matches!(tokens[open - 1].code(), "import" | "export")
+                || open + 1 == i - 1
+            {
+                return true;
+            }
+            tokens[open + 1..i - 1]
+                .split(|t| t.code() == ",")
+                .any(|item| {
+                    // "type as local" imports a value named "type".
+                    !item.is_empty()
+                        && (item[0].code() != "type"
+                            || item.len() == 1
+                            || (item.len() == 3 && item[1].code() == "as"))
+                })
+        }
+        // import type T from ..., export type * [as X] from ...
+        "from" => {
+            !(prev(1) == "type" && matches!(prev(2), "import" | "export")
+                || prev(1) == "as" && prev(2) == "*" && prev(3) == "type")
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn dom_globals<'a>(tokens: &'a [Token<'_>]) -> impl Iterator<Item = usize> + 'a {
