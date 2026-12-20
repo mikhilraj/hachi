@@ -3401,10 +3401,31 @@ mod tests {
     fn module_layers_enforce_domain_and_no_public_skip() {
         for (targets, public) in [
             (
-                &["rust-sdk", "rust-backend", "rust-runtime", "wasm-runtime"][..],
+                &[
+                    "rust-sdk",
+                    "rust-backend",
+                    "rust-runtime",
+                    "wasm-runtime",
+                    "cpp-backend",
+                    "cpp-runtime",
+                    "c-backend",
+                    "c-runtime",
+                    "goose-backend",
+                    "goose-runtime",
+                ][..],
                 "presentation",
             ),
-            (&["kotlin-sdk", "swift-sdk", "typescript-sdk"][..], "api"),
+            (
+                &[
+                    "kotlin-sdk",
+                    "swift-sdk",
+                    "typescript-sdk",
+                    "cpp-sdk",
+                    "c-sdk",
+                    "goose-sdk",
+                ][..],
+                "api",
+            ),
         ] {
             for target in targets {
                 assert!(valid_module_layers(target, &["domain"].into()));
@@ -3418,6 +3439,15 @@ mod tests {
                 ));
                 assert!(!valid_module_layers(target, &["application"].into()));
                 assert!(!valid_module_layers(target, &["domain", public].into()));
+                let wrong_public = if public == "api" {
+                    "presentation"
+                } else {
+                    "api"
+                };
+                assert!(!valid_module_layers(
+                    target,
+                    &["domain", "application", wrong_public].into()
+                ));
                 assert!(!valid_module_layers(
                     target,
                     &["domain", "composition"].into()
