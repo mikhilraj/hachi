@@ -70,6 +70,8 @@ fn serve_with_hub<R: BufRead, W: Write + Send>(
     let shared = SharedWriter {
         inner: Mutex::new(writer),
         hub,
+        #[cfg(test)]
+        before_lock: None,
     };
     let result = thread::scope(|scope| {
         let result = pump(server, &mut reader, &shared, scope);
@@ -171,7 +173,7 @@ where
             scope.spawn(move || execute_frame(worker, msg, guard, out));
             Ok(())
         }
-        Ok(None) => out.write_frame(respond(server, &msg, &CancelFlags::new(), &|_| {})),
+        Ok(None) => out.write_frame(respond(server, &msg, &CancelFlags::new(), &|_| {}), None),
     }
 }
 
@@ -343,8 +345,7 @@ fn execute_frame<W: Write + Send>(
                 out.hub.active().fail(err);
             }
         });
-        guard.start_writing();
-        out.write_frame(frame)
+        out.write_frame(frame, Some(&mut guard))
     }));
     match run {
         Ok(Ok(())) => {}

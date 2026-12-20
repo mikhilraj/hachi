@@ -187,26 +187,37 @@ fn saturated_batches_still_report_invalid_members_and_skip_notifications() {
 }
 
 #[test]
-fn cancellation_after_encoding_suppresses_single_and_batch_replies() {
+fn cancellation_while_queued_for_stdout_suppresses_single_and_batch_replies() {
     let mut server = batch_server();
     let hub = InFlight::default();
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}});
     for msg in [tool(1), json!([tool(1)]), json!([tool(1), tool(2)])] {
-        let guard = admit(&server, &msg, &hub).unwrap().unwrap();
-        let frame = respond(&mut server, &msg, &guard.flags, &|_| {});
-        assert_eq!(frame.replies.len(), guard.flags.len());
+        let has_sibling = msg.get(1).is_some();
+        let (tx, queued) = std::sync::mpsc::channel();
         let out = SharedWriter {
             inner: Mutex::new(Vec::new()),
             hub: &hub,
+            before_lock: Some(tx),
         };
         thread::scope(|scope| {
+            // Let the real worker finish encoding, but keep publication queued.
             let lock = out.inner.lock().unwrap();
-            let writer = scope.spawn(|| out.write_frame(frame));
-            hub.cancel_id(&json!(1));
+            dispatch_frame(&mut server, msg, &out, scope).unwrap();
+            queued
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(admit(&server, &cancel, &hub).unwrap().is_none());
+            let duplicate = admit(&server, &tool(1), &hub).err().unwrap();
+            assert_eq!(duplicate["error"]["code"], -32600);
             drop(lock);
-            writer.join().unwrap().unwrap();
         });
+        assert!(hub.take_error().is_none());
+        assert_eq!(hub.active().workers, 0);
+        assert!(hub.active().flags.is_empty());
+        assert!(admit(&server, &tool(1), &hub).unwrap().is_some());
         let bytes = out.inner.into_inner().unwrap();
-        if guard.flags.len() == 1 {
+        if !has_sibling {
             assert!(bytes.is_empty());
         } else {
             let result: Value = serde_json::from_slice(&bytes).unwrap();

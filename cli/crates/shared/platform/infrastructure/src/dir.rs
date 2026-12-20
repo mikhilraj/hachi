@@ -380,7 +380,7 @@ impl Dir {
         }
         #[cfg(not(unix))]
         {
-            remove_tree_below(self, name)
+            remove_tree_below(self, name, Dir::make_file_writable)
         }
     }
 
@@ -563,51 +563,89 @@ pub fn remove_tree(path: &Path) -> Result<()> {
 /// [`Dir::remove_tree`] off Unix, built on the other [`Dir`] operations, so it reaches every
 /// entry relative to the handle of the directory holding it (on Windows; elsewhere by path, see
 /// the module documentation).
-#[cfg(not(unix))]
-fn remove_tree_below(dir: &Dir, name: &str) -> Result<()> {
-    let removed = match dir.kind(name)? {
-        None => return Ok(()),
-        Some(EntryKind::Dir) => empty_dir_below(dir, name).and_then(|()| dir.remove_dir(name)),
-        Some(EntryKind::File) => dir
-            .make_file_writable(name)
-            .and_then(|()| dir.remove_file(name)),
-        // A link to a directory (on Windows also a junction) is removed as a directory.
-        Some(EntryKind::Symlink) => dir
-            .remove_file(name)
-            .or_else(|err| dir.remove_dir(name).map_err(|_| err)),
-        Some(EntryKind::Other) => dir.remove_file(name),
-    };
-    match removed {
-        // Removed by someone else meanwhile.
-        Err(HachiError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        removed => removed,
+#[cfg(any(not(unix), test))]
+fn remove_tree_below(
+    root: &Dir,
+    name: &str,
+    prepare_file: impl Fn(&Dir, &str) -> Result<()>,
+) -> Result<()> {
+    struct Pending {
+        dir: Dir,
+        name: String,
+        children: std::vec::IntoIter<OsString>,
     }
-}
 
-/// Make the subdirectory `name` of `dir` writable and remove everything inside it (see
-/// [`Dir::remove_tree`]). Something other than a directory found there now is left for the
-/// removal of `name` itself to refuse.
-#[cfg(not(unix))]
-fn empty_dir_below(dir: &Dir, name: &str) -> Result<()> {
-    let Some(sub) = dir.open_dir(name)? else {
-        return Ok(());
-    };
-    sub.make_writable()?;
-    for raw in sub.entry_names()? {
-        let Some(child) = raw.to_str() else {
-            return Err(HachiError::io(
-                sub.path.join(&raw),
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "cannot remove an entry whose name is not valid Unicode",
-                ),
-            ));
+    fn open_for_removal(dir: &Dir, name: &str) -> Result<Option<(Dir, Vec<OsString>)>> {
+        let Some(sub) = dir.open_dir(name)? else {
+            return Ok(None);
         };
-        sub.remove_tree(child)?;
+        sub.make_writable()?;
+        let children = sub.entry_names()?;
+        Ok(Some((sub, children)))
     }
-    Ok(())
+
+    fn ignore_missing(removed: Result<()>) -> Result<()> {
+        match removed {
+            // Removed by someone else meanwhile.
+            Err(HachiError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(())
+            }
+            removed => removed,
+        }
+    }
+
+    // Hold ancestors until their last child is gone. Nesting grows this
+    // worklist, never the native call stack, even during error unwinding.
+    let mut stack = Vec::<Pending>::new();
+    let mut name = name.to_owned();
+    loop {
+        let dir = stack.last().map_or(root, |pending| &pending.dir);
+        let removed = match dir.kind(&name)? {
+            None => Ok(()),
+            Some(EntryKind::Dir) => match open_for_removal(dir, &name) {
+                Ok(Some((sub, children))) => {
+                    stack.push(Pending {
+                        dir: sub,
+                        name,
+                        children: children.into_iter(),
+                    });
+                    Ok(())
+                }
+                // Something other than a directory is left for removal to refuse.
+                Ok(None) => dir.remove_dir(&name),
+                Err(err) => Err(err),
+            },
+            Some(EntryKind::File) => prepare_file(dir, &name).and_then(|()| dir.remove_file(&name)),
+            // A directory link (on Windows also a junction) is removed as a directory.
+            Some(EntryKind::Symlink) => dir
+                .remove_file(&name)
+                .or_else(|err| dir.remove_dir(&name).map_err(|_| err)),
+            Some(EntryKind::Other) => dir.remove_file(&name),
+        };
+        ignore_missing(removed)?;
+        loop {
+            let Some(pending) = stack.last_mut() else {
+                return Ok(());
+            };
+            if let Some(raw) = pending.children.next() {
+                name = raw.into_string().map_err(|raw| {
+                    HachiError::io(
+                        pending.dir.path.join(&raw),
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "cannot remove an entry whose name is not valid Unicode",
+                        ),
+                    )
+                })?;
+                break;
+            }
+            // Close the child handle before attempting deletion on Windows.
+            let finished = std::mem::take(&mut pending.name);
+            stack.pop();
+            let parent = stack.last().map_or(root, |pending| &pending.dir);
+            ignore_missing(parent.remove_dir(&finished))?;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1283,46 +1321,94 @@ mod imp {
             Err(err) => return Err(io_err(err)),
         };
         let c_name = c_string(name.as_bytes()).map_err(io_err)?;
-        remove_entry(parent_fd.as_raw_fd(), &c_name, path)
+        remove_entry(parent_fd.as_raw_fd(), c_name, path)
     }
 
     /// [`Dir::remove_tree`]: the entry `name` of `dir`, removed relative to `dir`'s own
     /// descriptor, so no path above it is resolved.
     pub(super) fn remove_tree_below(dir: &Dir, name: &str) -> Result<()> {
-        remove_entry(
-            dir.fd.as_raw_fd(),
-            &c_name(dir, name)?,
-            &dir.path.join(name),
-        )
+        remove_entry(dir.fd.as_raw_fd(), c_name(dir, name)?, &dir.path.join(name))
     }
 
-    /// Remove the entry `name` of the open directory `parent` (shown as `shown`), emptying it
-    /// first when it is a directory.
-    fn remove_entry(parent: RawFd, name: &CStr, shown: &Path) -> Result<()> {
+    struct PendingDir {
+        fd: OwnedFd,
+        children: std::vec::IntoIter<OsString>,
+        name: CString,
+        attempt: usize,
+    }
+
+    /// Empty each directory before unlinking it. Only the active chain holds descriptors.
+    /// Exhausting the descriptor limit returns an I/O error, without reopening a renamed path
+    /// or consuming one native stack frame per component. The diagnostic path is shared.
+    fn remove_entry(root: RawFd, mut name: CString, shown: &Path) -> Result<()> {
+        let mut ancestors = Vec::<PendingDir>::new();
+        let mut shown = shown.to_owned();
+        let mut emptied = None;
+        loop {
+            let parent = ancestors.last().map_or(root, |dir| dir.fd.as_raw_fd());
+            let mut dir = match remove_or_descend(parent, name, &shown, emptied)? {
+                Some(dir) => dir,
+                None => {
+                    let Some(dir) = ancestors.pop() else {
+                        return Ok(());
+                    };
+                    shown.pop();
+                    dir
+                }
+            };
+            if let Some(child) = dir.children.next() {
+                name = c_string(child.as_bytes()).map_err(|e| HachiError::io(&shown, e))?;
+                shown.push(child);
+                ancestors.push(dir);
+                emptied = None;
+            } else {
+                name = dir.name;
+                emptied = Some((dir.attempt, dir.fd));
+            }
+        }
+    }
+
+    /// Either finish this entry or return a directory to empty. On resumption its unlink
+    /// belongs to the same attempt as the open, with the descriptor still held.
+    fn remove_or_descend(
+        parent: RawFd,
+        name: CString,
+        shown: &Path,
+        mut emptied: Option<(usize, OwnedFd)>,
+    ) -> Result<Option<PendingDir>> {
         let io_err = |err| HachiError::io(shown, err);
         let mut last_err = None;
-        for _ in 0..OPEN_ATTEMPTS {
-            let removed = match kind_at(parent, name).map_err(io_err)? {
-                None => return Ok(()),
-                Some(EntryKind::Dir) => {
-                    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-                    match open_at(parent, name, flags, 0) {
-                        Ok(dir) => {
-                            empty_dir(&dir, shown)?;
-                            unlink_at(parent, name, libc::AT_REMOVEDIR)
+        let first = emptied.as_ref().map_or(0, |(attempt, _)| *attempt);
+        for attempt in first..OPEN_ATTEMPTS {
+            let removed = if let Some((_, _fd)) = emptied.take() {
+                unlink_at(parent, &name, libc::AT_REMOVEDIR)
+            } else {
+                match kind_at(parent, &name).map_err(io_err)? {
+                    None => return Ok(None),
+                    Some(EntryKind::Dir) => {
+                        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+                        match open_at(parent, &name, flags, 0) {
+                            Ok(fd) => {
+                                let children = removal_entries(&fd, shown)?;
+                                return Ok(Some(PendingDir {
+                                    fd,
+                                    children,
+                                    name,
+                                    attempt,
+                                }));
+                            }
+                            // No longer a directory: look again.
+                            Err(err) if met_another_entry(&err) => Err(err),
+                            Err(err) => return Err(io_err(err)),
                         }
-                        // No longer a directory: look again.
-                        Err(err) if met_another_entry(&err) => Err(err),
-                        Err(err) => return Err(io_err(err)),
                     }
+                    // Unlink files, symlinks and special files without changing their permissions.
+                    Some(_) => unlink_at(parent, &name, 0),
                 }
-                // A file, symlink or special file is unlinked as it is: its permissions do not
-                // matter, only the directory's.
-                Some(_) => unlink_at(parent, name, 0),
             };
             match removed {
-                Ok(()) => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+                Ok(()) => return Ok(None),
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
                 // The entry changed meanwhile (a directory where a file was, or entries added to
                 // the directory just emptied): look again.
                 Err(err)
@@ -1347,9 +1433,9 @@ mod imp {
         Err(last_err.map_or_else(|| kept_changing(shown), io_err))
     }
 
-    /// Remove every entry of the open directory `dir` (shown as `shown`). When its owner lacks
-    /// the write or search permission that needs, it is added through `dir` itself.
-    fn empty_dir(dir: &OwnedFd, shown: &Path) -> Result<()> {
+    /// List the open directory for removal, first adding owner write/search permission
+    /// through the descriptor itself when needed.
+    fn removal_entries(dir: &OwnedFd, shown: &Path) -> Result<std::vec::IntoIter<OsString>> {
         let io_err = |err| HachiError::io(shown, err);
         let mode = mode_of(dir.as_raw_fd()).map_err(io_err)?;
         if mode & 0o300 != 0o300 {
@@ -1364,11 +1450,37 @@ mod imp {
             names.push(name);
             Ok(())
         })?;
-        for name in names {
-            let c_name = c_string(name.as_bytes()).map_err(io_err)?;
-            remove_entry(dir.as_raw_fd(), &c_name, &shown.join(&name))?;
+        Ok(names.into_iter())
+    }
+
+    #[test]
+    fn removal_retries_keep_their_budget_across_directory_visits() {
+        let base = super::tests::scratch("removal-retries");
+        let root = Dir::open(&base).expect("open");
+        let busy = root.create_dir("busy", false).expect("mkdir");
+        let parent = root.fd.as_raw_fd();
+        let mut result = remove_or_descend(parent, c"busy".to_owned(), busy.path(), None);
+        for attempt in 0..OPEN_ATTEMPTS {
+            let visit = result.expect("visit").expect("opened directory");
+            assert_eq!(visit.attempt, attempt);
+            // A child appears after every listing and before the directory unlink.
+            for child in visit.children {
+                busy.remove_file(child.to_str().expect("UTF-8"))
+                    .expect("remove child");
+            }
+            busy.create_file("late", false).expect("add child");
+            result = remove_or_descend(
+                parent,
+                visit.name,
+                busy.path(),
+                Some((visit.attempt, visit.fd)),
+            );
         }
-        Ok(())
+        assert!(matches!(result, Err(HachiError::Io { source, .. })
+            if matches!(source.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST))));
+        drop(busy);
+        drop(root);
+        remove_tree(&base).expect("cleanup");
     }
 
     /// An open directory stream, closed (with its descriptor) when dropped.
@@ -3161,7 +3273,7 @@ mod tests {
 
     use super::*;
 
-    fn scratch(label: &str) -> PathBuf {
+    pub(super) fn scratch(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "hachi-dir-{label}-{}-{}",
@@ -3486,6 +3598,89 @@ mod tests {
         // Removing what is not there is not an error.
         remove_tree(&root).expect("nothing to remove");
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn deep_removal_keeps_raw_names_and_held_parents_on_a_small_stack() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = scratch("deep-remove");
+        let held_at = base.join("held");
+        let outside = base.join("outside");
+        let mut deep = held_at.join("tree");
+        // Older trees and arbitrary cleanup may exceed the current export's depth limit.
+        for _ in 0..160 {
+            deep.push("d");
+        }
+        // APFS requires UTF-8. Exercise nonportable Unix names everywhere, including
+        // non-UTF-8 bytes on Linux.
+        let raw: &[u8] = if cfg!(target_os = "linux") {
+            b"raw-\xff:a\\b"
+        } else {
+            b"raw:a\\b"
+        };
+        deep.push(OsStr::from_bytes(raw));
+        fs::create_dir_all(&deep).expect("mkdir");
+        fs::create_dir_all(outside.join("tree")).expect("outside");
+        fs::write(outside.join("tree/keep"), b"keep").expect("write");
+        fs::write(deep.join("file"), b"remove").expect("write");
+        symlink(&outside, deep.join("link")).expect("symlink");
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o555)).expect("chmod");
+        let held = Dir::open(&held_at).expect("open");
+        fs::rename(&held_at, base.join("moved")).expect("move");
+        symlink(&outside, &held_at).expect("replace");
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || held.remove_tree("tree"))
+            .expect("spawn")
+            .join()
+            .expect("deep removal")
+            .expect("remove through held descriptor");
+        assert!(!base.join("moved/tree").exists());
+        assert_eq!(fs::read(outside.join("tree/keep")).expect("read"), b"keep");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn portable_cleanup_uses_postorder_on_a_small_stack() {
+        let base = scratch("portable-deep-remove");
+        let held_at = base.join("held");
+        let outside = base.join("outside");
+        let mut deep = held_at.join("tree");
+        for _ in 0..160 {
+            deep.push("d");
+        }
+        fs::create_dir_all(&deep).expect("mkdir");
+        fs::create_dir_all(outside.join("tree")).expect("outside");
+        fs::write(outside.join("tree/keep"), b"keep").expect("write");
+        fs::write(deep.join("leaf"), b"remove").expect("write");
+        fs::write(held_at.join("tree/sibling"), b"remove").expect("write");
+        symlink(&outside, deep.join("link")).expect("symlink");
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o555)).expect("chmod");
+        let held = Dir::open(&held_at).expect("open");
+        fs::rename(&held_at, base.join("moved")).expect("move");
+        symlink(&outside, &held_at).expect("replace");
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let files = std::cell::Cell::new(0);
+                for _ in 0..2 {
+                    remove_tree_below(&held, "tree", |_, name| {
+                        assert!(matches!(name, "leaf" | "sibling"));
+                        files.set(files.get() + 1);
+                        Ok(())
+                    })
+                    .expect("remove through held descriptor");
+                }
+                assert_eq!(files.get(), 2);
+            })
+            .expect("spawn")
+            .join()
+            .expect("deep removal");
+        assert!(!base.join("moved/tree").exists());
+        assert_eq!(fs::read(outside.join("tree/keep")).expect("read"), b"keep");
         fs::remove_dir_all(&base).expect("cleanup");
     }
 

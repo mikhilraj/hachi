@@ -21,29 +21,76 @@ pub(super) fn substitute(
     substitute_in(input, "", values, missing)
 }
 
-fn typescript_add_pattern<'a>(pattern: &'a str, names: &mut BTreeSet<&'a str>) {
-    let pattern = pattern.trim();
-    if !pattern.starts_with(['{', '[']) {
-        return;
-    }
-    let Some(len) = symbols::group_len(pattern) else {
-        return;
-    };
-    let inner = &pattern[1..len - 1];
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, b) in inner.bytes().enumerate() {
-        match b {
-            b'(' | b'[' | b'{' | b'<' => depth += 1,
-            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                typescript_add_binding(&inner[start..i], names);
-                start = i + 1;
+// Only opening brackets need storage. Even a very sparse array pattern
+// with thousands of elisions needs no entries for its commas or defaults.
+#[derive(Clone, Copy, Default)]
+struct TsGroup {
+    at: usize,
+    close: usize,
+    skip: usize,
+    selected: bool,
+}
+
+// 64 groups use 2 KiB on a 64-bit target. Zero forces heap storage. Retest
+// the small-stack cases before raising the supported 4 KiB scratch ceiling.
+const TS_INLINE_GROUPS: usize = 64;
+const _: () = assert!(TS_INLINE_GROUPS * size_of::<TsGroup>() <= 4096);
+
+fn typescript_is_opener(byte: u8) -> bool {
+    matches!(byte, b'(' | b'[' | b'{' | b'<')
+}
+
+fn typescript_groups(code: &str, first: usize, last: usize, groups: &mut [TsGroup]) {
+    // Preserve both rules on incomplete templates. A group ends at its own
+    // kind of closer, but scanning past nested commas and defaults counts
+    // all bracket kinds together, including angle brackets.
+    let mut count = 0;
+    let end = code.len();
+    let mut mixed = end;
+    let mut paren = end;
+    let mut bracket = end;
+    let mut brace = end;
+    for at in first..=last {
+        let byte = code.as_bytes()[at];
+        let same = match byte {
+            b'(' | b')' => Some(&mut paren),
+            b'[' | b']' => Some(&mut bracket),
+            b'{' | b'}' => Some(&mut brace),
+            b'<' | b'>' => None,
+            _ => continue,
+        };
+        // Each unresolved offset doubles as a link to the previous open
+        // group, so deep nesting needs no separate stack of indices.
+        if typescript_is_opener(byte) {
+            let index = count;
+            count += 1;
+            groups[index] = TsGroup {
+                selected: false,
+                at,
+                close: same.map_or(end, |head| std::mem::replace(head, index)),
+                skip: std::mem::replace(&mut mixed, index),
+            };
+        } else {
+            if mixed != end {
+                mixed = std::mem::replace(&mut groups[mixed].skip, at);
             }
-            _ => {}
+            if let Some(head) = same
+                && *head != end
+            {
+                *head = std::mem::replace(&mut groups[*head].close, at);
+            }
         }
     }
-    typescript_add_binding(&inner[start..], names);
+    // A previous group index is always before the opener's byte position.
+    // An unmatched opener hides the remaining input from the comma scan.
+    for group in groups {
+        if group.close < group.at {
+            group.close = end;
+        }
+        if group.skip < group.at {
+            group.skip = end;
+        }
+    }
 }
 
 fn typescript_is_ident(text: &str) -> bool {
@@ -55,126 +102,175 @@ fn typescript_is_ident(text: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
 }
 
-fn typescript_top_level_before(text: &str, needle: u8) -> &str {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'(' | b'[' | b'{' | b'<' => depth += 1,
-            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 && b == needle {
-            return &text[..i];
-        }
-    }
-    text
-}
-
-fn typescript_add_binding<'a>(element: &'a str, names: &mut BTreeSet<&'a str>) {
-    let element = element.trim();
-    if element.is_empty() {
-        return;
-    }
-    if let Some(rest) = element.strip_prefix("...") {
-        let rest = rest.trim();
-        if typescript_is_ident(rest) {
-            names.insert(rest);
-        }
-        return;
-    }
-    let without_default = typescript_top_level_before(element, b'=').trim();
-    if without_default.starts_with(['{', '[']) {
-        typescript_add_pattern(without_default, names);
-        return;
-    }
-    if let Some(colon) = without_default.find(':') {
-        // Skip `::`-like tokens; object patterns use a single colon for renames.
-        let after = without_default[colon + 1..].trim();
-        if after.starts_with(['{', '[']) {
-            typescript_add_pattern(after, names);
-        } else if typescript_is_ident(after) {
-            names.insert(after);
-        }
-        return;
-    }
-    if typescript_is_ident(without_default) {
-        names.insert(without_default);
-    }
-}
-
-fn typescript_parameter_bindings<'a>(code: &'a str, names: &mut BTreeSet<&'a str>) {
-    let mut openings = Vec::new();
-    for (end, token) in code.match_indices(['(', ')']) {
-        if token == "(" {
-            openings.push(end);
-            continue;
-        }
-        let Some(i) = openings.pop() else { continue };
-        let len = end + 1 - i;
-        let after = code[i + len..].trim_start();
-        let is_arrow = after.starts_with("=>");
-        let is_decl = if after.starts_with('{') {
-            true
-        } else if let Some(rest) = after.strip_prefix(':') {
-            let tail = rest.trim_start();
-            let tb = tail.as_bytes();
-            let mut j = 0usize;
-            let mut found = false;
-            while j < tb.len() && j <= 256 {
-                if tb[j..].starts_with(b"=>") {
+fn typescript_is_parameter_list(code: &str, group: TsGroup) -> bool {
+    let after = code[group.close + 1..].trim_start();
+    let is_arrow = after.starts_with("=>");
+    let is_decl = if after.starts_with('{') {
+        true
+    } else if let Some(rest) = after.strip_prefix(':') {
+        let tail = rest.trim_start();
+        let tb = tail.as_bytes();
+        let mut j = 0usize;
+        let mut found = false;
+        while j < tb.len() && j <= 256 {
+            if tb[j..].starts_with(b"=>") {
+                found = true;
+                break;
+            }
+            match tb[j] {
+                b'{' => {
                     found = true;
                     break;
                 }
-                match tb[j] {
-                    b'{' => {
-                        found = true;
-                        break;
+                b';' | b'\n' | b'\r' => break,
+                b'(' | b'[' | b'<' => {
+                    if let Some(l) = symbols::group_len(&tail[j..]) {
+                        j += l;
+                        continue;
                     }
-                    b';' | b'\n' | b'\r' => break,
-                    b'(' | b'[' | b'<' => {
-                        if let Some(l) = symbols::group_len(&tail[j..]) {
-                            j += l;
-                            continue;
-                        }
-                        break;
-                    }
-                    _ => j += 1,
+                    break;
                 }
-            }
-            found
-        } else {
-            false
-        };
-        if !(is_arrow || is_decl) {
-            continue;
-        }
-        let before = code[..i].trim_end();
-        let last_word = before
-            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .next()
-            .unwrap_or("");
-        if matches!(
-            last_word,
-            "if" | "while" | "for" | "switch" | "catch" | "with"
-        ) {
-            continue;
-        }
-        let params = &code[i + 1..i + len - 1];
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        for (k, b) in params.bytes().enumerate() {
-            match b {
-                b'(' | b'[' | b'{' | b'<' => depth += 1,
-                b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    typescript_add_pattern(params[start..k].trim(), names);
-                    start = k + 1;
-                }
-                _ => {}
+                _ => j += 1,
             }
         }
-        typescript_add_pattern(params[start..].trim(), names);
+        found
+    } else {
+        false
+    };
+    if !(is_arrow || is_decl) {
+        return false;
+    }
+    let before = code[..group.at].trim_end();
+    let last_word = before
+        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .next()
+        .unwrap_or("");
+    !matches!(
+        last_word,
+        "if" | "while" | "for" | "switch" | "catch" | "with"
+    )
+}
+
+fn typescript_parameter_bindings<'a>(code: &'a str, names: &mut BTreeSet<&'a str>) {
+    // Index one outermost parenthesized span at a time. This bounds scratch
+    // space by the largest relevant span, even with many separate functions.
+    let mut first = 0;
+    let mut depth = 0usize;
+    let mut last = 0;
+    for (at, token) in code.match_indices(['(', ')']) {
+        if token == "(" {
+            if depth == 0 {
+                first = at;
+            }
+            depth += 1;
+        } else if depth != 0 {
+            depth -= 1;
+            last = at;
+            if depth == 0 {
+                typescript_parameter_span(code, first, at, names);
+            }
+        }
+    }
+    // Incomplete outer parentheses may still contain complete inner lists.
+    if depth != 0 && first < last {
+        typescript_parameter_span(code, first, last, names);
+    }
+}
+
+fn typescript_parameter_span<'a>(
+    code: &'a str,
+    first: usize,
+    last: usize,
+    names: &mut BTreeSet<&'a str>,
+) {
+    // Ordinary parameter lists need no index.
+    if !code[first..last].match_indices(['(', ',']).any(|(at, _)| {
+        code[first + at + 1..last]
+            .trim_start()
+            .starts_with(['{', '['])
+    }) {
+        return;
+    }
+    let count = code[first..=last]
+        .bytes()
+        .filter(|&b| typescript_is_opener(b))
+        .count();
+    let mut inline;
+    let mut spill;
+    let groups = if count <= TS_INLINE_GROUPS {
+        inline = [TsGroup::default(); TS_INLINE_GROUPS];
+        &mut inline[..count]
+    } else {
+        spill = vec![TsGroup::default(); count];
+        &mut spill[..]
+    };
+    typescript_groups(code, first, last, groups);
+
+    // Children always follow parents. Mark each nested binding for this
+    // forward pass instead of enqueuing siblings or recursing.
+    for index in 0..groups.len() {
+        let group = groups[index];
+        if group.close == code.len() {
+            continue;
+        }
+        let parameters = code.as_bytes()[group.at] == b'(';
+        if parameters {
+            if !typescript_is_parameter_list(code, group) {
+                continue;
+            }
+        } else if !group.selected {
+            continue;
+        }
+        let mut start = group.at + 1;
+        loop {
+            let mut end = start;
+            let mut default = group.close;
+            while end < group.close {
+                match code.as_bytes()[end] {
+                    b',' => break,
+                    b'(' | b'[' | b'{' | b'<' => {
+                        let nested = groups.partition_point(|g| g.at < end);
+                        end = (groups[nested].skip + 1).min(group.close);
+                        continue;
+                    }
+                    b'=' => default = default.min(end),
+                    _ => {}
+                }
+                end += 1;
+            }
+            let limit = if parameters { end } else { end.min(default) };
+            let mut binding = code[start..limit].trim_start();
+            if !parameters && let Some(rest) = binding.strip_prefix("...") {
+                // A rest binding must be a bare identifier without a default.
+                let rest = rest.trim();
+                if limit == end && typescript_is_ident(rest) {
+                    names.insert(rest);
+                }
+            } else {
+                if !parameters
+                    && !binding.starts_with(['{', '['])
+                    && let Some((_, alias)) = binding.split_once(':')
+                {
+                    binding = alias.trim_start();
+                }
+                if binding.starts_with(['{', '[']) {
+                    let at = limit - binding.len();
+                    let nested = groups.partition_point(|g| g.at < at);
+                    if groups[nested].close < limit {
+                        groups[nested].selected = true;
+                    }
+                } else if !parameters {
+                    let name = binding.trim_end();
+                    if typescript_is_ident(name) {
+                        names.insert(name);
+                    }
+                }
+            }
+            if end == group.close {
+                break;
+            }
+            start = end + 1;
+        }
     }
 }
 
@@ -2467,6 +2563,138 @@ void send(Args&&... args) {
             "const heading = \"Loan\";\nfunction show({label}) { return `Hello, ${label}`; }"
         );
         assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn typescript_nested_bindings_skip_defaults_and_keep_explicit_slots() {
+        let input = "import {source as alias} from 'pkg'; export {alias as publicName};\n\
+            import {single} from 'one'; export {kept};\n\
+            function show({item: [{título}], value: {deep} = make<T, U>(a, b)}, {other}: Props) {\n\
+            return [{alias}, {publicName}, {título}, {deep}, {other}, {slot}, {{ deep }}]; }";
+        let values = json!({
+            "alias": "wrong", "publicName": "wrong", "single": "wrong", "kept": "wrong",
+            "título": "wrong", "deep": "explicit", "other": "wrong", "slot": "42"
+        });
+        let mut missing = BTreeSet::new();
+        assert_eq!(
+            substitute_in(
+                input,
+                "typescript",
+                values.as_object().unwrap(),
+                &mut missing
+            )
+            .unwrap(),
+            input
+                .replace("{slot}", "42")
+                .replace("{{ deep }}", "explicit")
+        );
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn typescript_patterns_preserve_mixed_delimiters_and_binding_rules() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "function f({a: {名前}, b: [one,,two], ...rest}, [x = pick(a,b), ...$tail]) {}",
+                &["名前", "one", "two", "rest", "x", "$tail"],
+            ),
+            (
+                "const f = ({key: {value} = make<T,U>(arg), ignored = {fallback}}, {δ}) => {}",
+                &["value", "ignored", "δ"],
+            ),
+            (
+                "const f = ({x::invalid, ...bad = no, ...{nested}, arr: [left, ...尾]}, {é}) => {}",
+                &["left", "尾", "é"],
+            ),
+            // A group ends at its own closer. Mixed delimiters still affect
+            // the enclosing comma scan, even in an incomplete template.
+            (
+                "const f = ({a, [bad}, {skip}], {last}) => {}",
+                &["a", "last"],
+            ),
+            (
+                "const f = ({name: {broken], sibling}, {later}) => {}",
+                &["later"],
+            ),
+            ("const f = ({a: [b >, skip], c}, {valid}) => {}", &["valid"]),
+            (
+                "if ({ignored}) {} function f(unused,  {name}: Props): Result<T> {}",
+                &["name"],
+            ),
+            ("function f(plain, other: T) { return {slot}; }", &[]),
+            ("before) ( {oops}", &[]),
+        ];
+        for &(input, expected) in cases {
+            let mut names = BTreeSet::new();
+            typescript_parameter_bindings(input, &mut names);
+            assert_eq!(
+                names,
+                expected.iter().copied().collect::<BTreeSet<_>>(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn typescript_sparse_patterns_index_only_groups() {
+        let input = format!(
+            "function read([{}left, {}right = fallback, ...tail]) {{}}",
+            ",".repeat(16_000),
+            ", ".repeat(16_000)
+        );
+        let first = input.find('(').unwrap();
+        let last = input.rfind(')').unwrap();
+        typescript_groups(&input, first, last, &mut [TsGroup::default(); 2]);
+        let mut names = BTreeSet::new();
+        typescript_parameter_bindings(&input, &mut names);
+        assert_eq!(names, BTreeSet::from(["left", "right", "tail"]));
+    }
+
+    #[test]
+    fn typescript_inline_and_spilled_patterns_match_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                for count in [
+                    TS_INLINE_GROUPS.saturating_sub(1),
+                    TS_INLINE_GROUPS,
+                    TS_INLINE_GROUPS + 1,
+                ] {
+                    let count = count.max(2);
+                    // A parenthesis and count - 1 nested array bindings.
+                    let input = format!(
+                        "function f({}leaf{}) {{}} const next = ({{sibling}}) => {{}};",
+                        "[".repeat(count - 1),
+                        "]".repeat(count - 1),
+                    );
+                    let mut names = BTreeSet::new();
+                    typescript_parameter_bindings(&input, &mut names);
+                    assert_eq!(names, BTreeSet::from(["leaf", "sibling"]), "count {count}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn typescript_deep_destructuring_uses_bounded_call_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let depth = 16_384;
+                let input = format!(
+                    "function read({}{{leaf}}{}, {{sibling}}) {{}}",
+                    "[{key: ".repeat(depth),
+                    "}]".repeat(depth)
+                );
+                let mut names = BTreeSet::new();
+                typescript_parameter_bindings(&input, &mut names);
+                assert_eq!(names, BTreeSet::from(["leaf", "sibling"]));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
