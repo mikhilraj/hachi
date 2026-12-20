@@ -1,5 +1,6 @@
 //! Cross-check the published target registry and the rules used by the CLI.
 use shared_architecture_domain::layers::{GRAPHICS_OWNERS, PROFILES, Profile, valid_module};
+use shared_serialization_infrastructure::toml;
 use std::collections::BTreeSet;
 use std::path::Path;
 

@@ -1,6 +1,6 @@
 //! Read-only views of a compiled snapshot. No repository handles are needed.
 use super::*;
-use serde_json::{Value, json};
+use shared_serialization_infrastructure::serde_json::{Value, json};
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct Binding<'a> {

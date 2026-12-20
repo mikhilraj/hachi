@@ -10,6 +10,7 @@
 //!   existence and writability are verified BEFORE any `trakr` subprocess is spawned,
 //!   and `--max-bytes 16777216` is always passed so Trakr never creates `.trakr/spills/`.
 
+use shared_serialization_infrastructure::serde_json;
 use std::env;
 use std::path::Path;
 use std::process::Command;

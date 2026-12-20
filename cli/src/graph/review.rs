@@ -1,6 +1,6 @@
 //! Path ownership and guidance shared by single-file and diff reviews.
 use super::*;
-use serde_json::{Value, json};
+use shared_serialization_infrastructure::serde_json::{Value, json};
 use std::cmp::Reverse;
 
 pub(crate) fn relative(raw: &str) -> Result<String> {

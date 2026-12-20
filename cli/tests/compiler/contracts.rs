@@ -1,4 +1,5 @@
 use super::*;
+use shared_serialization_infrastructure::toml;
 
 fn contract(id: &str) -> String {
     format!("id='{id}'\ndomain='Loans'\nowner='rust-backend'\nconsumers=['_cross_target']\n")

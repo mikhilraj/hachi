@@ -2,9 +2,9 @@
 use crate::dir::{Dir, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::{graph, pin, proc};
-use regex::bytes::Regex;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use shared_serialization_infrastructure::serde_json::{Value, json};
+use shared_text_infrastructure::regex::bytes::Regex;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};

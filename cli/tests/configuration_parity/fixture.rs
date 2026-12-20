@@ -4,6 +4,7 @@
 use super::{Json, entries, label, list};
 use configuration_infrastructure::{context::Document, inventory::Inventory};
 use shared_platform_infrastructure::{dir::component_problem, publication::temp_name};
+use shared_serialization_infrastructure::{serde_json, toml};
 use std::{
     fs,
     path::{Path, PathBuf},

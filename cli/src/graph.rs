@@ -5,7 +5,8 @@ use crate::proc::check_cancelled;
 use petgraph::algo::kosaraju_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::{EdgeFiltered, EdgeRef};
-use sha2::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256};
+use shared_serialization_infrastructure::{serde_json, toml};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 

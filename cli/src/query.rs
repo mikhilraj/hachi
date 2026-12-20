@@ -1,3 +1,4 @@
+use shared_serialization_infrastructure::{toml, toml_edit};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
@@ -3365,6 +3366,7 @@ pub fn run_gates(repo_path: &Path, gate: &str, offline: bool) -> Result<GateOutp
 
 #[cfg(all(test, unix))]
 mod tests {
+    use shared_serialization_infrastructure::serde_json;
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

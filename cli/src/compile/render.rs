@@ -1,5 +1,6 @@
 use super::*;
-use regex::Regex;
+use shared_syntax_infrastructure::syn;
+use shared_text_infrastructure::regex::Regex;
 use std::sync::LazyLock;
 use syn::visit::{self, Visit};
 

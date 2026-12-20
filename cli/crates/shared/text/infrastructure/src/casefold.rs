@@ -362,7 +362,7 @@ pub fn name_key(name: &str) -> String {
 mod tests {
     use std::fmt::Write as _;
 
-    use sha2::{Digest, Sha256};
+    use shared_digest_infrastructure::{Digest, Sha256};
 
     use super::*;
 

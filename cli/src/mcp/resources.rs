@@ -169,6 +169,7 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared_serialization_infrastructure::serde_json;
 
     #[test]
     fn segments_round_trip_without_decoding_twice() {

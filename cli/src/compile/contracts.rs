@@ -1,5 +1,6 @@
 use super::super::bindings::{Binding, Bindings, unanswered};
 use super::*;
+use shared_serialization_infrastructure::toml_edit;
 use toml_edit::{ImDocument, Item};
 
 pub(super) const FEATURES: &str = "product/features/feature-scope.toml";

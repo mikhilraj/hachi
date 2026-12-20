@@ -146,6 +146,20 @@ impl Edge<'_> {
         if dir == SHELL && dst == "sdk" && !(dep.cabi || effective.cabi) {
             results.push("desktop SDK dependency must enable the cabi feature".into());
         }
+        if workspace == "desktop" && matches!(dep.kind, Kind::Normal | Kind::Build) {
+            if dst == "desktop/tests"
+                || name == "desktop-test-support"
+                || name.ends_with("-desktop-tests")
+            {
+                results.push("desktop-test-support is a development dependency only (S-66)".into());
+            }
+            if dir == "desktop/tests"
+                && let Some(unit) = Unit::path(dst).or_else(|| Unit::name(&name))
+                && !unit.desktop_test_port()
+            {
+                results.push(format!("desktop-test-support may only depend on shell, platform and logging domain ports (via '{}'; S-66)",dep.key));
+            }
+        }
         if workspace == "desktop"
             && !matches!(dir, "desktop" | SHELL)
             && dep.kind != Kind::Workspace

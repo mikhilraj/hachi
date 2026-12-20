@@ -1,7 +1,7 @@
 use super::review::Selection;
 use super::sections::{self, NodeBm25};
 use super::*;
-use serde_json::{Value, json};
+use shared_serialization_infrastructure::serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 

@@ -1,6 +1,7 @@
 //! RFC-6901 section indexing, BM25 lexical scoring, and on-demand fold/expand (S-73).
 use super::*;
-use serde_json::json;
+use shared_serialization_infrastructure::serde_json::json;
+use shared_serialization_infrastructure::toml;
 use std::collections::HashMap;
 
 /// Escape one JSON Pointer segment per RFC 6901 (`~` -> `~0`, `/` -> `~1`).

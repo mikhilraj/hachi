@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
+use shared_serialization_infrastructure::serde_json;
 
 struct Repo(PathBuf);
 

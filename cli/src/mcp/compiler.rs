@@ -1,6 +1,7 @@
 //! One inventory drives discovery, argument checks and protocol negotiation.
 use super::*;
 use crate::graph::compile::{path, scaffold};
+use shared_serialization_infrastructure::serde_json;
 
 struct Tool {
     name: &'static str,
@@ -515,6 +516,7 @@ pub(super) fn body(value: &mut Value) -> std::result::Result<ToolBody, ToolCallE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared_text_infrastructure::regex;
 
     #[test]
     fn only_applicable_operations_need_to_fit_an_apply_request() {

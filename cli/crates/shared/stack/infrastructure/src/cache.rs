@@ -1,5 +1,6 @@
 //! Content-verified Git exports, cache publication and advisory leases.
 
+use shared_serialization_infrastructure::serde_json;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256};
 
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{self, Dir, EntryKind};

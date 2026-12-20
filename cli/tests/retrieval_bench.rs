@@ -1,5 +1,6 @@
 use hachi::query::{TaskPackFilter, expand_sections, task_pack};
 use serde_json::Value;
+use shared_serialization_infrastructure::serde_json;
 use std::path::PathBuf;
 use std::time::Instant;
 

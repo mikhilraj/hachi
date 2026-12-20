@@ -1,5 +1,6 @@
 //! A Git-only environment exercises the actual executable, including MCP.
 use super::*;
+use shared_serialization_infrastructure::serde_json;
 use std::os::unix::fs::symlink;
 
 fn fixture() -> (TempDir, PathBuf, PathBuf) {

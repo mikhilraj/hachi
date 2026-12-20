@@ -1,6 +1,8 @@
 use super::*;
 use contracts::{FEATURES, FeatureScope, PRODUCT};
 use regex::Regex;
+use shared_serialization_infrastructure::toml_edit;
+use shared_text_infrastructure::regex;
 use std::ops::Range;
 use std::sync::LazyLock;
 use toml_edit::{DocumentMut, Table, value};

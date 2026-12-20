@@ -1,3 +1,4 @@
+use shared_serialization_infrastructure::serde_json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -12,7 +13,7 @@ use crate::dir::{Dir, EntryIdentity, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256};
 pub use shared_stack_domain::release::extract_upgrade_notes;
 use shared_stack_domain::release::{
     SemVer, parse_numeric_version, parse_release_tag, upgrade_notes_between,

@@ -1,4 +1,5 @@
 use super::*;
+use shared_serialization_infrastructure::toml;
 
 #[test]
 fn comment_repairs_preserve_signatures_attributes_and_literals() {

@@ -1,4 +1,5 @@
 use super::*;
+use shared_text_infrastructure::regex;
 
 fn operation<'a>(plan: &'a Value, suffix: &str) -> &'a str {
     let op = plan["operations"]

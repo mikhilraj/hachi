@@ -1,5 +1,8 @@
 //! Unix fixtures for testing file-system errors without leaking platform constants.
 
+/// Low-level signal and socket fixtures share the platform owner's bindings.
+pub use libc;
+
 use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;

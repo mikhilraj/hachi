@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use shared_serialization_infrastructure::serde_json::{Value, json};
 
 /// Start with upper bounds for both counters. Each append charges the
 /// encoded value (including JSON escapes) and its separating comma.

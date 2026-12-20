@@ -1,5 +1,6 @@
 //! Explicit section includes and code templates’ references to comment directories.
 use super::*;
+use shared_serialization_infrastructure::toml;
 
 pub(super) struct CommentRef {
     from: NodeIndex,

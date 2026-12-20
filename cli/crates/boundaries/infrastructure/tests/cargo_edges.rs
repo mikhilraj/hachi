@@ -35,6 +35,44 @@ const APPLICATION: &str = "backend/crates/orders/application/Cargo.toml";
 const ROOT: &str = "backend/Cargo.toml";
 
 #[test]
+fn desktop_shell_and_test_support_have_named_ports() {
+    const SHELL: &str = "desktop/crates/shell/infrastructure/Cargo.toml";
+    for section in [
+        "dependencies",
+        "build-dependencies",
+        "target.'cfg(unix)'.dependencies",
+    ] {
+        for (path, legal) in [
+            ("../domain", true),
+            ("../application", false),
+            ("../../shared/logging/infrastructure", true),
+            ("../../shared/logging/application", false),
+            ("../../shared/platform/domain", true),
+            ("../../shared/unknown/domain", false),
+        ] {
+            let manifest = format!("[{section}]\nalias={{path='{path}'}}");
+            let result = inspect(&[(SHELL, &manifest)]);
+            assert_eq!(result.is_empty(), legal, "{manifest}: {result:?}");
+        }
+    }
+    let workspace = "[workspace.dependencies]\nfoo={ package='demo-desktop-tests', path='tests' }\ninner={package='shell-application',path='crates/shell/application'}";
+    for key in ["foo", "inner"] {
+        let member = format!("[dependencies]\n{key}.workspace=true");
+        let result = inspect(&[("desktop/Cargo.toml", workspace), (SHELL, &member)]);
+        assert_eq!(result.len(), 1, "{member}: {result:?}");
+    }
+    let test = "desktop/tests/Cargo.toml";
+    let edges = "[dependencies]\nport={path='../crates/shell/domain'}\n[dev-dependencies]\napp={path='../crates/shell/application'}";
+    assert!(inspect(&[(test, edges)]).is_empty());
+    let bad = edges.replace("dev-dependencies", "build-dependencies");
+    let issues = inspect(&[(test, &bad)]);
+    assert!(
+        issues.iter().any(|s| s.contains("desktop-test-support")),
+        "{issues:?}"
+    );
+}
+
+#[test]
 fn inherited_aliases_take_the_owner_path_even_with_member_fields() {
     let workspace = r#"[workspace.dependencies]
 safe = { package = "orders-domain", path = "crates/orders/domain" }

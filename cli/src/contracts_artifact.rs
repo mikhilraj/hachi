@@ -1,5 +1,6 @@
 //! Cross-repository versioned contract artifacts, neutral lockfiles, bidirectional compatibility
 //! checks, binding drift detection, and shared fixture conformance verification (S-69).
+use shared_serialization_infrastructure::{serde_json, toml};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
@@ -8,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256};
 
 use crate::cache::{cache_root, is_offline, lock_file_exclusive};
 use crate::error::{HachiError, Result};

@@ -18,6 +18,7 @@ use configuration_infrastructure::{
     rules::{compliance_rows, literal_names, rule_ids},
     targets::{manifest, mirrors, product_words, registry, scopes},
 };
+use shared_serialization_infrastructure::serde_json;
 #[path = "configuration_parity/fixture.rs"]
 mod fixture;
 #[path = "configuration_parity/profiles.rs"]

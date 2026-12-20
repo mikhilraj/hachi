@@ -1,7 +1,7 @@
 //! A lexical declaration reader. Mask literals and comments without changing
 //! byte offsets, then balance signatures independently of language keywords.
 use super::*;
-use regex::Regex;
+use shared_text_infrastructure::regex::Regex;
 use std::borrow::Cow;
 use std::sync::LazyLock;
 

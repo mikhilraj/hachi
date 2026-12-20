@@ -1,3 +1,6 @@
+#[cfg(unix)]
+use shared_platform_infrastructure::test_support::libc;
+use shared_serialization_infrastructure::serde_json;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -9880,7 +9883,7 @@ fn forced_recovery_removes_a_retired_template_the_marker_lists_as_owned() {
 #[cfg(unix)]
 #[test]
 fn forced_recovery_retires_both_spellings_without_removing_a_consumer_hard_link() {
-    use sha2::{Digest, Sha256};
+    use shared_digest_infrastructure::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
 
     for (first, second) in [

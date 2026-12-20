@@ -1,6 +1,6 @@
 //! Traverse dependency edges in both directions, keeping derived and inferred paths distinct.
 use super::*;
-use serde_json::json;
+use shared_serialization_infrastructure::serde_json::json;
 use std::collections::VecDeque;
 
 #[derive(Default)]

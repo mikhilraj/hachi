@@ -1,8 +1,8 @@
 //! Compilation shares held stack and product roots with the graph. Only
 //! the approved plan executor publishes preconditioned edits.
 use super::*;
-use serde_json::{Map, Value, json};
-use toml::Value as Toml;
+use shared_serialization_infrastructure::serde_json::{Map, Value, json};
+use shared_serialization_infrastructure::toml::Value as Toml;
 
 mod apply;
 pub(crate) mod audit;

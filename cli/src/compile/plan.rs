@@ -1,4 +1,5 @@
 use super::*;
+use shared_serialization_infrastructure::toml_edit;
 
 // Preserve both membership and eligibility for workflows and contract
 // selectors. The compiler and the graph use the same split-feature rules.

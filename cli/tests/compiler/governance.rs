@@ -1,4 +1,5 @@
 use super::*;
+use shared_serialization_infrastructure::{serde_json, toml};
 
 const FILE: &str = "backend/crates/loans/domain/src/models/loan.rs";
 const CONTRACT: &str = ".code-generation-config/product/contracts/routes.toml";

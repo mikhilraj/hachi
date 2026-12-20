@@ -1,6 +1,7 @@
 //! Resolve declarations once against the snapshot's ID and path index. The same
 //! evidence drives graph verification and contract previews, including bad entries.
 use super::*;
+use shared_serialization_infrastructure::{toml, toml_edit};
 use toml::Value as Toml;
 
 #[derive(Serialize, Clone, Ord, PartialOrd, Eq, PartialEq)]

@@ -1,3 +1,4 @@
+use shared_serialization_infrastructure::serde_json;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufWriter, Write};
 use std::panic::AssertUnwindSafe;

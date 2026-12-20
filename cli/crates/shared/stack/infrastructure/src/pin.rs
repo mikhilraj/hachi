@@ -1,5 +1,6 @@
 //! Stack configuration, manifest serialization and confined file operations.
 
+use shared_serialization_infrastructure::toml;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};

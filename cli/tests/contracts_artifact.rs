@@ -1,4 +1,5 @@
 //! Integration tests for cross-repository versioned contract artifacts (S-69).
+use shared_serialization_infrastructure::serde_json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

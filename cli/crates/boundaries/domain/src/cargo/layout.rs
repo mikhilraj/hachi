@@ -104,6 +104,12 @@ impl<'a> Unit<'a> {
             "shared-api" | "shared-kernel" | "shared-serialization"
         )
     }
+    pub(super) fn desktop_test_port(self) -> bool {
+        matches!(
+            self.id().as_str(),
+            "shell-domain" | "shared-platform-domain" | "shared-logging-domain"
+        )
+    }
     fn id(self) -> String {
         format!(
             "{}-{}",
@@ -137,6 +143,10 @@ impl<'a> Unit<'a> {
             return (!graphics(&from, &to))
                 .then(|| format!("forbidden graphics crate edge {from} -> {to} (S-65)"));
         }
+        if workspace == "desktop" && self.owner == "shell" {
+            return (!shell(self.layer, &to))
+                .then(|| format!("forbidden desktop shell edge {from} -> {to} (S-66)"));
+        }
         if workspace == "contracts" && !contracts(&from, &to) {
             return Some(format!(
                 "forbidden contract crate edge {from} -> {to} (S-65)"
@@ -165,6 +175,39 @@ impl<'a> Unit<'a> {
 }
 
 // Fixed workspaces have tighter owners than ordinary product features.
+// Shell adapters implement domain ports. The one SDK dependency belongs
+// to shell-infrastructure and is checked at the workspace boundary.
+fn shell(layer: &str, to: &str) -> bool {
+    match layer {
+        "domain" => matches!(to, "shared-platform-domain" | "shared-logging-domain"),
+        "application" => matches!(
+            to,
+            "shell-domain"
+                | "shared-platform-domain"
+                | "shared-logging-domain"
+                | "shared-logging-application"
+        ),
+        "infrastructure" => matches!(
+            to,
+            "shell-domain"
+                | "shared-json-infrastructure"
+                | "shared-tauri-infrastructure"
+                | "shared-platform-domain"
+                | "shared-platform-infrastructure"
+                | "shared-logging-domain"
+                | "shared-logging-infrastructure"
+        ),
+        "presentation" => matches!(
+            to,
+            "shell-application"
+                | "shared-tauri-presentation"
+                | "shared-json-presentation"
+                | "shared-logging-application"
+        ),
+        _ => false,
+    }
+}
+
 fn contracts(from: &str, to: &str) -> bool {
     match from {
         "shared-api-domain" => to == "shared-kernel-domain",

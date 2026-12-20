@@ -1,5 +1,6 @@
 use super::*;
 use regex::Regex;
+use shared_text_infrastructure::regex;
 use std::sync::LazyLock;
 
 // Escape literal stack text first. A placeholder matches one segment,

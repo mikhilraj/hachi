@@ -4,6 +4,7 @@ use gates_infrastructure::gates::{ContractGate, run_named_gate_with};
 pub use gates_infrastructure::gates::{
     ENV_STACK_ROOT, GateOutput, run_check_config, run_repo_script,
 };
+use shared_serialization_infrastructure::serde_json;
 
 use crate::contracts_artifact;
 use crate::error::{HachiError, Result};

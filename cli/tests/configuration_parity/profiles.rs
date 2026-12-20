@@ -2,6 +2,7 @@
 //! The registry and graphics owner inventory are covered in architecture.rs.
 use configuration_application::targets::module_layers;
 use shared_architecture_domain::layers::{PROFILES, Profile};
+use shared_serialization_infrastructure::toml;
 use std::collections::BTreeSet;
 
 fn valid(target: &str, layers: &[&str]) -> bool {

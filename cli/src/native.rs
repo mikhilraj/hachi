@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hachi::error::{HachiError, Result};
-use sha2::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256};
 
 const PINS: &[(&str, &str)] = &[
     (

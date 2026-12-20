@@ -1,5 +1,5 @@
 use super::*;
-use regex::Regex;
+use shared_text_infrastructure::regex::Regex;
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::sync::LazyLock;

@@ -3,7 +3,8 @@
 use super::*;
 use crate::dir::{Dir, EntryIdentity};
 use crate::graph::{self, Inspection};
-use sha2::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256};
+use shared_serialization_infrastructure::serde_json;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 

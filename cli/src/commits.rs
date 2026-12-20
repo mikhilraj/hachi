@@ -3,7 +3,9 @@ use crate::error::{HachiError, Result};
 use crate::{graph, pin, proc, query::QueryRoot};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use shared_serialization_infrastructure::serde_json::{Value, json};
+use shared_serialization_infrastructure::toml;
+use shared_text_infrastructure::regex;
 use std::path::Path;
 
 const TYPES: &str = "feat fix docs style refactor perf test build ci chore revert";
