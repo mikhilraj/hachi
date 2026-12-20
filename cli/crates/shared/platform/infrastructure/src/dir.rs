@@ -134,6 +134,52 @@ impl Dir {
         imp::open_file(self, name)
     }
 
+    /// Inspect a literal path from a Git index. A tracked Unix filename may
+    /// contain ':' and '\\' even though the portable stack format forbids
+    /// both. Keep that exception local to read-only worktree inspection.
+    /// Never resolve a symlink, including a replacement during the walk.
+    pub fn tracked_file(
+        &self,
+        path: &str,
+        open: bool,
+    ) -> Result<(Option<EntryKind>, Option<File>)> {
+        let mut current = None;
+        let mut parts = path.split('/').peekable();
+        while let Some(name) = parts.next() {
+            let parent = current.as_ref().unwrap_or(self);
+            #[cfg(unix)]
+            if matches!(name, "" | "." | "..") || name.contains('\0') {
+                return Err(HachiError::PathEscape(path.to_string()));
+            }
+            #[cfg(not(unix))]
+            check_component(name, &parent.path)?;
+            let kind = imp::kind(parent, name)?;
+            if kind == Some(EntryKind::Symlink) {
+                return Err(HachiError::GateScope(format!(
+                    "refusing symbolic link in {}",
+                    path.replace('\n', "\\n")
+                )));
+            }
+            if parts.peek().is_none() {
+                if open && kind == Some(EntryKind::File) {
+                    let (file, _) = imp::open_file(parent, name)?.ok_or_else(|| {
+                        HachiError::GateScope(format!("file changed during inspection: {path}"))
+                    })?;
+                    return Ok((kind, Some(file)));
+                }
+                return Ok((kind, None));
+            }
+            if kind != Some(EntryKind::Dir) {
+                return Ok((None, None));
+            }
+            current = imp::open_dir(parent, name)?;
+            if current.is_none() {
+                return Ok((None, None));
+            }
+        }
+        Err(HachiError::PathEscape(path.to_string()))
+    }
+
     /// Whether the entry `name` is a regular file, looked at without following a symlink and
     /// without opening it, so whether it may be read does not matter; `Ok(false)` when nothing,
     /// or something other than a regular file, is there. A symlink is refused, as by
