@@ -62,6 +62,31 @@ class GooseBoundaries(unittest.TestCase):
             files[f"{target}/main.goose"] = "".join(imports) + "fn main() {}\n"
         self.check(files, failures)
 
+    def test_shared_sdk_layer_owners_and_runtime_direction(self):
+        files, failures = {}, []
+        imports = []
+        for owner in ("books", "shared.books"):
+            for layer, allowed, wrong in (("api", "shared.common", "shared.core"),
+                                          ("application", "shared.core", "shared.common")):
+                module = f"modules.{owner}.{layer}.entry"
+                imports.append(f"import {module};\n")
+                source = "goose-sdk/" + module.replace(".", "/") + ".goose"
+                files[source] = ""
+                for line, peer in enumerate((owner, allowed, wrong, "loans"), 1):
+                    name = f"modules.{peer}.{layer}.leaf"
+                    files[f"goose-sdk/{name.replace('.', '/')}.goose"] = "// Leaf.\n"
+                    files[source] += f"import {name};\n"
+                    if peer in (wrong, "loans"):
+                        failures.append(f"{source}:{line}: forbidden cross-module Goose import")
+        files["goose-sdk/sdk.goose"] = "".join(imports) + "fn main() {}\n"
+        files["goose-runtime/main.goose"] = "import modules.shared.core.application.entry;\nfn main() {}\n"
+        source = "goose-runtime/modules/shared/core/application/entry.goose"
+        files[source] = "import modules.shared.types.domain.item;\nimport modules.books.domain.item;\n"
+        files["goose-runtime/modules/shared/types/domain/item.goose"] = "// Shared type.\n"
+        files["goose-runtime/modules/books/domain/item.goose"] = "// Feature type.\n"
+        failures.append(f"{source}:2: forbidden cross-module Goose import")
+        self.check(files, failures)
+
     def test_import_tokens_and_kernel_name_inside_domain(self):
         path = "goose-sdk/modules/books/api/surface.goose"
         self.check({

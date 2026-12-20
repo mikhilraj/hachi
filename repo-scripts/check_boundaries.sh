@@ -12045,7 +12045,11 @@ LC_ALL=C awk '
     if (parts[1] != "modules") return ""
     return parts[parts[2] == "shared" ? 4 : 3]
   }
-  function edge(imp, ln,    dst, to) {
+  function goose_owner(parts) {
+    if (parts[1] != "modules") return ""
+    return parts[2] == "shared" ? "shared/" parts[3] : parts[2]
+  }
+  function edge(imp, ln,    dst, to, owner) {
     if (imp == "os" && !local_os[target]) {
       os_import[target] = 1
       own_os[file] = 1
@@ -12055,6 +12059,7 @@ LC_ALL=C awk '
     if (imp !~ /^modules\./) return
     split(imp, dst, /\./)
     to = layer(dst)
+    owner = goose_owner(dst)
     if (src == "kernel")
       fail(ln, "goose-sdk/kernel must not import module " imp)
     else if (src == "domain" && to ~ /^(application|infrastructure|presentation|api)$/ ||
@@ -12062,8 +12067,12 @@ LC_ALL=C awk '
              src == "infrastructure" && to ~ /^(presentation|api)$/ ||
              src ~ /^(presentation|api)$/ && to ~ /^(domain|infrastructure)$/)
       fail(ln, "forbidden S-81/S-82/S-83 Goose layer edge " src " -> " to " via " imp)
-    else if (mod != "" && mod != "shared" && dst[2] != "shared" && mod != dst[2])
-      fail(ln, "forbidden cross-module Goose import " mod " -> " dst[2] " via " imp)
+    else if (mod != "" && mod != owner &&
+             (dst[2] != "shared" ||
+              target == "goose-sdk" && src == to &&
+              (src == "api" && owner != "shared/common" ||
+               src == "application" && owner != "shared/core")))
+      fail(ln, "forbidden cross-module Goose import " mod " -> " owner " via " imp)
   }
   # A program imports os once for all of its files. Check direct calls too.
   function token(t,    host) {
@@ -12124,7 +12133,7 @@ LC_ALL=C awk '
     split(substr(file, length(target) + 2), path, "/")
     src = layer(path)
     if (!src && !/^goose-[^\/]+\/(main|sdk|src\/.*)\.goose$/) next
-    mod = (path[1] == "modules" ? path[2] : "")
+    mod = goose_owner(path)
     pure = src ~ /^(domain|application|kernel|api)$/ || (target == "goose-runtime" && src == "presentation")
     portable = pure && target != "goose-backend"
     if (file ~ /\.build$/) {
