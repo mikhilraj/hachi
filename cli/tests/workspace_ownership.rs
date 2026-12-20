@@ -25,7 +25,14 @@ struct Package {
     id: String,
     name: String,
     manifest_path: PathBuf,
+    targets: Vec<Target>,
     dependencies: Vec<Dependency>,
+}
+
+#[derive(Deserialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
+struct Target {
+    src_path: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -192,6 +199,7 @@ fn violations(workspace: Workspace) -> Vec<String> {
     );
     let mut ids = workspace.workspace_members;
     let mut members = Members::new();
+    let mut owners = BTreeMap::new();
     for pkg in &workspace.packages {
         assert!(ids.remove(&pkg.id), "unexpected member {}", pkg.id);
         let path = pkg.manifest_path.canonicalize().unwrap();
@@ -201,6 +209,7 @@ fn violations(workspace: Workspace) -> Vec<String> {
             .and_then(|p| role(&pkg.name, p))
             .unwrap_or_else(|| panic!("invalid owner {} at {}", pkg.name, path.display()));
         let dir = path.parent().unwrap().to_owned();
+        owners.insert(dir.clone(), pkg.name.as_str());
         assert!(
             members.insert(pkg.name.clone(), (dir, owner)).is_none(),
             "duplicate {}",
@@ -210,9 +219,26 @@ fn violations(workspace: Workspace) -> Vec<String> {
     assert!(ids.is_empty(), "missing metadata for {ids:?}");
     assert!(members.contains_key("hachi"));
     let mut errors = Vec::new();
-    for pkg in workspace.packages {
-        for dep in pkg.dependencies {
-            if !allowed(&members, &pkg.name, &dep) {
+    for pkg in &workspace.packages {
+        // Cargo can redirect any target independently of its manifest. The
+        // nearest physical member wins, including under the root CLI package.
+        for target in &pkg.targets {
+            let owner = target
+                .src_path
+                .canonicalize()
+                .ok()
+                .and_then(|source| source.ancestors().find_map(|dir| owners.get(dir).copied()));
+            if owner != Some(pkg.name.as_str()) {
+                errors.push(format!(
+                    "{} target {} belongs to {}",
+                    pkg.name,
+                    target.src_path.display(),
+                    owner.unwrap_or("no resolved workspace member"),
+                ));
+            }
+        }
+        for dep in &pkg.dependencies {
+            if !allowed(&members, &pkg.name, dep) {
                 errors.push(format!(
                     "{} -> {} (alias {:?}, {}, optional={}, target {:?}, path {:?})",
                     pkg.name,
@@ -251,7 +277,7 @@ fn workspace_edges_have_canonical_owners() {
     let errors = violations(serde_json::from_slice(&output.stdout).unwrap());
     assert!(
         errors.is_empty(),
-        "forbidden direct dependencies:\n{}",
+        "workspace ownership violations:\n{}",
         errors.join("\n")
     );
 }
@@ -343,6 +369,7 @@ fn alias_and_dependency_kind_do_not_mask_a_forbidden_edge() {
         "workspace_members": ["root","domain"],
         "packages": [
             {"id":"root", "name":"hachi", "manifest_path":root.join("Cargo.toml"),
+             "targets":[{"src_path":root.join("src/main.rs")}],
              "dependencies":[
                 {"name":"libc", "rename":"petgraph", "source":"registry", "features":[],
                  "optional":false, "kind":"dev", "target":"cfg(unix)"},
@@ -352,6 +379,7 @@ fn alias_and_dependency_kind_do_not_mask_a_forbidden_edge() {
                 {"name":"unknown", "source":"registry", "features":[], "optional":false}
              ]},
             {"id":"domain", "name":"gates-domain", "manifest_path":root.join("crates/gates/domain/Cargo.toml"),
+             "targets":[{"src_path":root.join("crates/gates/domain/src/lib.rs")}],
              "dependencies":[
                 {"name":"syn", "rename":"shared-syntax-infrastructure", "source":"registry",
                  "optional":true, "kind":"build", "features":[]}
@@ -359,4 +387,40 @@ fn alias_and_dependency_kind_do_not_mask_a_forbidden_edge() {
         ]
     })).unwrap();
     assert_eq!(violations(workspace).len(), 5);
+}
+
+#[test]
+fn target_entry_points_belong_to_the_innermost_member() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = root.join("crates/workflow/domain");
+    let gates = root.join("crates/gates/domain");
+    let workspace = serde_json::from_value(serde_json::json!({
+        "workspace_root": root,
+        "workspace_members": ["root", "workflow", "gates"],
+        "packages": [
+            {"id":"root", "name":"hachi", "manifest_path":root.join("Cargo.toml"),
+             "targets":[{"src_path":root.join("src/main.rs")},
+                        {"src_path":root.join("tests/workspace_ownership.rs")},
+                        {"src_path":gates.join("src/lib.rs")}],
+             "dependencies":[{"name":"workflow-domain", "rename":"session", "path":workflow,
+                              "features":[], "optional":false}]},
+            {"id":"workflow", "name":"workflow-domain", "manifest_path":workflow.join("Cargo.toml"),
+             "targets":[{"src_path":workflow.join("src/../src/lib.rs")},
+                        {"src_path":workflow.join("../../gates/domain/src/lib.rs")}],
+             "dependencies":[]},
+            {"id":"gates", "name":"gates-domain", "manifest_path":gates.join("Cargo.toml"),
+             "targets":[{"src_path":gates.join("src/lib.rs")}], "dependencies":[]}
+        ]
+    }))
+    .unwrap();
+    let errors = violations(workspace);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for from in ["hachi", "workflow-domain"] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with(from) && e.contains("gates-domain")),
+            "{errors:?}"
+        );
+    }
 }
