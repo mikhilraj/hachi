@@ -161,7 +161,12 @@ pub fn violations_with_policy(
 /// separate test source sets have different dependency contracts.
 pub fn source_project(path: &str) -> Option<String> {
     let path = path.strip_prefix("android/")?.strip_suffix(".kt")?;
-    let (dir, _) = path.split_once("/src/main/kotlin/")?;
+    // Kotlin also compiles .kt files in Android's Java source roots.
+    let (dir, _) = path
+        .split_once("/src/main/kotlin/")
+        .or_else(|| path.split_once("/src/main/java/"))
+        .or_else(|| path.split_once("/src/release/kotlin/"))
+        .or_else(|| path.split_once("/src/release/java/"))?;
     let project = format!(":{}", dir.replace('/', ":"));
     target(&project).map(|_| project)
 }
@@ -175,6 +180,9 @@ pub fn source_problem(
     allowed: &impl Fn(&str, &str) -> bool,
 ) -> Option<String> {
     let local = match project {
+        // The composition root and generated bindings omit the project suffix.
+        ":sdk:runtime" => ".sdk".into(),
+        ":sdk:shared:ffi:infrastructure" => ".sdk.shared.ffi".into(),
         ":sdk:testing-android" => ".sdk.testing.surfaces".into(),
         _ => project.replace(':', "."),
     };
@@ -182,21 +190,36 @@ pub fn source_problem(
     if !rest.is_empty() && !rest.starts_with('.') {
         return None;
     }
+    if project == ":sdk:runtime"
+        && !matches!(
+            rest.split('.').nth(1),
+            None | Some("bootstrap" | "wiring" | "runtime")
+        )
+    {
+        return None;
+    }
     let path = import.strip_prefix(base)?.strip_prefix('.')?;
     let parts = path.split('.').collect::<Vec<_>>();
-    let count = match parts.as_slice() {
-        ["sdk", "shared", _, _, ..] => 4,
-        ["sdk", "kernel" | "runtime" | "testing" | "fixture", ..] => 2,
-        ["sdk", _, _, ..] => 3,
-        ["wear", "feature" | "core", _, ..] => 3,
-        ["wear", _, ..] | ["feature" | "core", _, ..] => 2,
-        ["app" | "graphics", ..] => 1,
+    let to = match parts.as_slice() {
+        ["sdk", "shared", "ffi", ..] => ":sdk:shared:ffi:infrastructure".to_owned(),
+        ["sdk", "testing", "surfaces", ..] => ":sdk:testing-android".to_owned(),
+        ["sdk"] | ["sdk", "NotificationExtras", ..] | ["sdk", "bootstrap" | "wiring"] => {
+            ":sdk:runtime".to_owned()
+        }
+        ["sdk", "bootstrap" | "wiring", name, ..] if name.starts_with(char::is_uppercase) => {
+            ":sdk:runtime".to_owned()
+        }
+        ["sdk", name, ..] if name.ends_with("Sdk") && name.starts_with(char::is_uppercase) => {
+            ":sdk:runtime".to_owned()
+        }
+        ["sdk", "shared", _, _, ..] => format!(":{}", parts[..4].join(":")),
+        ["sdk", "kernel" | "runtime" | "testing" | "fixture", ..] => format!(":sdk:{}", parts[1]),
+        ["sdk", _, _, ..] | ["wear", "feature" | "core", _, ..] => {
+            format!(":{}", parts[..3].join(":"))
+        }
+        ["wear", _, ..] | ["feature" | "core", _, ..] => format!(":{}", parts[..2].join(":")),
+        ["app" | "graphics", ..] => format!(":{}", parts[0]),
         _ => return None,
-    };
-    let to = if matches!(parts.as_slice(), ["sdk", "testing", "surfaces", ..]) {
-        ":sdk:testing-android".to_owned()
-    } else {
-        format!(":{}", parts[..count].join(":"))
     };
     if project == to || to.starts_with(":sdk:") && !sdk::valid(&to) {
         return None;

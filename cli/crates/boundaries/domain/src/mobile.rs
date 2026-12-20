@@ -216,18 +216,19 @@ fn app_violation(target: &str, file: &str, module: &str, ios: bool) -> Option<&'
     (!allowed).then_some("Swift app import crosses a feature or core boundary")
 }
 
+const WATCH_ROLES: [&str; 7] = [
+    "Common",
+    "DesignSystem",
+    "Relay",
+    "UI",
+    "Complications",
+    "Shell",
+    "Testing",
+];
+
 fn watch_violation(target: &str, file: &str, module: &str) -> Option<&'static str> {
-    const ROLES: [&str; 7] = [
-        "Common",
-        "DesignSystem",
-        "Relay",
-        "UI",
-        "Complications",
-        "Shell",
-        "Testing",
-    ];
     let (project, source) = target.rsplit_once("Watch")?;
-    if project.is_empty() || !ROLES.contains(&source) {
+    if project.is_empty() || !WATCH_ROLES.contains(&source) {
         return None;
     }
     let allowed = match module {
@@ -241,7 +242,7 @@ fn watch_violation(target: &str, file: &str, module: &str) -> Option<&'static st
         "SwiftUI" => !matches!(source, "Relay" | "Common"),
         _ => {
             let dest = module.strip_prefix(project)?.strip_prefix("Watch")?;
-            if !ROLES.contains(&dest) {
+            if !WATCH_ROLES.contains(&dest) {
                 return None;
             }
             match source {
@@ -255,10 +256,62 @@ fn watch_violation(target: &str, file: &str, module: &str) -> Option<&'static st
     (!allowed).then_some("watchOS import is outside this target's allowed dependencies")
 }
 
+/// The Xcode entry points are outside SwiftPM Sources/. Infer the product
+/// prefix only for the two filenames specified by the watch target layout.
+fn watch_entry_problem(path: &str, module: &str) -> Option<&'static str> {
+    let path = path
+        .strip_prefix("ios/watchos-app/")?
+        .strip_suffix(".swift")?;
+    let (project, product) = if let Some(app) = path.strip_prefix("App/") {
+        (app.strip_suffix("WatchApp")?, "Shell")
+    } else {
+        let (dir, file) = path.strip_prefix("Widgets/")?.split_once('/')?;
+        if dir != file {
+            return None;
+        }
+        (file.strip_suffix("WatchWidget")?, "Complications")
+    };
+    if project.is_empty() || project.contains('/') {
+        return None;
+    }
+    let dep = module.strip_prefix(project)?;
+    (dep.starts_with("Sdk")
+        || matches!(dep, "Core" | "CoreFFI")
+        || dep
+            .strip_prefix("Watch")
+            .is_some_and(|role| WATCH_ROLES.contains(&role) && role != product))
+    .then_some("watchOS entry point imports a product outside its target")
+}
+
+/// The iOS and macOS @main file links the shell. The shell owns the SDK,
+/// platform delegate and feature wiring. Nested previews are separate.
+fn app_entry_problem(path: &str, module: &str) -> Option<&'static str> {
+    let (workspace, file) = path.split_once("/App/")?;
+    let platform = match workspace {
+        "ios/swift-app" => "UIKit",
+        "macos/macos-app" => "AppKit",
+        _ => return None,
+    };
+    let project = file.strip_suffix("App.swift")?;
+    if project.is_empty() || project.contains('/') {
+        return None;
+    }
+    if module == platform {
+        return Some("the platform delegate belongs in AppShell");
+    }
+    let dep = module.strip_prefix(project)?;
+    (dep.starts_with("Sdk")
+        || matches!(dep, "Core" | "CoreFFI")
+        || dep != "AppShell" && app_project(module) == Some(project))
+    .then_some("the app entry point may link only its AppShell product")
+}
+
 /// Production SDK visibility can be checked from an import alone, including
 /// generated bridges and test products omitted from a partial package graph.
 pub fn swift_product_problem(path: &str, module: &str) -> Option<&'static str> {
-    let (workspace, source) = path.strip_suffix(".swift")?.split_once("/Sources/")?;
+    let Some((workspace, source)) = path.strip_suffix(".swift")?.split_once("/Sources/") else {
+        return watch_entry_problem(path, module).or_else(|| app_entry_problem(path, module));
+    };
     let (target, _) = source.split_once('/')?;
     if module == target {
         return None;
@@ -269,6 +322,11 @@ pub fn swift_product_problem(path: &str, module: &str) -> Option<&'static str> {
             if project.is_empty() || role.starts_with("FFI") {
                 return None;
             }
+            // SDK domains are Foundation-only. These platform modules are
+            // unambiguous, unlike arbitrary third-party import names.
+            if role.ends_with("Domain") && matches!(module, "UIKit" | "SwiftUI" | "AppKit") {
+                return Some("Swift SDK domains may use Foundation only as a platform framework");
+            }
             let suffix = module.strip_prefix(project)?;
             if matches!(suffix, "Core" | "CoreFFI") || suffix.starts_with("SdkFFI") {
                 role == "SharedFFIInfrastructure"
@@ -276,9 +334,11 @@ pub fn swift_product_problem(path: &str, module: &str) -> Option<&'static str> {
                 let dep = suffix.strip_prefix("Sdk")?;
                 match role {
                     "CommonApi"
+                    | "SharedCoreDomain"
                     | "SharedGateDomain"
                     | "SharedCommonInfrastructure"
                     | "SharedObservabilityDomain" => dep == "Kernel",
+                    "SharedCoreApplication" => matches!(dep, "Kernel" | "SharedCoreDomain"),
                     "SharedObservabilityApplication" => {
                         matches!(dep, "Kernel" | "SharedObservabilityDomain")
                     }
