@@ -39,9 +39,13 @@ fn is_reserved_config(path: &str) -> bool {
     crate::pin::strip_config_prefix(path).is_some()
 }
 
-// Return repository-root suggestions. Only fixed workspace names are shell
-// fragments here, never a command read from project or stack metadata.
-fn review_checks(target: &str) -> Option<(&str, &'static [&'static str])> {
+// Return repository-root suggestions. Commands are fixed, never read from
+// project or stack metadata. The worker directory is validated separately.
+fn review_checks<'a>(
+    target: &'a str,
+    worker_dir: Option<&'a str>,
+    android: &'a [&'a str],
+) -> Option<(&'a str, &'a [&'a str])> {
     const CARGO: &[&str] = &[
         "cargo fmt --check",
         "cargo clippy --all-targets -- -D warnings",
@@ -66,8 +70,11 @@ fn review_checks(target: &str) -> Option<(&str, &'static [&'static str])> {
         "wasm-runtime" => ("wasm", super::target_checks(target)),
         "typescript-sdk" => ("ts-sdk", super::target_checks(target)),
         "python-worker" => (
-            "workers",
-            &["ruff check . && ruff format --check .", "python3 -m pytest"],
+            worker_dir?,
+            &[
+                "ruff check . && ruff format --check . && mypy --strict src tests",
+                "pytest",
+            ],
         ),
         "browser-extension" => (
             "web/extensions/browser-extension",
@@ -80,9 +87,7 @@ fn review_checks(target: &str) -> Option<(&str, &'static [&'static str])> {
                 "pnpm -r run test",
             ],
         ),
-        "kotlin-app" | "kotlin-sdk" | "wear-app" => {
-            ("android", &["./gradlew lint ktlintCheck test"])
-        }
+        "kotlin-app" | "kotlin-sdk" | "wear-app" => ("android", android),
         "swift-sdk" => (
             "ios/swift-sdk",
             &[
@@ -142,6 +147,37 @@ fn review_checks(target: &str) -> Option<(&str, &'static [&'static str])> {
         ),
         _ => return None,
     })
+}
+
+// One invocation per shared Gradle build. Keep each contributor's tasks in
+// the order specified by justfile_recipes.fan_out.android.
+fn android_check(targets: &BTreeSet<&str>) -> String {
+    let sdk = targets.contains("kotlin-sdk");
+    let app = targets.contains("kotlin-app");
+    let wear = targets.contains("wear-app");
+    let mut command = String::from("./gradlew lint ktlintCheck");
+    if sdk || app {
+        command.push_str(" konsistCheck");
+    }
+    if sdk {
+        command.push_str(
+            " checkDependencyOwners checkLayerEdges checkBindingsDrift checkNativeLibraries",
+        );
+    }
+    if app || wear {
+        command.push_str(" localeParityCheck check16KbAlignment");
+    }
+    if wear {
+        command.push_str(" wearCheck");
+    }
+    command.push_str(" test");
+    if app {
+        command.push_str(" screenshotCheck");
+    }
+    if wear {
+        command.push_str(" wearScreenshotCheck tileCheck");
+    }
+    command
 }
 
 fn is_resource_path(path: &str) -> bool {
@@ -506,6 +542,7 @@ impl<'a> SourceChanges<'a> {
 #[derive(Default)]
 pub(super) struct Review<'a> {
     selection: Selection<'a>,
+    worker_projects: BTreeSet<&'a str>,
     confirmed: BTreeSet<&'a str>,
     sources: BTreeMap<&'a str, SourceChanges<'a>>,
     contracts: BTreeSet<NodeIndex>,
@@ -564,6 +601,14 @@ impl<'a> Review<'a> {
                 self.missing_contracts.push(path);
             }
         } else if document_path.is_none() && !is_reserved_config(path) {
+            if owner.targets.contains_key("python-worker")
+                && let Some((package, _)) = path
+                    .strip_prefix("workers/")
+                    .and_then(|p| p.split_once('/'))
+                && let Some(project) = package.strip_suffix("_worker")
+            {
+                self.worker_projects.insert(project);
+            }
             for (&target, &provenance) in &owner.targets {
                 let changes = self
                     .sources
@@ -723,15 +768,35 @@ impl<'a> Review<'a> {
         Ok(())
     }
 
+    fn worker_dir(&self, arch: &ArchGraph) -> Option<String> {
+        // A legacy app may have no project identity. Never guess between
+        // multiple packages or interpolate unchecked Git paths into commands.
+        let name = match arch.project_name.as_deref() {
+            Some(project) => project,
+            None if self.worker_projects.len() == 1 => self.worker_projects.first()?,
+            None => return None,
+        };
+        (name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+        .then(|| format!("workers/{name}_worker"))
+    }
+
     fn diff_summary(&self, arch: &ArchGraph, out: &mut Output) {
+        let worker_dir = self.worker_dir(arch);
+        let android = android_check(&self.selection.targets);
+        let android_checks = [android.as_str()];
         let mut seen = BTreeSet::new();
         for &target in &self.selection.targets {
             out.push("affected_targets", json!(target));
-            let Some((dir, commands)) = review_checks(target) else {
+            let Some((dir, commands)) =
+                review_checks(target, worker_dir.as_deref(), &android_checks)
+            else {
                 continue;
             };
             for command in commands {
-                if seen.insert((dir, command)) {
+                if seen.insert((dir, *command)) {
                     out.push(
                         "recommended_commands",
                         json!(format!("cd {dir} && {command}")),

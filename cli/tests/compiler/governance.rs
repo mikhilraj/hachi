@@ -2127,16 +2127,21 @@ fn diff_reuses_source_layout_findings_and_recommends_workspace_checks_once() {
     s.finish();
 }
 
-#[test]
-fn diff_keeps_native_recipes_separate_and_deduplicates_shared_android_builds() {
-    let tmp = TempDir::new("review-workspaces");
-    let root = tmp.path();
+fn review_workspace_registry(root: &Path) -> toml::Value {
     write_legacy_app(root, &[]);
     let app = root.join(".code-generation-config");
     let registry = "_cross_target/folder-structures/repo.toml";
     let source = fs::read_to_string(real_stack_root().join(registry)).unwrap();
     write_file(&app.join("stack").join(registry), &source);
-    let data = source.parse::<toml::Value>().unwrap();
+    source.parse().unwrap()
+}
+
+#[test]
+fn diff_keeps_native_recipes_separate_and_deduplicates_shared_android_builds() {
+    let tmp = TempDir::new("review-workspaces");
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    let data = review_workspace_registry(root);
     let recipes = &data["justfile_recipes"]["fan_out"];
     let native = [
         "cpp-backend",
@@ -2155,7 +2160,11 @@ fn diff_keeps_native_recipes_separate_and_deduplicates_shared_android_builds() {
         ("watchos-app", "ios/watchos-app", "App/Item.swift"),
         ("macos-app", "macos/macos-app", "App/Item.swift"),
         ("graphics", "graphics", "crates/pixel/src/lib.rs"),
-        ("python-worker", "workers", "catalog_worker/src/item.py"),
+        (
+            "python-worker",
+            "workers/catalog_worker",
+            "src/catalog_worker/item.py",
+        ),
         (
             "browser-extension",
             "web/extensions/browser-extension",
@@ -2204,13 +2213,35 @@ fn diff_keeps_native_recipes_separate_and_deduplicates_shared_android_builds() {
             );
         }
     }
-    assert_eq!(
-        commands
-            .iter()
-            .filter(|c| c.as_str().unwrap().starts_with("cd android && "))
-            .count(),
-        1
-    );
+    let android = commands
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|c| c.starts_with("cd android && "))
+        .collect::<Vec<_>>();
+    assert_eq!(android.len(), 1);
+    let tasks = android[0].split_ascii_whitespace().collect::<Vec<_>>();
+    for target in ["kotlin-sdk", "kotlin-app", "wear-app"] {
+        for task in recipes["android"]["tasks"][target].as_array().unwrap() {
+            let task = task.as_str().unwrap();
+            let expected = !matches!(task, "wearCheck" | "wearScreenshotCheck" | "tileCheck");
+            assert_eq!(
+                tasks.iter().filter(|&&t| t == task).count(),
+                usize::from(expected),
+                "{task}"
+            );
+        }
+    }
+    for role in ["lint", "test"] {
+        let expected = recipes["workers"][role]
+            .as_str()
+            .unwrap()
+            .replace("{worker_package}", "catalog_worker")
+            .replace("\\\n", "")
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(commands.contains(&json!(expected)), "{commands:?}");
+    }
     for (_, dir, _) in workspaces {
         let prefix = format!("cd {dir} && ");
         assert!(
@@ -2247,6 +2278,67 @@ fn diff_keeps_native_recipes_separate_and_deduplicates_shared_android_builds() {
             assert!(command.contains("--exclude webgpu-cdylib"));
         }
     }
+    session.finish();
+}
+
+#[test]
+fn diff_scopes_android_tasks_and_validates_worker_directory_names() {
+    let tmp = TempDir::new("review-worker-paths");
+    let root = tmp.path();
+    review_workspace_registry(root);
+    let app = root.join(".code-generation-config");
+    write_file(
+        &app.join("product/product.toml"),
+        "[targets]\nactive=['_cross_target','python-worker','wear-app','kotlin-app','kotlin-sdk']\n",
+    );
+    init_review_repo(root);
+    review_revision(root, None);
+    let mut session = McpSession::spawn(|_| {});
+    let mut commands = || {
+        call(
+            &mut session,
+            root,
+            "hachi_review_diff",
+            json!({"include_untracked":true}),
+        )["recommended_commands"]
+            .clone()
+    };
+    write_file(&root.join("workers/catalog$(date)_worker/src/item.py"), "");
+    for (workspace, checks) in [
+        (
+            "sdk",
+            "konsistCheck checkDependencyOwners checkLayerEdges checkBindingsDrift checkNativeLibraries test",
+        ),
+        (
+            "app",
+            "konsistCheck localeParityCheck check16KbAlignment test screenshotCheck",
+        ),
+        (
+            "wear",
+            "localeParityCheck check16KbAlignment wearCheck test wearScreenshotCheck tileCheck",
+        ),
+    ] {
+        let path = root.join(format!("android/{workspace}/catalog/Item.kt"));
+        write_file(&path, "class Item");
+        assert_eq!(
+            commands(),
+            json!([format!("cd android && ./gradlew lint ktlintCheck {checks}")])
+        );
+        fs::remove_file(path).unwrap();
+    }
+    write_file(&root.join("workers/library_worker/pyproject.toml"), "");
+    assert_eq!(commands(), json!([]));
+    let identity = app.join("config/project.toml");
+    write_file(&identity, "[project]\nname='bad; echo ignored'\n");
+    assert_eq!(commands(), json!([]));
+    write_file(&identity, "[project]\nname='library'\n");
+    assert_eq!(
+        commands(),
+        json!([
+            "cd workers/library_worker && ruff check . && ruff format --check . && mypy --strict src tests",
+            "cd workers/library_worker && pytest"
+        ])
+    );
     session.finish();
 }
 
