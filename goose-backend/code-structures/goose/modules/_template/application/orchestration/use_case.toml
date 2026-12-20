@@ -49,7 +49,7 @@ import modules.{module}.domain.interfaces.repo_port;
 // Domain_expert: {domain_expert}
 // Related_tickets: N/A
 struct ArchiveItemCommand {
-    item_id: u8[..64],
+    item_id:     u8[..64],
     item_id_len: i64,
 }
 
@@ -67,9 +67,9 @@ struct ArchiveItemCommand {
 // Domain_expert: {domain_expert}
 // Related_tickets: N/A
 struct ArchiveItemResult {
-    item_id: u8[..64],
+    item_id:     u8[..64],
     item_id_len: i64,
-    archived: bool,
+    archived:    bool,
 }
 
 // Stateless application orchestrator holding only its injected domain port contract.
@@ -86,7 +86,7 @@ struct ArchiveItemResult {
 // Domain_expert: {domain_expert}
 // Related_tickets: N/A
 struct ArchiveUseCase {
-    port: ItemRepositoryPort,
+    port:       ItemRepositoryPort,
     max_id_len: i64,
 }
 
@@ -111,7 +111,7 @@ struct ArchiveUseCase {
 // Domain_expert: {domain_expert}
 // Related_tickets: N/A
 fn validate_archive_command(cmd: ArchiveItemCommand, max_len: i64) -> AppError {
-    if cmd.item_id_len == 0 || cmd.item_id_len > max_len || cmd.item_id_len > 64 {
+    if cmd.item_id_len <= 0 || cmd.item_id_len > max_len || cmd.item_id_len > cmd.item_id.len {
         return AppError.ValidationFailed;
     }
     return AppError.Ok;
@@ -122,12 +122,12 @@ fn validate_archive_command(cmd: ArchiveItemCommand, max_len: i64) -> AppError {
 // Parameters:
 //   uc: Stateless ArchiveUseCase carrying its injected ItemRepositoryPort.
 //   cmd: Validated ArchiveItemCommand identifying the target item.
-//   current: Loaded DomainItem passed from the persistence boundary.
+//   Save: Injected conditional archive operation on the repository port.
 // Returns:
 //   Tuple of (ArchiveItemResult, AppError) isolating presentation from domain internals.
 // Errors:
 //   AppError.ValidationFailed on invalid command bounds.
-//   AppError.Conflict when the domain entity is already archived.
+//   AppError.NotFound when the conditional write finds no active item.
 //   AppError.Unavailable when the repository port handle is uninitialized.
 // Memory:
 //   Pure inline data-stack execution using structured return ... from propagation.
@@ -140,18 +140,17 @@ fn validate_archive_command(cmd: ArchiveItemCommand, max_len: i64) -> AppError {
 // Review_date: {date}
 // Domain_expert: {domain_expert}
 // Related_tickets: N/A
-fn execute_archive_use_case(
-    uc: ArchiveUseCase,
+fn execute_archive_use_case<Save>(
+    uc:  ArchiveUseCase,
     cmd: ArchiveItemCommand,
-    current: DomainItem
 ) -> ArchiveItemResult, AppError {
     let empty_res = ArchiveItemResult {
-        item_id: cmd.item_id,
+        item_id:     cmd.item_id,
         item_id_len: 0,
-        archived: false,
+        archived:    false,
     };
 
-    if uc.port.repo_handle == 0 {
+    if uc.port.repo_handle == 0 || uc.port.timeout_ms == 0 {
         return empty_res, AppError.Unavailable from execute_archive_use_case;
     }
     let val_err = validate_archive_command(cmd, uc.max_id_len);
@@ -159,15 +158,25 @@ fn execute_archive_use_case(
         return empty_res, val_err from execute_archive_use_case;
     }
 
+    // The conditional write below only succeeds for a currently active item.
+    let current, create_err = create_domain_item(cmd.item_id[..cmd.item_id_len]);
+    if create_err != DomainError.Ok {
+        return empty_res, map_domain_error(create_err) from execute_archive_use_case;
+    }
     let updated, dom_err = archive_domain_item(current);
     if dom_err != DomainError.Ok {
         return empty_res, map_domain_error(dom_err) from execute_archive_use_case;
     }
 
+    let saved = Save(uc.port, updated.id[..updated.id_len]);
+    if saved != PortError.Ok {
+        return empty_res, map_domain_error(port_error_to_domain(saved)) from execute_archive_use_case;
+    }
+
     let result = ArchiveItemResult {
-        item_id: updated.id,
+        item_id:     updated.id,
         item_id_len: updated.id_len,
-        archived: updated.archived,
+        archived:    updated.archived,
     };
     return result, AppError.Ok;
 }

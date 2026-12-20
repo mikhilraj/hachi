@@ -15,40 +15,40 @@ import modules.shared.transport.infrastructure.owner_module;
 import modules.shared.storage.infrastructure.storage_owner;
 
 struct SdkConfig {
-    timeout_ms: u32,
+    timeout_ms:      u32,
     max_connections: u32,
     tls_verify_peer: bool,
-    wal_mode: bool,
+    wal_mode:        bool,
 }
 
 struct SdkInstance {
-    config: SdkConfig,
+    config:           SdkConfig,
     resource_surface: ResourceSurface,
 }
 
 fn create_sdk(config: const SdkConfig&) -> SdkInstance, SdkStatus {
     let transport_cfg = TransportOwnerConfig {
-        timeout_ms: config.timeout_ms,
+        timeout_ms:      config.timeout_ms,
         max_connections: config.max_connections,
         tls_verify_peer: config.tls_verify_peer,
     };
     let storage_cfg = StorageOwnerConfig {
         busy_timeout_ms: config.timeout_ms,
-        wal_mode: config.wal_mode,
+        wal_mode:        config.wal_mode,
     };
     let gateway = ResourceGatewayPort {
-        endpoint_id: 1,
+        endpoint_id:        1,
         default_timeout_ms: config.timeout_ms,
     };
     let loader = LoadResourceUseCase {
-        gateway: gateway,
+        gateway:     gateway,
         max_retries: 2,
     };
     let resource_surface = ResourceSurface {
         load_resource: loader,
     };
     let sdk = SdkInstance {
-        config: config,
+        config:           config,
         resource_surface: resource_surface,
     };
     if !transport_owner_is_valid(transport_cfg) || !storage_owner_is_valid(storage_cfg) {
@@ -60,13 +60,65 @@ fn create_sdk(config: const SdkConfig&) -> SdkInstance, SdkStatus {
 fn sdk_resource_surface(sdk: const SdkInstance&) -> ResourceSurface {
     return sdk.resource_surface;
 }
+
+// Bind the transport operation here so the public facade only depends on application and kernel.
+fn resource_surface_get(
+    surface:     const ResourceSurface&,
+    resource_id: const ResourceId&,
+    out_view:    ResourceView&,
+    out_error:   SdkError&,
+) -> bool, SdkStatus {
+    return resource_surface_get_with(surface, resource_id, out_view, out_error, adapter_fetch_resource);
+}
+
+// These ABI values are independent of enum declaration order.
+fn sdk_status_code(status: SdkStatus) -> i32 {
+    let code: i32 = match status {
+        ok => 0,
+        invalid_argument => 1,
+        buffer_too_small => 2,
+        not_found => 3,
+        conflict => 4,
+        unavailable => 5,
+    };
+    return code;
+}
+
+// The host owns both buffers. Only a successful call writes out_active.
+export "{c_prefix}_sdk_resource_state" fn sdk_resource_state(
+    input:      const u8[:],
+    timeout_ms: u32,
+    out_active: i32&,
+) -> i32 {
+    var id = ResourceId { value: [], len: input.len };
+    if input.len <= 0 || input.len > id.value.cap {
+        return sdk_status_code(SdkStatus.invalid_argument);
+    }
+    id.value.append(input);
+    let config = SdkConfig {
+        timeout_ms:      timeout_ms,
+        max_connections: 1,
+        tls_verify_peer: true,
+        wal_mode:        true,
+    };
+    let sdk, status = create_sdk(config);
+    if status != SdkStatus.ok {
+        return sdk_status_code(status);
+    }
+    var view = default<ResourceView>();
+    var err = default<SdkError>();
+    let ok, result = resource_surface_get(sdk.resource_surface, id, view, err);
+    if ok {
+        out_active = if view.active { 1 } else { 0 };
+    }
+    return sdk_status_code(result);
+}
 """
 
 [build_sidecar]
 filename = "sdk.build"
 content = """
 c_sources = [
-    "sdk_cabi_export.c",
     "modules/shared/contracts/infrastructure/codec_yyjson_bridge.c",
     "modules/shared/transport/infrastructure/transport_curl_bridge.c",
     "modules/shared/transport/infrastructure/http_gateway_bridge.c",

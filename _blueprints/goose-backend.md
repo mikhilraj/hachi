@@ -21,9 +21,9 @@ No `infrastructure -> presentation`, `presentation -> domain`, or `presentation 
 ```text
 goose-backend/
 ├── dependency-owners.toml           # Single-owner external C library registry (libh2o, yyjson, libpq)
+├── main.goose                       # Thin native server entrypoint delegating exclusively to src/bootstrap/
+├── main.build                       # Top-level c_libs = ["h2o", "pq", "yyjson"] & bootstrap c_sources
 ├── src/
-│   ├── main.goose                   # Thin native server entrypoint delegating exclusively to bootstrap/
-│   ├── main.build                   # Top-level c_libs = ["h2o", "pq", "yyjson"] & bootstrap c_sources
 │   └── bootstrap/                   # Pure composition root wiring adapters, libpq pools, use-cases, and libh2o handlers
 ├── modules/
 │   ├── {module}/
@@ -46,11 +46,26 @@ goose-backend/
 ## 3. Build, Toolchain, Inline Data Stack & Event-Loop Discipline
 
 - **Toolchain & Verification Commands:**
-  - `lint` / `fmt`: `cd goose-backend && goose check main.goose` — enforces type checking, inline data-stack lifetime safety, bounds safety, and module import discipline.
+  - `lint` runs `cd goose-backend && goose format --check . && goose check main.goose`. Apply formatting with `goose format .` from that folder.
   - `test`: `cd goose-backend && goose build main.goose && goose run tests/all_tests.goose` — builds the native binary with sidecar C compilation (`c_sources`, `c_libs`) and executes deterministic unit, integration, and conformance suites.
   - `audit`: `hachi boundaries` + `goose-backend/dependency-owners.toml` verification confirming zero `extern fn` or `*.build` files in `domain/` or `application/`, zero `presentation -> domain` references, and zero unowned C library links.
 - **Zero-GC Inline Data-Stack Core:** `{module}/domain/` and `{module}/application/` are 100% pure `.goose` code with ZERO `extern fn` declarations, ZERO `*.build` sidecars, ZERO heap allocations, and ZERO mutable global state. Bounded identifiers and value objects use fixed inline buffers (`u8[..64]`, `u8[..128]`) and read-only slices (`const u8[:]`); variable-length outputs use Goose builders (`u8[>..]` / `u8[>..]&`) reclaimed automatically on scope exit. Fallible operations return explicit tuples `-> Out, ErrEnum` and propagate errors structurally via `return ... from`, reserving `assert(...)` strictly for broken internal invariants (never untrusted inputs).
 - **C-Interop & Non-Blocking Event-Loop Discipline:** `extern fn` declarations and `*.build` sidecars (`c_sources = ["..."];`, `c_libs = ["..."];`) exist ONLY in `infrastructure/`, `presentation/`, and `composition_root/`. C shims accept `const u8[:]` slices and append bytes into Goose-owned `u8[>..]&` builders via `goose.h` (`gs_rref` + `gs_bld_append`), never transferring raw `malloc` ownership across the FFI boundary. `libh2o` event-loop threads execute zero blocking filesystem, DNS, `sleep`/`usleep`, or synchronous `PQexec` calls; PostgreSQL queries run non-blocking (`PQsendQueryParams` / `PQsendQueryPrepared`) with explicit timeouts, freeing every `PGresult` (`PQclear`) and `yyjson_doc` / `yyjson_mut_doc` (`yyjson_doc_free` / `yyjson_mut_doc_free`) deterministically on every exit path.
+
+### Native entry point
+
+The sample executable takes one decimal listen port from 1 to 65535. An invalid
+argument exits with code 2 before opening the pool or listener. The host project
+supplies the private C sources listed in `main.build` and the libraries they link.
+The bootstrap opens the database pool, then the HTTP host. It closes both in
+reverse order on shutdown or failure. Each owner releases any partial allocation
+before reporting an unsuccessful open.
+
+`gs_h2o_next_archive` returns one decoded request, a clean stop or a failure.
+The native host bounds the body and borrows the request handle for the response.
+Goose calls the application after the native poll returns. Native handlers must
+never re-enter Goose. A failed encode can send a fixed error envelope. A failed
+send terminates the sample with code 1 to avoid repeating a partial response.
 
 ## 4. Contract Consumption & Boundaries
 

@@ -10,7 +10,7 @@ code = """
 # Presentation HTTP Endpoint Handler
 
 ## Path
-goose-backend/modules/{module}/presentation/endpoints/archive_endpoint.goose
+goose-backend/modules/shared/{module}/presentation/endpoints/archive_endpoint.goose
 
 ## Layer
 presentation (imports application DTOs/errors and shared web/json presentation owners ONLY)
@@ -51,7 +51,7 @@ import modules.shared.json.presentation.json_response_owner;
 // Domain_expert: {domain_expert}
 // Related_tickets: N/A
 struct HttpEndpointConfig {
-    max_body_bytes: i64,
+    max_body_bytes:  i64,
     h2o_host_handle: u64,
 }
 
@@ -70,24 +70,90 @@ struct HttpEndpointConfig {
 // Related_tickets: N/A
 struct HttpResponseFrame {
     status_code: u16,
-    body_len: i64,
+    body_len:    i64,
 }
 
-// Handle an archive HTTP request strictly through application DTOs and AppError mapping.
+enum RequestPoll {
+    Ready,
+    Stopped,
+    Failed,
+}
+
+struct ArchiveRequest {
+    handle:   u64,
+    body_len: i64,
+    command:  ArchiveItemCommand,
+}
+
+fn next_archive_request(cfg: HttpEndpointConfig) -> ArchiveRequest, RequestPoll {
+    var request = default<ArchiveRequest>();
+    var id: u8[>..] = [];
+    let rc = h2o_next_archive(cfg.h2o_host_handle, request.handle, request.body_len, id);
+    if rc == 0 {
+        return request, RequestPoll.Stopped;
+    }
+    if rc != 1 || request.handle == 0 {
+        return request, RequestPoll.Failed;
+    }
+    // Leave malformed IDs empty for the normal validation and error response.
+    if id.len <= request.command.item_id.cap {
+        request.command.item_id.append(id[..]);
+        request.command.item_id_len = id.len;
+    }
+    return request, RequestPoll.Ready;
+}
+
+enum DispatchError {
+    Ok,
+    EncodeFailed,
+    SendFailed,
+}
+
+// A failed dispatch is observable. Do not retry a potentially partial response.
+fn send_archive_response(req_handle: u64, status: u16, body: const u8[:]) -> HttpResponseFrame, DispatchError {
+    let rc = h2o_send_json_response(req_handle, status, body);
+    let frame = HttpResponseFrame { status_code: status, body_len: body.len };
+    if rc != 0 {
+        return frame, DispatchError.SendFailed;
+    }
+    return frame, DispatchError.Ok;
+}
+
+// A pre-encoded error envelope remains available if the JSON encoder fails.
+fn send_encoding_failure(req_handle: u64) -> HttpResponseFrame, DispatchError {
+    let fallback: const u8[:] = "{\\\"status\\\":\\\"error\\\",\\\"error\\\":{\\\"code\\\":\\\"{INTERNAL_ERROR_CODE}\\\",\\\"message\\\":\\\"Internal error\\\",\\\"details\\\":[]}}";
+    let frame, err = send_archive_response(req_handle, 500, fallback);
+    if err != DispatchError.Ok {
+        return frame, err;
+    }
+    return frame, DispatchError.EncodeFailed;
+}
+
+fn send_archive_error(req_handle: u64, err: AppError) -> HttpResponseFrame, DispatchError {
+    let view = build_http_error_view(err);
+    var body: u8[>..] = [];
+    let rc = yyjson_write_error(view.error_code[..view.error_code_len], body);
+    if rc != 0 {
+        return send_encoding_failure(req_handle);
+    }
+    return send_archive_response(req_handle, view.status_code, body[..]);
+}
+
+// Handle a decoded request using application DTOs and an injected archive operation.
 //
 // Parameters:
-//   cfg: Immutable HttpEndpointConfig enforcing max_body_bytes.
-//   req_handle: Opaque libh2o request handle for non-blocking dispatch.
-//   cmd: Application ArchiveItemCommand parsed from the bounded HTTP request.
-//   result: Application ArchiveItemResult returned by {module}/application/.
-//   app_err: Application AppError returned by {module}/application/ (never a domain error).
-//   body_buf: Caller-owned Goose byte builder populated via yyjson + gs_bld_append.
+//   cfg: Immutable endpoint configuration enforcing max_body_bytes.
+//   req_handle: Opaque request handle for non-blocking dispatch.
+//   body_len: Actual HTTP request body length recorded by the bounded decoder.
+//   cmd: Decoded application command.
+//   archive: Wired application use-case.
+//   Save: Conditional archive operation supplied by composition.
 // Returns:
-//   HttpResponseFrame reporting the dispatched HTTP status code and response byte length.
+//   HttpResponseFrame with the attempted HTTP status, encoded length and dispatch outcome.
 // Errors:
-//   Non-Ok AppError variants map deterministically through build_http_error_view.
+//   DispatchError records encoding and send failures. AppError determines the HTTP status.
 // Memory:
-//   Response payload builds on the Goose data stack and is reclaimed on scope exit.
+//   Local builders isolate partial output on encoding failure.
 //
 // Created_on: {date}
 // Created_by: {author}
@@ -97,44 +163,25 @@ struct HttpResponseFrame {
 // Review_date: {date}
 // Domain_expert: {domain_expert}
 // Related_tickets: N/A
-fn handle_archive_request(
-    cfg: HttpEndpointConfig,
+fn handle_archive_request<Save>(
+    cfg:        HttpEndpointConfig,
     req_handle: u64,
-    cmd: ArchiveItemCommand,
-    result: ArchiveItemResult,
-    app_err: AppError,
-    body_buf: u8[>..]&
-) -> HttpResponseFrame {
-    if cmd.item_id_len == 0 || cmd.item_id_len > cfg.max_body_bytes {
-        let bad_view = build_http_error_view(AppError.ValidationFailed);
-        let err_slice: const u8[:] = bad_view.error_code[0..bad_view.error_code_len];
-        let _ = h2o_send_json_response(req_handle, bad_view.status_code, err_slice);
-        return HttpResponseFrame {
-            status_code: bad_view.status_code,
-            body_len: bad_view.error_code_len,
-        };
+    body_len:   i64,
+    cmd:        ArchiveItemCommand,
+    archive:    ArchiveUseCase,
+) -> HttpResponseFrame, DispatchError {
+    if body_len <= 0 || body_len > cfg.max_body_bytes || cmd.item_id_len > body_len {
+        return send_archive_error(req_handle, AppError.ValidationFailed);
     }
-
+    let result, app_err = execute_archive_use_case(archive, cmd, Save);
     if app_err != AppError.Ok {
-        let err_view = build_http_error_view(app_err);
-        let err_slice: const u8[:] = err_view.error_code[0..err_view.error_code_len];
-        let _ = h2o_send_json_response(req_handle, err_view.status_code, err_slice);
-        return HttpResponseFrame {
-            status_code: err_view.status_code,
-            body_len: err_view.error_code_len,
-        };
+        return send_archive_error(req_handle, app_err);
     }
-
-    let id_slice: const u8[:] = result.item_id[0..result.item_id_len];
-    let rc = yyjson_write_archive_result(id_slice, result.archived, body_buf);
+    var body: u8[>..] = [];
+    let rc = yyjson_write_archive_result(result.item_id[..result.item_id_len], result.archived, body);
     if rc != 0 {
-        let fallback: const u8[:] = "{INTERNAL_ERROR_CODE}";
-        let _ = h2o_send_json_response(req_handle, 500, fallback);
-        return HttpResponseFrame { status_code: 500, body_len: fallback.len };
+        return send_encoding_failure(req_handle);
     }
-
-    let out_slice: const u8[:] = body_buf[0..body_buf.len];
-    let _ = h2o_send_json_response(req_handle, 200, out_slice);
-    return HttpResponseFrame { status_code: 200, body_len: body_buf.len };
+    return send_archive_response(req_handle, 200, body[..]);
 }
 """
