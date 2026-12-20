@@ -1,12 +1,14 @@
 # `goose-runtime/` — file structure
 
-Generated from the tree on disk. **93 files**: folder-structures 18, design-rules 22, code-structures 16, comment-structures 36, compliance 1.
+Generated from the tree on disk. **97 files**: folder-structures 18, design-rules 22, code-structures 20, comment-structures 36, compliance 1.
 
 ```text
-goose-runtime/ (93 files)
-├── code-structures/ (16 files)
-│   └── goose/ (16 files)
-│       ├── composition_root/ (1 files)
+goose-runtime/ (97 files)
+├── code-structures/ (20 files)
+│   └── goose/ (20 files)
+│       ├── composition_root/ (3 files)
+│       │   ├── main.toml
+│       │   ├── umbrella.toml
 │       │   └── wiring.toml
 │       ├── modules/ (7 files)
 │       │   └── _template/ (7 files)
@@ -28,15 +30,17 @@ goose-runtime/ (93 files)
 │       │       └── presentation/ (1 files)
 │       │           └── exports/ (1 files)
 │       │               └── facade.toml
-│       └── shared/ (8 files)
-│           └── _template/ (8 files)
+│       └── shared/ (10 files)
+│           └── _template/ (10 files)
 │               ├── application/ (2 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml
 │               │   └── orchestration/ (1 files)
 │               │       └── use_case.toml
-│               ├── dependency_owner/ (1 files)
-│               │   └── owner_library.toml
+│               ├── dependency_owner/ (3 files)
+│               │   ├── gateway_owner.toml
+│               │   ├── owner_library.toml
+│               │   └── storage_owner.toml
 │               ├── domain/ (3 files)
 │               │   ├── errors/ (1 files)
 │               │   │   └── error.toml

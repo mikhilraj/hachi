@@ -66,9 +66,9 @@ Moved to the product layer: `product/_blueprints/_cross_target.md` §1.3.
 
 ## 2. Project layout
 
-### 2.1 Monorepo (confirming and changing the proposal)
+### 2.1 Monorepo layout
 
-The proposal (`backend/`, `sdk/`, `android/`, `c/`, plus a home for the shared wire-contract crate) is confirmed with two additions and one decision: the home of the shared crates is a third, members-only Cargo workspace `contracts/`; the temporary Python media worker gets `workers/` (backend-owned, outside every Rust workspace, as the rust-backend blueprint already lays out); and `rust-backend` and `rust-sdk` are **two** Cargo workspaces, not one (reasons in §10, D1–D2).
+The diagram shows the root entries allowed by `repo.toml [tree]`. A consumer selects its workspaces through `product/product.toml [targets] active`. Each Cargo workspace owns its own lockfile. The backend and SDK share contracts through the members-only `contracts/` workspace (D1–D2). The backend's optional Python worker runs from `workers/`.
 
 ```
 <repo root>/                              # may be renamed; nothing depends on its name
@@ -76,9 +76,14 @@ The proposal (`backend/`, `sdk/`, `android/`, `c/`, plus a home for the shared w
 ├── CLAUDE.md                             # repo notes for agents: points at .code-generation-config/ as authoritative; required sections in monorepo-layout [root_claude_md]
 ├── REASONIX.md                           # the other coding agent's notes file; required, not subject to [root_claude_md] (L-140)
 ├── README.md                             # the human-facing repo README (audit §6, written before scaffold)
+├── LICENSE                               # License for redistribution
+├── NOTICE                                # Required attribution notices
+├── CONTRIBUTING.md                       # Contribution and commit guidelines
+├── SECURITY.md                           # Private reporting instructions
+├── docs/                                 # Project documentation and assets
 ├── .gitignore                            # ignores the built native outputs, jniLibs/ (main and debug), c/lib/ and the iOS XCFramework (§4.5), never *.so
 ├── .github/                              # the CI workflows of repo.toml [ci] (L-106)
-├── .code-generation-config/              # this config: config/, product/, stack/_cross_target/, the 15 target folders, stack/_blueprints/, stack/scripts/, stack/repo-scripts/
+├── .code-generation-config/              # this config: config/, product/, stack/_cross_target/, the registered target folders, stack/_blueprints/, stack/scripts/, stack/repo-scripts/
 ├── scripts/                              # repo-root shell scripts only (check_boundaries.sh, check_module_files.sh, rename.sh, box_gate.sh); no product code
 │
 ├── contracts/                            # CARGO WORKSPACE 1 (members only, no root package; S-65, S-66): cross-target vocabulary + wire contract
@@ -100,6 +105,8 @@ The proposal (`backend/`, `sdk/`, `android/`, `c/`, plus a home for the shared w
 │           ├── application/              # package shared-api-application,            lib shared_api_application            (pure application boundary, PATH_*/HEADER_*/limits/FEATURE_* single source of truth; zero serde)
 │           ├── infrastructure/           # package shared-api-infrastructure,         lib shared_api_infrastructure         (outbound wire DTOs via shared-serialization-infrastructure; S-66)
 │           └── presentation/             # package shared-api-presentation,           lib shared_api_presentation           (inbound wire DTOs + optional ts-rs via shared-serialization-presentation)
+│
+├── contracts.lock.json                   # Pinned contract bundle provenance for artifact consumers (S-69)
 │
 ├── backend/                              # CARGO WORKSPACE 2: rust-backend, strict 4-layer DDD (S-65, S-66; root package = server composition root)
 │   ├── Cargo.toml                        # [workspace] members + root [package] "{project}-backend"; [workspace.dependencies] path deps on the seven ../contracts/crates/shared/*/{layer} crates
@@ -167,12 +174,25 @@ The proposal (`backend/`, `sdk/`, `android/`, `c/`, plus a home for the shared w
 │   ├── xtask/, tests/                    # cargo xtask {check,check-header,check-ipc,check-acl}; contract tests ({project}-desktop-tests)
 │   └── fixtures/ipc/, packaging/
 │
+├── runtime/                              # Rust runtime, portable core and native hosts (S-70)
+├── ts-sdk/                               # TypeScript SDK with an optional WebAssembly package (S-71)
+├── wasm/                                 # Rust WebAssembly exports and the TypeScript host in worker/ (S-72)
+├── cpp-backend/                          # C++23 server with web and database adapters (S-75)
+├── cpp-sdk/                              # C++23 client SDK with include/{project}/sdk.hpp (S-76)
+├── cpp-runtime/                          # C++23 portable core and native hosts (S-77)
+├── c-backend/                            # C17/C23 server with web and database adapters (S-78)
+├── c-sdk/                                # C17/C23 client SDK with include/{project}/sdk.h (S-79)
+├── c-runtime/                            # C17/C23 freestanding core and native hosts (S-80)
+├── goose-backend/                        # Goose backend with native adapters (S-81)
+├── goose-sdk/                            # Goose client SDK with a shared library entry point (S-82)
+├── goose-runtime/                        # Goose portable core and native hosts (S-83)
+│
 ├── macos/                                # macos-app (S-19): native SwiftUI macOS app at macos/macos-app/ (SwiftPM package + Xcode project, local path to ios/swift-sdk/)
 │
 └── ios/                                  # swift-sdk (ios/swift-sdk/, S-2), swift-app (ios/swift-app/, S-3) and watchos-app (ios/watchos-app/, S-20)
 ```
 
-The repo root holds only the entries of this tree (`repo.toml [tree] root_entries`, D40): `just check-boundaries` fails any other tracked root entry. So a `Cargo.toml` (there is no root workspace; five workspaces by design), a `src/`, a `crates/`, any Gradle file, a `package.json`, `pnpm-workspace.yaml` or `Package.swift`, any product source file and any `.env` with values (only `*.env.example` inside the workspace that reads it) all fail. A new top-level folder exists only as a root of a registry row (§7.1 `[targets]`), added through `[onboarding]` (§7.2.1); `ios/` is the two Swift rows' root entry since S-2/S-3, and `[tree] reserved` is empty.
+The boundary gate checks tracked root entries against `repo.toml [tree] root_entries` (D40). It recognizes both the pinned `.hachi/` configuration and the legacy `.code-generation-config/` layout shown here. Cargo manifests, Gradle files, package manifests and source trees live in the workspace that owns them. Keep environment examples there and never commit files with secret values. New target roots go through `[onboarding]` (§7.2.1).
 
 ### 2.2 Who may depend on whom (folder level)
 

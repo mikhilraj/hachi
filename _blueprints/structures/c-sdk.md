@@ -1,14 +1,15 @@
 # `c-sdk/` — file structure
 
-Generated from the tree on disk. **106 files**: folder-structures 19, design-rules 22, code-structures 24, comment-structures 40, compliance 1.
+Generated from the tree on disk. **107 files**: folder-structures 19, design-rules 22, code-structures 25, comment-structures 40, compliance 1.
 
 ```text
-c-sdk/ (106 files)
-├── code-structures/ (24 files)
-│   └── c/ (24 files)
-│       ├── composition_root/ (2 files)
+c-sdk/ (107 files)
+├── code-structures/ (25 files)
+│   └── c/ (25 files)
+│       ├── composition_root/ (3 files)
 │       │   ├── composition.toml
-│       │   └── composition_impl.toml
+│       │   ├── composition_impl.toml
+│       │   └── umbrella.toml
 │       ├── kernel/ (1 files)
 │       │   └── kernel_types.toml
 │       ├── modules/ (10 files)

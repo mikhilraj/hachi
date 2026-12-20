@@ -1,13 +1,14 @@
 # `cpp-sdk/` — file structure
 
-Generated from the tree on disk. **103 files**: folder-structures 19, design-rules 22, code-structures 21, comment-structures 40, compliance 1.
+Generated from the tree on disk. **104 files**: folder-structures 19, design-rules 22, code-structures 22, comment-structures 40, compliance 1.
 
 ```text
-cpp-sdk/ (103 files)
-├── code-structures/ (21 files)
-│   └── cpp/ (21 files)
-│       ├── composition_root/ (1 files)
-│       │   └── composition.toml
+cpp-sdk/ (104 files)
+├── code-structures/ (22 files)
+│   └── cpp/ (22 files)
+│       ├── composition_root/ (2 files)
+│       │   ├── composition.toml
+│       │   └── umbrella.toml
 │       ├── kernel/ (1 files)
 │       │   └── kernel_types.toml
 │       ├── modules/ (9 files)

@@ -3,10 +3,12 @@
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
@@ -199,6 +201,24 @@ class GeneratorSizeTests(unittest.TestCase):
 
 
 class BlueprintTests(unittest.TestCase):
+    def test_documented_roots_and_builds_match_the_registry(self):
+        stack = scripts_dir.parent
+        repo = stack / "_cross_target/folder-structures/repo.toml"
+        registry = tomllib.loads(repo.read_text(encoding="utf-8"))
+        for name in ("_cross_target.md", "structures/README.md"):
+            text = (stack / "_blueprints" / name).read_text(encoding="utf-8")
+            diagram = text.split("<repo root>/", 1)[1].split("```", 1)[0]
+            roots = re.findall(r"^[├└]── (\S+)", diagram, re.MULTILINE)
+            self.assertCountEqual(roots, registry["tree"]["root_entries"], name)
+
+        builds = {build for row in registry["targets"].values() if row["status"] == "active"
+                  for build in row["builds"]}
+        recipes = registry["justfile_recipes"]
+        order = recipes["common"]["test"].split("in the order ", 1)[1].split(", and fails", 1)[0]
+        self.assertCountEqual(order.split(", "), builds)
+        self.assertTrue(builds <= recipes["fan_out"].keys())
+        self.assertTrue(builds <= registry["ci"]["jobs"].keys())
+
     def test_registry_descriptions_include_app_and_tooling_folders(self):
         text = (scripts_dir.parent / "_blueprints/GENERATION.md").read_text(encoding="utf-8")
         for prefix in ("- **Which folders are targets.", "| 9 | "):

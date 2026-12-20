@@ -1,12 +1,13 @@
 # `goose-backend/` — file structure
 
-Generated from the tree on disk. **109 files**: folder-structures 18, design-rules 22, code-structures 24, comment-structures 44, compliance 1.
+Generated from the tree on disk. **110 files**: folder-structures 18, design-rules 22, code-structures 25, comment-structures 44, compliance 1.
 
 ```text
-goose-backend/ (109 files)
-├── code-structures/ (24 files)
-│   └── goose/ (24 files)
-│       ├── composition_root/ (1 files)
+goose-backend/ (110 files)
+├── code-structures/ (25 files)
+│   └── goose/ (25 files)
+│       ├── composition_root/ (2 files)
+│       │   ├── main.toml
 │       │   └── wiring.toml
 │       ├── modules/ (9 files)
 │       │   └── _template/ (9 files)

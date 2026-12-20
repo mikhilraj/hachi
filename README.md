@@ -362,7 +362,7 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 | Architectural Decisions Ledger | [`_blueprints/DECISIONS.md`](_blueprints/DECISIONS.md) |
 | Code-Generation Specification | [`_blueprints/GENERATION.md`](_blueprints/GENERATION.md) |
 | Bootstrap Templates & Onboarding Order | [`templates/`](templates/) · [`templates/onboarding.toml`](templates/onboarding.toml) |
-| Checked Reference Product | [`examples/library/`](examples/library/) |
+| Checked Reference Products | [Library](examples/library/), [runtime](examples/library-runtime/), [C](examples/library-c/), [C++](examples/library-cpp/), [Goose](examples/library-goose/) |
 | Coding-Agent Skill & MCP Client Setup | [`skills/hachi/SKILL.md`](skills/hachi/SKILL.md) · [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md) |
 
 ---
@@ -375,13 +375,13 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 | Path | Purpose |
 |---|---|
 | `_cross_target/` | Arbiter rules shared across two or more targets, target registry, contract layouts, comment schemas |
-| `rust-backend/`, `rust-sdk/`, `kotlin-sdk/`, `kotlin-app/`, `c-lib/`, `python-worker/`, `react-web/`, `graphics/`, `swift-sdk/`, `swift-app/`, `browser-extension/`, `desktop/`, `macos-app/`, `watchos-app/`, `wear-app/` | Per-target `folder-structures/`, `design-rules/`, `code-structures/`, `comment-structures/`, and `compliance-test-prompts-for-llm-agent/` |
+| [Registered target folders](#supported-targets) | Per-target `folder-structures/`, `design-rules/`, `code-structures/`, `comment-structures/`, and `compliance-test-prompts-for-llm-agent/` |
 | `cli/` | Standalone Rust `hachi` binary (`init`, `fetch`, `check`, `boundaries`, `module-files`, `rename`, `upgrade`, `mcp`) |
 | `scripts/` | `check_config.py` (19 stack/product consistency & declaration checks), structure map generators, migration utilities, `declarations_allow.toml` |
 | `repo-scripts/` | Mechanical shell gates (`check_boundaries.sh`, `check_module_files.sh`, `rename.sh`) invoked directly or via `hachi` |
 | `skills/` | Reusable coding-agent skill (`skills/hachi/SKILL.md`) and MCP client registration guide (`skills/hachi/mcp-setup.md`) |
 | `templates/` | Starter `config/` and `product/` skeletons plus `onboarding.toml` fill order |
-| `examples/` | Checked reference product (`examples/library/`) validated on every `check_config.py` run |
+| `examples/` | The library, runtime, C, C++ and Goose reference products exercised by the full configuration check |
 | `_blueprints/` | Generation specifications, architectural decision records (`DECISIONS.md`), and generated structure explorers |
 
 </details>
@@ -466,7 +466,18 @@ bash repo-scripts/check_module_files.sh
 
 # 3. Run the hachi CLI & scoped MCP server unit/integration test suite
 cargo test --manifest-path cli/Cargo.toml
+
+# 4. Compile the rendered native examples and check their layer boundaries
+python3 -B -m unittest discover -s scripts/tests -p 'test_c*.py' -v
+GOOSE=/path/to/goose python3 -B -m unittest discover -s scripts/tests -p 'test_goose*.py' -v
 ```
+
+CI pins the [Goose v2026.6 compiler](https://github.com/aardappel/goose/releases/tag/v2026.6).
+Use the same compiler locally and optionally set `GOOSE_CC` to select a C compiler.
+Without `GOOSE`, the suite still checks boundary rules, ownership and mirrors.
+Compiler tests use offline builds and local C doubles for the host bridges. They check both
+module layouts, daemon startup and shutdown, and the SDK's generated header and shared
+library. Production databases and network services are outside these tests.
 
 The boundary self-test builds temporary consumer repositories. The plain boundary check expects a consumer's root layout. Run it in an application or SDK repository with `HACHI_LOCAL_PATH=/path/to/hachi hachi boundaries --offline` to test local stack changes without a tag (see [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)).
 

@@ -40,16 +40,16 @@ python3 stack/scripts/make_explorer.py
 | [`typescript-sdk`](typescript-sdk.md) | 99 | 19 | 22 | 17 | 40 | 1 |
 | [`wasm-runtime`](wasm-runtime.md) | 77 | 19 | 20 | 14 | 23 | 1 |
 | [`cpp-backend`](cpp-backend.md) | 107 | 18 | 22 | 22 | 44 | 1 |
-| [`cpp-sdk`](cpp-sdk.md) | 103 | 19 | 22 | 21 | 40 | 1 |
-| [`cpp-runtime`](cpp-runtime.md) | 101 | 18 | 22 | 20 | 40 | 1 |
+| [`cpp-sdk`](cpp-sdk.md) | 104 | 19 | 22 | 22 | 40 | 1 |
+| [`cpp-runtime`](cpp-runtime.md) | 102 | 18 | 22 | 21 | 40 | 1 |
 | [`c-backend`](c-backend.md) | 107 | 18 | 22 | 22 | 44 | 1 |
-| [`c-sdk`](c-sdk.md) | 106 | 19 | 22 | 24 | 40 | 1 |
-| [`c-runtime`](c-runtime.md) | 95 | 18 | 22 | 18 | 36 | 1 |
-| [`goose-backend`](goose-backend.md) | 109 | 18 | 22 | 24 | 44 | 1 |
+| [`c-sdk`](c-sdk.md) | 107 | 19 | 22 | 25 | 40 | 1 |
+| [`c-runtime`](c-runtime.md) | 96 | 18 | 22 | 19 | 36 | 1 |
+| [`goose-backend`](goose-backend.md) | 110 | 18 | 22 | 25 | 44 | 1 |
 | [`goose-sdk`](goose-sdk.md) | 100 | 19 | 22 | 18 | 40 | 1 |
-| [`goose-runtime`](goose-runtime.md) | 93 | 18 | 22 | 16 | 36 | 1 |
+| [`goose-runtime`](goose-runtime.md) | 97 | 18 | 22 | 20 | 36 | 1 |
 
-**5799 files across the 28 generated target folders.**
+**5808 files across the 28 generated target folders.**
 
 ## Planned repository layout
 
@@ -61,9 +61,14 @@ From `stack/_blueprints/_cross_target.md` §2.1 — what the config generates in
 ├── CLAUDE.md                             # repo notes for agents: points at .code-generation-config/ as authoritative; required sections in monorepo-layout [root_claude_md]
 ├── REASONIX.md                           # the other coding agent's notes file; required, not subject to [root_claude_md] (L-140)
 ├── README.md                             # the human-facing repo README (audit §6, written before scaffold)
+├── LICENSE                               # License for redistribution
+├── NOTICE                                # Required attribution notices
+├── CONTRIBUTING.md                       # Contribution and commit guidelines
+├── SECURITY.md                           # Private reporting instructions
+├── docs/                                 # Project documentation and assets
 ├── .gitignore                            # ignores the built native outputs, jniLibs/ (main and debug), c/lib/ and the iOS XCFramework (§4.5), never *.so
 ├── .github/                              # the CI workflows of repo.toml [ci] (L-106)
-├── .code-generation-config/              # this config: config/, product/, stack/_cross_target/, the 15 target folders, stack/_blueprints/, stack/scripts/, stack/repo-scripts/
+├── .code-generation-config/              # this config: config/, product/, stack/_cross_target/, the registered target folders, stack/_blueprints/, stack/scripts/, stack/repo-scripts/
 ├── scripts/                              # repo-root shell scripts only (check_boundaries.sh, check_module_files.sh, rename.sh, box_gate.sh); no product code
 │
 ├── contracts/                            # CARGO WORKSPACE 1 (members only, no root package; S-65, S-66): cross-target vocabulary + wire contract
@@ -85,6 +90,8 @@ From `stack/_blueprints/_cross_target.md` §2.1 — what the config generates in
 │           ├── application/              # package shared-api-application,            lib shared_api_application            (pure application boundary, PATH_*/HEADER_*/limits/FEATURE_* single source of truth; zero serde)
 │           ├── infrastructure/           # package shared-api-infrastructure,         lib shared_api_infrastructure         (outbound wire DTOs via shared-serialization-infrastructure; S-66)
 │           └── presentation/             # package shared-api-presentation,           lib shared_api_presentation           (inbound wire DTOs + optional ts-rs via shared-serialization-presentation)
+│
+├── contracts.lock.json                   # Pinned contract bundle provenance for artifact consumers (S-69)
 │
 ├── backend/                              # CARGO WORKSPACE 2: rust-backend, strict 4-layer DDD (S-65, S-66; root package = server composition root)
 │   ├── Cargo.toml                        # [workspace] members + root [package] "{project}-backend"; [workspace.dependencies] path deps on the seven ../contracts/crates/shared/*/{layer} crates
@@ -151,6 +158,19 @@ From `stack/_blueprints/_cross_target.md` §2.1 — what the config generates in
 │   ├── crates/shared/{tauri/{presentation,infrastructure},json/{presentation,infrastructure},platform/{domain,infrastructure},logging/{domain,application,infrastructure}}/ # layered capability crates (S-65)
 │   ├── xtask/, tests/                    # cargo xtask {check,check-header,check-ipc,check-acl}; contract tests ({project}-desktop-tests)
 │   └── fixtures/ipc/, packaging/
+│
+├── runtime/                              # Rust runtime, portable core and native hosts (S-70)
+├── ts-sdk/                               # TypeScript SDK with an optional WebAssembly package (S-71)
+├── wasm/                                 # Rust WebAssembly exports and the TypeScript host in worker/ (S-72)
+├── cpp-backend/                          # C++23 server with web and database adapters (S-75)
+├── cpp-sdk/                              # C++23 client SDK with include/{project}/sdk.hpp (S-76)
+├── cpp-runtime/                          # C++23 portable core and native hosts (S-77)
+├── c-backend/                            # C17/C23 server with web and database adapters (S-78)
+├── c-sdk/                                # C17/C23 client SDK with include/{project}/sdk.h (S-79)
+├── c-runtime/                            # C17/C23 freestanding core and native hosts (S-80)
+├── goose-backend/                        # Goose backend with native adapters (S-81)
+├── goose-sdk/                            # Goose client SDK with a shared library entry point (S-82)
+├── goose-runtime/                        # Goose portable core and native hosts (S-83)
 │
 ├── macos/                                # macos-app (S-19): native SwiftUI macOS app at macos/macos-app/ (SwiftPM package + Xcode project, local path to ios/swift-sdk/)
 │

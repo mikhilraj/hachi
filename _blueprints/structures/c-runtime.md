@@ -1,12 +1,13 @@
 # `c-runtime/` — file structure
 
-Generated from the tree on disk. **95 files**: folder-structures 18, design-rules 22, code-structures 18, comment-structures 36, compliance 1.
+Generated from the tree on disk. **96 files**: folder-structures 18, design-rules 22, code-structures 19, comment-structures 36, compliance 1.
 
 ```text
-c-runtime/ (95 files)
-├── code-structures/ (18 files)
-│   └── c/ (18 files)
-│       ├── composition_root/ (1 files)
+c-runtime/ (96 files)
+├── code-structures/ (19 files)
+│   └── c/ (19 files)
+│       ├── composition_root/ (2 files)
+│       │   ├── umbrella.toml
 │       │   └── wiring.toml
 │       ├── modules/ (8 files)
 │       │   └── _template/ (8 files)

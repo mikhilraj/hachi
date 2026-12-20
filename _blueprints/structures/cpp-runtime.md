@@ -1,12 +1,13 @@
 # `cpp-runtime/` — file structure
 
-Generated from the tree on disk. **101 files**: folder-structures 18, design-rules 22, code-structures 20, comment-structures 40, compliance 1.
+Generated from the tree on disk. **102 files**: folder-structures 18, design-rules 22, code-structures 21, comment-structures 40, compliance 1.
 
 ```text
-cpp-runtime/ (101 files)
-├── code-structures/ (20 files)
-│   └── cpp/ (20 files)
-│       ├── composition_root/ (1 files)
+cpp-runtime/ (102 files)
+├── code-structures/ (21 files)
+│   └── cpp/ (21 files)
+│       ├── composition_root/ (2 files)
+│       │   ├── umbrella.toml
 │       │   └── wiring.toml
 │       ├── modules/ (9 files)
 │       │   └── _template/ (9 files)
