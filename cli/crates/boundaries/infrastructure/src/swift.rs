@@ -3,6 +3,19 @@ use boundaries_domain::{Finding, mobile::swift_violation};
 
 /// Check all branches, including conditional imports, in a tracked Swift file.
 pub fn check(path: &str, source: &str) -> Vec<Finding> {
+    imports(source)
+        .into_iter()
+        .filter_map(|(line, module)| {
+            let reason = swift_violation(path, module)?;
+            Some(Finding {
+                line,
+                message: format!("import {module}: {reason}"),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn imports(source: &str) -> Vec<(usize, &str)> {
     let mut findings = Vec::new();
     let mut input = source;
     let mut line = 1;
@@ -16,13 +29,8 @@ pub fn check(path: &str, source: &str) -> Vec<Finding> {
                 "typealias" | "struct" | "class" | "enum" | "protocol" | "let" | "var" | "func",
             ) => {}
             Token::Word(name) => {
-                if let Some(start) = import_line.take()
-                    && let Some(reason) = swift_violation(path, name.trim_matches('`'))
-                {
-                    findings.push(Finding {
-                        line: start,
-                        message: format!("import {name}: {reason}"),
-                    });
+                if let Some(start) = import_line.take() {
+                    findings.push((start, name.trim_matches('`')));
                 }
             }
             Token::Other => import_line = None,
@@ -34,13 +42,13 @@ pub fn check(path: &str, source: &str) -> Vec<Finding> {
     findings
 }
 
-enum Token<'a> {
+pub(crate) enum Token<'a> {
     Trivia,
     Word(&'a str),
     Other,
 }
 
-fn next(input: &str) -> (Token<'_>, &str) {
+pub(crate) fn next(input: &str) -> (Token<'_>, &str) {
     if let Some(rest) = input.strip_prefix("//") {
         return (
             Token::Trivia,
