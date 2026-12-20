@@ -10,13 +10,6 @@ impl Graph<'_> {
         let s = self.samples[id].tokens.source;
         format!("{}:{} ({})", s.file, s.line, s.target)
     }
-    fn matched(&self, id: usize, path: &str) -> bool {
-        let s = self.samples[id].tokens.source;
-        self.providers[s.target.as_str()].iter().any(|&i| {
-            let other = self.samples[i].tokens.source;
-            other.module && stem(&other.file) == stem(path)
-        })
-    }
     fn reference(
         &self,
         id: usize,
@@ -35,7 +28,7 @@ impl Graph<'_> {
                 .or_else(|| link.map(|l| l.module.as_str()))?;
             let default = link.is_some_and(|l| l.name == "default") || name == "default";
             let requested = if default { "default" } else { name };
-            let matched = self.matched(id, path);
+            let matched = self.matched(id, path).is_some();
             if default && name == "default" && !matched {
                 return None;
             }
@@ -137,7 +130,7 @@ impl Graph<'_> {
         {
             if link.name == "*" {
                 if key.len() < 2
-                    || !self.matched(id, &link.module)
+                    || self.matched(id, &link.module).is_none()
                         && self
                             .imported(id, &link.module, &key[1..2], false, 0)
                             .is_empty()

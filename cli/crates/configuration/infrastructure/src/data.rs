@@ -230,9 +230,11 @@ pub(crate) fn feature_scope_rows<'a>(
 pub(crate) fn walk<'a>(ctx: &Context<'a>) -> Vec<(&'a str, &'a str)> {
     let mut files: Vec<_> = ctx.citation_files.iter().map(|(&k, &v)| (k, v)).collect();
     files.sort_by_cached_key(|&(path, _)| {
-        let mut parts: Vec<_> = path.split('/').collect();
-        let name = parts.pop();
-        (ctx.app_files.contains(path), parts, name)
+        // A separator must sort before every character of a file name.
+        // NUL cannot occur in a directory entry. Encoding separators this
+        // way preserves component order without a vector of borrowed slices.
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        (ctx.app_files.contains(path), dir.replace('/', "\0"), name)
     });
     files
 }
@@ -241,6 +243,29 @@ pub(crate) fn walk<'a>(ctx: &Context<'a>) -> Vec<(&'a str, &'a str)> {
 mod tests {
     use super::*;
     use crate::context::Document;
+
+    #[test]
+    fn walk_orders_directory_components_before_names_and_app_files_last() {
+        let mut ctx = Context::default();
+        let paths = [
+            "z",
+            "a/a",
+            "a/z",
+            "a/b/child",
+            "a-/b/child",
+            "a./x",
+            "é/readme",
+            "config/z",
+            "config/nested/a",
+        ];
+        for path in paths.into_iter().rev() {
+            ctx.citation_files.insert(path, path);
+            if path.starts_with("config/") {
+                ctx.app_files.insert(path);
+            }
+        }
+        assert_eq!(walk(&ctx), paths.map(|path| (path, path)));
+    }
 
     #[test]
     fn finding_keys_preserves_array_indices_and_sibling_paths() {

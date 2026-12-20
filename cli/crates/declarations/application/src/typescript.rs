@@ -36,6 +36,9 @@ pub struct Graph<'a> {
     samples: &'a [Sample<'a>],
     modules: BTreeMap<usize, Module>,
     providers: BTreeMap<&'a str, Vec<usize>>,
+    by_stem: BTreeMap<&'a str, Vec<usize>>,
+    by_export: BTreeMap<String, Vec<usize>>,
+    by_name: BTreeMap<String, Vec<usize>>,
 }
 
 fn stem(path: &str) -> &str {
@@ -49,6 +52,9 @@ impl<'a> Graph<'a> {
             samples,
             modules: BTreeMap::new(),
             providers: BTreeMap::new(),
+            by_stem: BTreeMap::new(),
+            by_export: BTreeMap::new(),
+            by_name: BTreeMap::new(),
         };
         for (i, sample) in samples
             .iter()
@@ -56,7 +62,26 @@ impl<'a> Graph<'a> {
             .filter(|(_, s)| s.tokens.lang == "typescript")
         {
             let source = sample.tokens.source;
-            graph.modules.insert(i, typescript::parse(&sample.tokens));
+            let module = typescript::parse(&sample.tokens);
+            if source.template() {
+                if source.module {
+                    graph.by_stem.entry(stem(&source.file)).or_default().push(i);
+                }
+                for name in module.exports.keys() {
+                    graph.by_export.entry(name.clone()).or_default().push(i);
+                }
+                // A provider is queried at position zero. Keep overload selection
+                // in Module::lookup and visit each candidate file only once.
+                for sym in &module.symbols {
+                    if sym.scope.contains(&0) {
+                        let files = graph.by_name.entry(sym.name.clone()).or_default();
+                        if files.last() != Some(&i) {
+                            files.push(i);
+                        }
+                    }
+                }
+            }
+            graph.modules.insert(i, module);
             graph.providers.entry(&source.target).or_insert_with(|| {
                 let mut work = vec![&source.target];
                 let mut deps = BTreeSet::new();
@@ -79,6 +104,28 @@ impl<'a> Graph<'a> {
         }
         graph
     }
+
+    // Both lists are in sample order, so narrowing a search preserves the
+    // original precedence of providers visible to this target.
+    fn visible<'g>(
+        &'g self,
+        owner: usize,
+        files: Option<&'g Vec<usize>>,
+    ) -> impl Iterator<Item = usize> + 'g {
+        let target = self.samples[owner].tokens.source.target.as_str();
+        let providers = &self.providers[target];
+        files
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|i| providers.binary_search(i).is_ok())
+    }
+
+    fn matched(&self, owner: usize, path: &str) -> Option<&Vec<usize>> {
+        let files = self.by_stem.get(stem(path))?;
+        self.visible(owner, Some(files)).next().map(|_| files)
+    }
+
     fn imported(
         &self,
         id: usize,
@@ -103,22 +150,12 @@ impl<'a> Graph<'a> {
                 });
                 continue;
             }
-            let source = self.samples[owner].tokens.source;
-            let providers = &self.providers[source.target.as_str()];
-            let matched = providers
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    let candidate = self.samples[i].tokens.source;
-                    candidate.module && stem(&candidate.file) == stem(path)
-                })
-                .collect::<Vec<_>>();
-            let targets = if matched.is_empty() {
-                providers
-            } else {
-                &matched
-            };
-            for &i in targets {
+            // A visible named module shadows the fallback even when it does
+            // not export the requested name.
+            let targets = self
+                .matched(owner, path)
+                .or_else(|| self.by_export.get(&key[0]));
+            for i in self.visible(owner, targets) {
                 if i == owner {
                     continue;
                 }
@@ -212,8 +249,7 @@ impl<'a> Graph<'a> {
         }
         let mut found = Vec::new();
         if local.is_empty() {
-            let s = self.samples[id].tokens.source;
-            for &i in &self.providers[s.target.as_str()] {
+            for i in self.visible(id, self.by_name.get(&key[0])) {
                 if i == id {
                     continue;
                 }

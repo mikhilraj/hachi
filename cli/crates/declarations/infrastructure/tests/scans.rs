@@ -520,3 +520,38 @@ fn uncertain_paths_preserve_references_without_installing_bindings() {
         );
     }
 }
+
+#[test]
+fn typescript_only_visible_modules_shadow_export_fallback() {
+    let mut sources = vec![
+        (EDGES, "[dependency_flow.edges]\napp = ['sdk']"),
+        (
+            "app/code-structures/typescript/client.toml",
+            r#"example = 'import { Reader } from "./api";'"#,
+        ),
+        (
+            "hidden/code-structures/typescript/api.toml",
+            "example = 'export interface Reader {}'",
+        ),
+        (
+            "sdk/code-structures/typescript/other.toml",
+            "example = 'export interface Reader {}'",
+        ),
+    ];
+    let targets = ["app", "sdk", "hidden"];
+    let fallback = inspect("typescript", &targets, &sources);
+    assert!(fallback.failures.is_empty(), "{:?}", fallback.failures);
+    assert!(fallback.notes.iter().any(|note| note.contains(
+        "app Reader/typescript <- template sdk/code-structures/typescript/other.toml:1"
+    )));
+
+    sources.push((
+        "sdk/code-structures/typescript/api.toml",
+        "example = 'export interface Different {}'",
+    ));
+    let matched = inspect("typescript", &targets, &sources);
+    assert_eq!(
+        matched.failures,
+        ["app/code-structures/typescript/client.toml:1: K1 undeclared type `Reader` (import)"]
+    );
+}
