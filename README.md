@@ -462,10 +462,12 @@ python3 -B scripts/check_config.py --stack-root . --app-root examples/library --
 # 2. Run the boundary-checker self-test suite and module-file check
 HACHI_STACK_ROOT=. bash repo-scripts/check_boundaries.sh --self-test
 bash repo-scripts/check_module_files.sh
-(cd scripts && python3 -B -m unittest tests.test_declaration_lexer.RepositoryScriptTests)
+(cd scripts && python3 -B -m unittest tests.test_declaration_lexer.RepositoryScriptTests tests.test_worker_boundaries tests.test_module_profiles)
 
 # 3. Run the hachi CLI & scoped MCP server unit/integration test suite
-cargo test --manifest-path cli/Cargo.toml
+cargo fmt --manifest-path cli/Cargo.toml --all -- --check
+cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets --locked -- -D warnings
+cargo test --manifest-path cli/Cargo.toml --workspace --locked
 
 # 4. Compile the rendered native examples and check their layer boundaries
 python3 -B -m unittest discover -s scripts/tests -p 'test_c*.py' -v

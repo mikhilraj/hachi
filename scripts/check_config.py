@@ -3812,6 +3812,60 @@ def active_registry_id(ctx, target):
     return row_field(ctx.registry.get(target), "status") == "active"
 
 
+# Product roles mirror the CLI's shared architecture policy. Build metadata,
+# tests, generated outputs and shared owners never count as feature layers.
+LAYERED_TARGETS = frozenset((
+    "rust-backend", "rust-sdk", "rust-runtime", "wasm-runtime",
+    "cpp-backend", "cpp-runtime", "c-backend", "c-runtime", "goose-backend", "goose-runtime",
+))
+API_TARGETS = frozenset(("kotlin-sdk", "swift-sdk", "typescript-sdk", "cpp-sdk", "c-sdk", "goose-sdk"))
+CLIENT_TARGETS = frozenset(("kotlin-app", "swift-app", "macos-app", "watchos-app", "wear-app"))
+FIXED_TARGETS = frozenset((ARBITER, "graphics", "c-lib", "browser-extension", "python-worker"))
+
+
+def check_module_layers(target, layers, label, result):
+    """Enforce roles even when a target also has unrelated folder metadata."""
+    values = [v for v in layers if isinstance(v, str)]
+    names = set(values)
+    if len(values) != len(names):
+        result.failures.append("%s: duplicate layer in %r" % (label, layers))
+    if target in FIXED_TARGETS:
+        result.failures.append(
+            "%s: %s has fixed owners; use [[targets.exemptions]] with a reason" % (label, target)
+        )
+        return
+    if target in LAYERED_TARGETS or target in API_TARGETS:
+        public, rule = ("api", "S-68") if target in API_TARGETS else ("presentation", "S-65")
+        if not names:
+            result.failures.append(
+                "%s: %s module must declare a non-empty layers list (%s)" % (label, target, rule)
+            )
+        elif "domain" not in names:
+            result.failures.append(
+                "%s: %s layers %r must include 'domain' (%s)" % (label, target, layers, rule)
+            )
+        if public in names and "application" not in names:
+            result.failures.append(
+                "%s: layers %r includes %r without 'application' (%s)" % (label, layers, public, rule)
+            )
+        allowed = {"domain", "application", "infrastructure", public}
+        if names <= allowed:
+            return
+    elif target in CLIENT_TARGETS:
+        allowed = {"presentation"}
+    elif target == "desktop":
+        allowed = {"commands"}
+    elif target == "react-web":
+        allowed = {"features", "entities", "app"}
+    else:
+        return
+    if len(names) != 1 or not names <= allowed:
+        result.failures.append(
+            "%s: invalid product layers %r for %s; allowed roles: %s"
+            % (label, layers, target, ", ".join(sorted(allowed)))
+        )
+
+
 def folder_structure_layers(ctx, target):
     """The layer folders under a target's folder-structures/, or None when it has none."""
     root = ctx.path(target + "/folder-structures")
@@ -4118,42 +4172,8 @@ def check_manifest(ctx):
                     % (label, exports, layers)
                 )
 
-        # Strict non-skipping 4-layer Hexagonal DDD for presentation-layered DDD targets (S-65, S-70, S-72, S-75, S-77, S-78, S-80, S-81, S-83):
-        # unused outer layers may be omitted only in dependency order; never skip a middle layer.
-        if target in ("rust-backend", "rust-sdk", "rust-runtime", "wasm-runtime", "cpp-backend", "cpp-runtime", "c-backend", "c-runtime", "goose-backend", "goose-runtime"):
-            layer_set = {v for v in layers if isinstance(v, str)}
-            if not layer_set:
-                result.failures.append(
-                    "%s: %s module must declare a non-empty layers list (S-65)"
-                    % (label, target)
-                )
-            elif "domain" not in layer_set:
-                result.failures.append(
-                    "%s: %s layers %r must include 'domain' (S-65)"
-                    % (label, target, layers)
-                )
-            if "presentation" in layer_set and "application" not in layer_set:
-                result.failures.append(
-                    "%s: layers %r includes 'presentation' without 'application' (S-65)"
-                    % (label, layers)
-                )
-        elif target in ("kotlin-sdk", "swift-sdk", "typescript-sdk", "cpp-sdk", "c-sdk", "goose-sdk"):
-            layer_set = {v for v in layers if isinstance(v, str)}
-            if not layer_set:
-                result.failures.append(
-                    "%s: %s module must declare a non-empty layers list (S-68)"
-                    % (label, target)
-                )
-            elif "domain" not in layer_set:
-                result.failures.append(
-                    "%s: %s layers %r must include 'domain' (S-68)"
-                    % (label, target, layers)
-                )
-            if "api" in layer_set and "application" not in layer_set:
-                result.failures.append(
-                    "%s: layers %r includes 'api' without 'application' (S-68)"
-                    % (label, layers)
-                )
+        if target is not None:
+            check_module_layers(target, layers, label, result)
 
         roles = row.get("roles", [])
         if not isinstance(roles, list):

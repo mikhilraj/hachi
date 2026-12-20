@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
+use shared_architecture_domain::layers::valid_module_layers;
 
 use crate::cache::resolve_stack;
 use crate::casefold::case_fold;
@@ -132,25 +133,6 @@ fn marked(item: &toml_edit::Item, text: &str) -> bool {
             .is_some_and(|t| t.iter().any(|(_, v)| marked(v, text)))
         || (item.is_array() || item.is_array_of_tables())
             && (0..).map_while(|i| item.get(i)).any(|v| marked(v, text))
-}
-
-// Product modules must include the inner layers their public surface needs.
-// Shared capability crates and presentation-only host features have separate layouts.
-fn valid_module_layers(target: &str, layers: &BTreeSet<&str>) -> bool {
-    let public = match target {
-        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" | "cpp-backend"
-        | "cpp-runtime" | "c-backend" | "c-runtime" | "goose-backend" | "goose-runtime" => {
-            "presentation"
-        }
-        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" | "cpp-sdk" | "c-sdk" | "goose-sdk" => "api",
-        "kotlin-app" => return layers.len() == 1 && layers.contains("presentation"),
-        _ => return true,
-    };
-    layers.contains("domain")
-        && (!layers.contains(public) || layers.contains("application"))
-        && layers.iter().all(|&layer| {
-            matches!(layer, "domain" | "application" | "infrastructure") || layer == public
-        })
 }
 
 /// Summary of one `[[modules]]` row from `product/product.toml`.
@@ -3388,66 +3370,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::*;
-
-    #[test]
-    fn module_layers_enforce_domain_and_no_public_skip() {
-        for (targets, public) in [
-            (
-                &[
-                    "rust-sdk",
-                    "rust-backend",
-                    "rust-runtime",
-                    "wasm-runtime",
-                    "cpp-backend",
-                    "cpp-runtime",
-                    "c-backend",
-                    "c-runtime",
-                    "goose-backend",
-                    "goose-runtime",
-                ][..],
-                "presentation",
-            ),
-            (
-                &[
-                    "kotlin-sdk",
-                    "swift-sdk",
-                    "typescript-sdk",
-                    "cpp-sdk",
-                    "c-sdk",
-                    "goose-sdk",
-                ][..],
-                "api",
-            ),
-        ] {
-            for target in targets {
-                assert!(valid_module_layers(target, &["domain"].into()));
-                assert!(valid_module_layers(
-                    target,
-                    &["domain", "infrastructure"].into()
-                ));
-                assert!(valid_module_layers(
-                    target,
-                    &["domain", "application", public].into()
-                ));
-                assert!(!valid_module_layers(target, &["application"].into()));
-                assert!(!valid_module_layers(target, &["domain", public].into()));
-                let wrong_public = if public == "api" {
-                    "presentation"
-                } else {
-                    "api"
-                };
-                assert!(!valid_module_layers(
-                    target,
-                    &["domain", "application", wrong_public].into()
-                ));
-                assert!(!valid_module_layers(
-                    target,
-                    &["domain", "composition"].into()
-                ));
-            }
-        }
-        assert!(valid_module_layers("kotlin-app", &["presentation"].into()));
-    }
 
     fn scratch(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
