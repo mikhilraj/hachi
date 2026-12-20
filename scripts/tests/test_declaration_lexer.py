@@ -6317,6 +6317,50 @@ class RepositoryScriptTests(unittest.TestCase):
         paths = [line.split(": ")[1] for line in output if line.startswith("VIOLATION:")]
         self.assertCountEqual(paths, list(files))
 
+    def test_rust_deep_shared_and_macro_owner_layouts(self):
+        def manifest(package, library):
+            return f'[package]\nname = "{package}"\n[lib]\nname = "{library}"\n'
+
+        files = {}
+        for workspace in ("backend", "sdk", "runtime", "graphics", "wasm", "desktop", "contracts"):
+            module = "api" if workspace == "contracts" else "clock"
+            files[f"{workspace}/crates/shared/{module}/domain/Cargo.toml"] = manifest(
+                f"shared-{module}-domain", f"shared_{module}_domain")
+        for layer in ("domain", "application", "infrastructure", "presentation"):
+            files[f"backend/crates/shared/identity/auth_flow/{layer}/Cargo.toml"] = manifest(
+                f"shared-identity-auth-flow-{layer}", f"shared_identity_auth_flow_{layer}")
+        for workspace in ("backend", "sdk"):
+            files[f"{workspace}/crates/shared/codec/macros/infrastructure/Cargo.toml"] = (
+                manifest("shared-codec-macros-infrastructure", "shared_codec_macros_infrastructure")
+                + "proc-macro = true\n")
+        self.write_files(files)
+        self.check_script("check_boundaries.sh", 0)
+
+        invalid = {
+            "backend/crates/shared/identity/session/token/domain/Cargo.toml":
+                manifest("shared-identity-session-token-domain", "shared_identity_session_token_domain"),
+            "backend/crates/identity/tokens/domain/Cargo.toml":
+                manifest("identity-tokens-domain", "identity_tokens_domain"),
+            "backend/crates/shared/identity/domain/application/Cargo.toml":
+                manifest("shared-identity-domain-application", "shared_identity_domain_application"),
+            "backend/crates/shared/identity/BadName/domain/Cargo.toml":
+                manifest("shared-identity-bad-name-domain", "shared_identity_bad_name_domain"),
+            "backend/crates/shared/identity/tokens/domain/Cargo.toml":
+                manifest("shared-identity-domain", "shared_identity_tokens_domain"),
+            "sdk/crates/shared/codec/macros/infrastructure/Cargo.toml":
+                manifest("shared-codec-macros-infrastructure", "shared_codec_infrastructure"),
+            "backend/crates/shared/identity/auth_flow/domain/Cargo.toml":
+                files["backend/crates/shared/identity/auth_flow/domain/Cargo.toml"]
+                + '[dependencies]\nshared-identity-auth-flow-application = { path = "../application" }\n',
+        }
+        for workspace in ("sdk", "runtime", "graphics", "wasm", "desktop", "contracts"):
+            invalid[f"{workspace}/crates/shared/identity/tokens/domain/Cargo.toml"] = manifest(
+                "shared-identity-tokens-domain", "shared_identity_tokens_domain")
+        self.write_files(invalid)
+        output = self.check_script("check_boundaries.sh", 1)
+        paths = [line.split(": ")[1].split(":")[0] for line in output if line.startswith("VIOLATION:")]
+        self.assertCountEqual(paths, list(invalid))
+
     def test_desktop_direct_sdk_path_requires_cabi(self):
         path = "desktop/crates/shell/infrastructure/Cargo.toml"
         self.write_files({path: '[dependencies]\ncore = {path = "../../../../sdk", features = ["other"]}'})

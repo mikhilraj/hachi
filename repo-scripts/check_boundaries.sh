@@ -6660,16 +6660,16 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
       rhs = trim(rhs)
       if (P[1] == "__skip__") return
 
-      if (P[1] == "package") {
+      if (P[1] == "package" || P[1] == "lib") {
         if (plen == 1 && substr(rhs, 1, 1) == "{") {
           expand_inline(path_str, rhs, lineno)
         } else if (plen == 2 && P[2] == "name") {
-          v = unquote_str(rhs, lineno, "package name")
+          v = unquote_str(rhs, lineno, P[1] " name")
           if (v ~ /[\r\n\t]/) {
-            emit_parse_err(lineno, "illegal control character in Cargo package name")
+            emit_parse_err(lineno, "illegal control character in Cargo " P[1] " name")
             gsub(/[\r\n\t]+/, " ", v)
           }
-          if (v != "") print cur_file "\tpkg\t" lineno "\t-\t" v "\t-\t0"
+          if (v != "") print cur_file (P[1] == "package" ? "\tpkg\t" : "\tlib\t") lineno "\t-\t" v "\t-\t0"
         }
         return
       }
@@ -7028,6 +7028,10 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           pkg_of_manifest[m] = pkg
           continue
         }
+        if (kind == "lib") {
+          lib_of_manifest[m] = pkg
+          continue
+        }
         if (kind == "err") {
           print m ":" ln ": " pv
           continue
@@ -7093,8 +7097,12 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           print m ": crate under crates/shared/ has no <capability> segment before layer (must be crates/shared/<capability>/{domain, application, infrastructure, presentation}; S-65)"
         } else if (m ~ /^[^\/]+\/crates\/.+\/Cargo\.toml$/) {
           depth = split(m, parts, "/")
+          # Backend shared submodules and the optional tier-2 macro owner
+          # in backend and sdk have one more segment before the layer.
+          deep = (depth == 7 && parts[3] == "shared" &&
+                  (parts[1] == "backend" || (parts[1] == "sdk" && parts[5] == "macros")))
           if (m ~ /^(contracts|backend|sdk|runtime|wasm|desktop|graphics)\/crates\// &&
-              depth != (parts[3] == "shared" ? 6 : 5)) {
+              !deep && depth != (parts[3] == "shared" ? 6 : 5)) {
             print m ": crate is not strictly enclosed in crates/<module>/<layer> or crates/shared/<capability>/<layer> (S-65)"
           } else if (m ~ /\/domain\/Cargo\.toml$/) src_layer[m] = "domain"
           else if (m ~ /\/application\/Cargo\.toml$/) src_layer[m] = "application"
@@ -7102,6 +7110,17 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           else if (m ~ /\/presentation\/Cargo\.toml$/) src_layer[m] = "presentation"
           else {
             print m ": crate under crates/ is not strictly enclosed in {domain, application, infrastructure, presentation} (S-65)"
+          }
+          if (deep && (m in src_layer)) {
+            expected_lib = "shared_" parts[4] "_" parts[5] "_" src_layer[m]
+            expected_pkg = norm_crate(expected_lib)
+            if (parts[5] !~ /^[a-z][a-z0-9]*(_[a-z0-9]+)*$/ ||
+                parts[5] ~ /^(domain|application|infrastructure|presentation)$/)
+              print m ": shared submodule must be snake_case and cannot be a layer name (S-65)"
+            else if ((m in pkg_of_manifest) && pkg_of_manifest[m] != expected_pkg)
+              print m ": expected shared package name " expected_pkg " (S-65)"
+            else if ((m in lib_of_manifest) && lib_of_manifest[m] != expected_lib)
+              print m ": expected shared library name " expected_lib " (S-65)"
           }
         }
       }
