@@ -35,6 +35,47 @@ impl Drop for Tree {
 }
 
 #[test]
+fn exact_templates_share_syntax_only_for_the_current_layer_and_snapshot() {
+    let tree = Tree::new();
+    for file in ["a", "b"] {
+        tree.write(&format!("stack/demo/{file}.toml"), "i = 1\n");
+    }
+    tree.write("stack/demo/c.toml", "# offset\ni = 1\n");
+    tree.write("app/product/extra.toml", "i = 1\n");
+    let snapshot = tree.snapshot("app");
+    let first = snapshot.primary();
+    let original = first.toml["demo/a.toml"];
+    assert!(std::ptr::eq(original, first.toml["demo/b.toml"]));
+    assert!(!std::ptr::eq(original, first.toml["demo/c.toml"]));
+    assert!(!std::ptr::eq(original, first.toml["product/extra.toml"]));
+    tree.write("stack/demo/b.toml", "i = 2\n");
+    let next = tree.snapshot("app");
+    assert_eq!(next.primary().toml["demo/b.toml"].raw(), "i = 2\n");
+    assert_eq!(first.toml["demo/b.toml"].raw(), "i = 1\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn project_marker_accepts_an_internal_file_alias_but_never_an_escape() {
+    use std::os::unix::fs::symlink;
+    let tree = Tree::new();
+    let app = tree.0.join("app");
+    let marker = app.join("config/project.toml");
+    assert!(Inventory::has_project(&app).unwrap());
+    fs::rename(&marker, app.join("local.toml")).unwrap();
+    assert!(!Inventory::has_project(&app).unwrap());
+    symlink("../local.toml", &marker).unwrap();
+    assert!(Inventory::has_project(&app).unwrap());
+    fs::remove_file(&marker).unwrap();
+    tree.write("outside.toml", "[project]");
+    symlink("../../outside.toml", &marker).unwrap();
+    assert!(!Inventory::has_project(&app).unwrap());
+    fs::remove_file(&marker).unwrap();
+    symlink("project.toml", &marker).unwrap();
+    assert!(!Inventory::has_project(&app).unwrap());
+}
+
+#[test]
 fn one_snapshot_retains_source_after_edits_and_new_runs_observe_new_bytes() {
     let tree = Tree::new();
     tree.write("app/product/valid.toml", "a = { b = [\n1,\n] }");

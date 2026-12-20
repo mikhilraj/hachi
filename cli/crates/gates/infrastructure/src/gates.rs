@@ -28,6 +28,10 @@ pub const ENV_STACK_ROOT: &str = "HACHI_STACK_ROOT";
 /// Largest gate script (2 MiB) that is read, checked and run.
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 
+/// An explicit CLI --all requests the declaration source rows as well.
+/// MCP has no --all option and keeps the normal per-stream bound.
+const VERBOSE_CHECK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Only a host whose own executable handles supervised gate invocations may
 /// register matching pins. Library consumers never accidentally run themselves.
 type NativeSupport = fn(&str, &[u8]) -> bool;
@@ -182,6 +186,13 @@ impl Runtime for PinnedScripts<'_> {
             args,
             default_timeout_secs,
         } = invocation;
+        let max_bytes = if matches!(&interpreter, Interpreter::Native { repository: false })
+            && args.iter().any(|a| a == "--all")
+        {
+            VERBOSE_CHECK_BYTES
+        } else {
+            MAX_OUTPUT_BYTES
+        };
         let (mut cmd, mut shown) = match interpreter {
             Interpreter::Native { repository } => {
                 let executable =
@@ -231,7 +242,7 @@ impl Runtime for PinnedScripts<'_> {
         shown.push(script.shown.display().to_string());
         shown.extend(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
         let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, default_timeout_secs);
-        let output = run_scoped_command(&mut cmd, timeout, MAX_OUTPUT_BYTES, |e| {
+        let output = run_scoped_command(&mut cmd, timeout, max_bytes, |e| {
             HachiError::io(&script.shown, e)
         })?;
         let status = if output.timed_out {

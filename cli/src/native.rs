@@ -6,8 +6,13 @@ use std::process::ExitCode;
 
 use hachi::error::{HachiError, Result};
 use shared_digest_infrastructure::{Digest, Sha256};
+mod configuration;
 
 const PINS: &[(&str, &str)] = &[
+    (
+        "check_config.py",
+        "7d9e62dd73fc626e536c1ee8e37bdf8064c6c3f2e02255600c4ca183c744e50a",
+    ),
     (
         "check_boundaries.sh",
         "17790d032a4aaabef64f90d68f419182e01c275a66fa3828f17b7ddbdde4193b",
@@ -50,6 +55,7 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
 fn dispatch(file: &str, stack: &Path, args: &[OsString]) -> Result<u8> {
     let root = std::env::current_dir().map_err(|e| HachiError::io(".", e))?;
     match file {
+        "check_config.py" => configuration::run(stack, args),
         "check_boundaries.sh" if args.is_empty() => {
             let report = boundaries_infrastructure::repository::run(&root, stack)?;
             for message in &report.violations {

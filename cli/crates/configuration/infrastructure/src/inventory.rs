@@ -27,6 +27,27 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Check the app marker without probing the destination of an arbitrary
+    /// filesystem link. A regular marker keeps --binds on its small read path.
+    /// A file alias must resolve inside the app's captured directory tree.
+    pub fn has_project(app: &Path) -> Result<bool> {
+        let root = Dir::open(app)?;
+        let Some(config) = root.open_dir("config")? else {
+            return Ok(false);
+        };
+        match config.kind("project.toml")? {
+            Some(EntryKind::File) => Ok(true),
+            Some(EntryKind::Symlink) => {
+                let mut remaining = MAX_INPUT_BYTES;
+                let layer = Layer::collect(app, true, None, &mut remaining)?;
+                Ok(layer
+                    .resolve("config/project.toml", "")
+                    .is_some_and(|target| layer.files.contains_key(&target)))
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// A scope query can skip unrelated products, example code and repository
     /// files. A custom coverage reference may legitimately name a sibling
     /// target. Resolve such a query from one complete snapshot instead.

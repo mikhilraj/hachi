@@ -1,6 +1,6 @@
 //! Read only held directory entries. Never follow a filesystem link while
 //! walking the tree. Contained app aliases resolve against this snapshot.
-use super::source::Source;
+use super::source::{Documents, Source};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{Dir, EntryKind};
 use shared_platform_infrastructure::proc::check_cancelled;
@@ -50,7 +50,14 @@ impl Layer {
         let name = configuration_domain::targets::ARBITER;
         if let Some(child) = dir.open_dir(name)? {
             let mut remaining = super::MAX_INPUT_BYTES;
-            layer.walk(&child, name, false, None, &mut remaining)?;
+            layer.walk(
+                &child,
+                name,
+                false,
+                None,
+                &mut remaining,
+                &mut Documents::new(),
+            )?;
         }
         Ok(layer)
     }
@@ -66,8 +73,9 @@ impl Layer {
             root: root.path().to_owned(),
             ..Self::default()
         };
-        layer.walk(&root, "", app, excluded, remaining)?;
-        layer.check_links(app);
+        let mut docs = Documents::new();
+        layer.walk(&root, "", app, excluded, remaining, &mut docs)?;
+        layer.check_links(app, &mut docs);
         Ok(layer)
     }
     fn walk(
@@ -77,6 +85,7 @@ impl Layer {
         app: bool,
         excluded: Option<&Path>,
         remaining: &mut u64,
+        docs: &mut Documents,
     ) -> Result<()> {
         check_cancelled()?;
         if base.matches('/').count() >= 128 {
@@ -111,7 +120,7 @@ impl Layer {
                         .open_dir(name)?
                         .ok_or_else(|| HachiError::NotFound(path.clone()))?;
                     self.dirs.insert(path.clone());
-                    if let Err(e) = self.walk(&child, &path, app, excluded, remaining) {
+                    if let Err(e) = self.walk(&child, &path, app, excluded, remaining, docs) {
                         if owned && matches!(e, HachiError::Io { .. }) {
                             self.errors
                                 .insert(path, format!("cannot scan directory: {e}"));
@@ -134,7 +143,8 @@ impl Layer {
                     *remaining = remaining
                         .checked_sub(bytes.len() as u64)
                         .ok_or_else(too_large)?;
-                    self.files.insert(path.clone(), Source::new(&path, bytes));
+                    self.files
+                        .insert(path.clone(), Source::new(&path, bytes, docs));
                 }
                 Some(EntryKind::Other) => {
                     if owned {
@@ -154,7 +164,7 @@ impl Layer {
         }
         Ok(())
     }
-    fn check_links(&mut self, app: bool) {
+    fn check_links(&mut self, app: bool, docs: &mut Documents) {
         for path in self.links.keys() {
             let app_prefix = owner(path, app);
             let root = app_prefix.unwrap_or("");
@@ -170,7 +180,7 @@ impl Layer {
             };
             if app_prefix.is_some() {
                 match self.files.get_mut(&target) {
-                    Some(src) if path.ends_with(".toml") => src.require_toml(),
+                    Some(src) if path.ends_with(".toml") => src.require_toml(docs),
                     Some(_) => {}
                     None => {
                         self.errors.insert(

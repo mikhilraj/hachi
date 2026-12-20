@@ -169,3 +169,80 @@ fn selected_config_only_and_untracked_contract_mode_are_authoritative() {
     assert_eq!(refused.status.code(), Some(2), "{refused:?}");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("symbolic link"));
 }
+
+#[test]
+fn configuration_runs_all_checks_once_and_queries_scopes_with_no_interpreter() {
+    let (tmp, app, bin) = fixture();
+    let stack = tmp.path().join("stack");
+    write_file(&stack.join("STACK.md"), "Stack version 1.4.6.\n");
+    let source = stack.join("scripts/check_config.py");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::copy(real_stack_root().join("scripts/check_config.py"), &source).unwrap();
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-sdk]\nstatus='active'\nroots=['sdk/']\nlanguages=['rust']\nbuilds=['sdk']\n",
+    );
+    write_file(
+        &stack.join("_cross_target/design-rules/r.toml"),
+        "[metadata]\nrule_id='ownership'\nbinds=['rust-sdk']\n",
+    );
+    write_file(
+        &stack.join("templates/onboarding.toml"),
+        "steps=[{step=1,title='Config',why='project',files=['config/project.toml'],needs_targets=[],after=[]}]\n",
+    );
+    write_file(&stack.join("templates/config/project.toml"), "");
+    write_file(
+        &stack.join("examples/other/config/project.toml"),
+        "malformed =[",
+    );
+    let run = |args: &[&str]| {
+        let mut cmd = hachi_cmd(&app);
+        configure(&mut cmd, &bin);
+        cmd.env("HACHI_LOCAL_PATH", &stack)
+            .arg("check")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let bindings = run(&["--binds", "rust-sdk"]);
+    assert!(bindings.status.success(), "{bindings:?}");
+    assert!(String::from_utf8_lossy(&bindings.stdout).contains("[metadata] (ownership)"));
+    let invalid = run(&["--binds", "unknown"]);
+    assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("not a registered target"));
+    let issue = run(&[]);
+    assert_eq!(issue.status.code(), Some(1), "{issue:?}");
+    let text = String::from_utf8(issue.stdout).unwrap();
+    assert_eq!(
+        text.lines()
+            .filter(|s| s.starts_with("PASS  ") || s.starts_with("FAIL  "))
+            .count(),
+        19,
+        "{text}"
+    );
+    assert!(
+        text.contains("other: toml-parse: config/project.toml"),
+        "{text}"
+    );
+    let todo = run(&["--todo"]);
+    assert_eq!(todo.status.code(), Some(1), "{todo:?}");
+    assert!(
+        String::from_utf8_lossy(&todo.stdout).contains("of 19 checks passed"),
+        "{todo:?}"
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        configure(cmd, &bin);
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    let response = session.call("hachi_run_gates", json!({"repo_path":app,"gate":"check"}));
+    let gate: Value = serde_json::from_str(tool_text(&response)).unwrap();
+    assert_eq!(gate["exit_code"], 1, "{gate}");
+    assert!(gate["command"].as_str().unwrap().contains("(native pin)"));
+    assert_eq!(gate["stdout"], text);
+    session.finish();
+    // A customized source is never interpreted by a built-in reader.
+    fs::write(&source, "# customized --stack-root\n").unwrap();
+    let legacy = run(&["--binds", "rust-sdk"]);
+    assert!(!legacy.status.success(), "{legacy:?}");
+    assert!(!String::from_utf8_lossy(&legacy.stdout).contains("ownership"));
+}
