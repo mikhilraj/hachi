@@ -10,7 +10,7 @@
 //!   existence and writability are verified BEFORE any `trakr` subprocess is spawned,
 //!   and `--max-bytes 16777216` is always passed so Trakr never creates `.trakr/spills/`.
 
-use shared_serialization_infrastructure::serde_json;
+use shared_serialization_infrastructure::{serde_json, serialized_len};
 use std::env;
 use std::path::Path;
 use std::process::Command;
@@ -632,7 +632,7 @@ pub fn insert_optional_field(
     key: &str,
     val: Value,
 ) -> bool {
-    let encoded_len = key.len() + 4 + val.to_string().len();
+    let encoded_len = key.len() + 4 + serialized_len(&val);
     if encoded_len <= *remaining
         && let Some(obj) = target.as_object_mut()
     {

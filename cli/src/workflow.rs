@@ -4,7 +4,7 @@ use super::*;
 use crate::dir::{Dir, EntryIdentity};
 use crate::graph::{self, Inspection};
 use shared_digest_infrastructure::sha256_hex;
-use shared_serialization_infrastructure::serde_json;
+use shared_serialization_infrastructure::{serde_json, serialized_len};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -421,7 +421,7 @@ impl Session {
             "budget":{"max_bytes":max,"used_bytes":max,"truncated":false}
         });
         // Keep the handle, outcome, next action and open question at the smallest budget.
-        while value.to_string().len() > max {
+        while serialized_len(&value) > max {
             value["budget"]["truncated"] = json!(true);
             if value["facts"].as_array_mut().unwrap().pop().is_some() {
                 continue;

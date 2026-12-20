@@ -1,6 +1,7 @@
 //! Source paths are live evidence. Keep them out of the cached architecture
 //! snapshot so editing an implementation never invalidates its governing plan.
 use super::*;
+use shared_serialization_infrastructure::serialized_len;
 
 pub(super) struct Source<'a> {
     pub path: String,
@@ -666,7 +667,7 @@ impl Compiler {
                 docs.push(source.path.clone());
             }
             let record = source.record();
-            self.budget.charge(record.to_string().len())?;
+            self.budget.charge(serialized_len(&record))?;
             files.push(record);
         }
         if !paths.is_empty() {
@@ -730,7 +731,7 @@ impl Compiler {
                 })
             {
                 let row = json!({"id":n.id,"path":n.path,"layer":n.layer});
-                self.budget.charge(row.to_string().len())?;
+                self.budget.charge(serialized_len(&row))?;
                 rules.push(row);
             }
         }

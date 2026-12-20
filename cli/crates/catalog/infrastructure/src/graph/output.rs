@@ -1,4 +1,5 @@
 use shared_serialization_infrastructure::serde_json::{Value, json};
+use shared_serialization_infrastructure::serialized_len;
 
 /// Start with upper bounds for both counters. Each append charges the
 /// encoded value (including JSON escapes) and its separating comma.
@@ -25,7 +26,8 @@ impl Output {
     pub(super) fn new(mut value: Value, max: usize) -> Self {
         // User paths, refs and ownership labels can each exceed even the entire budget.
         // Drop the largest variable field first and keep the response shape intact.
-        while value.to_string().len() > max {
+        let mut used = serialized_len(&value);
+        while used > max {
             let Some((field, _)) = [
                 "/repo_dir",
                 "/path",
@@ -37,7 +39,7 @@ impl Output {
             ]
             .into_iter()
             .filter_map(|p| {
-                let len = value.pointer(p)?.to_string().len();
+                let len = serialized_len(value.pointer(p)?);
                 (len > 5).then_some((p, len))
             })
             .max_by_key(|(_, len)| *len) else {
@@ -50,15 +52,16 @@ impl Output {
                 json!("…")
             };
             value["budget"]["truncated"] = json!(true);
+            used = serialized_len(&value);
         }
         Self {
-            remaining: max.saturating_sub(value.to_string().len()),
+            remaining: max.saturating_sub(used),
             value,
         }
     }
     pub(super) fn push(&mut self, name: &str, item: Value) -> bool {
         let array = self.value[name].as_array_mut().unwrap();
-        let cost = item.to_string().len() + usize::from(!array.is_empty());
+        let cost = serialized_len(&item) + usize::from(!array.is_empty());
         if cost <= self.remaining {
             self.remaining -= cost;
             array.push(item);
@@ -76,10 +79,7 @@ impl Output {
         } else {
             key.len() + 6
         };
-        let Some(remaining) = self
-            .remaining
-            .checked_sub(item.to_string().len() + overhead)
-        else {
+        let Some(remaining) = self.remaining.checked_sub(serialized_len(&item) + overhead) else {
             return false;
         };
         self.remaining = remaining;
@@ -101,7 +101,7 @@ impl Output {
         let mut tail = Vec::new();
         while self.remaining < reserve && array.len() > 1 {
             let item = array.pop().unwrap();
-            self.remaining += item.to_string().len() + 1;
+            self.remaining += serialized_len(&item) + 1;
             tail.push(item);
         }
         tail
@@ -155,13 +155,13 @@ pub fn with_guidance(mut value: Value, guidance: Value) -> String {
     // A start suggestion can repeat an arbitrarily long repository path or ref.
     // Reduce only its scope if necessary, before asking Output to fit graph fields.
     if value["guidance"]["next_step"]["tool"] == "hachi_workflow_start"
-        && value.to_string().len() > max
+        && serialized_len(&value) > max
     {
         value["budget"]["truncated"] = json!(true);
         let args = &mut value["guidance"]["next_step"]["arguments"];
         *args =
             json!({"workflow":args["workflow"],"scope":"repository","repo_dir":args["repo_dir"]});
-        if value.to_string().len() > max {
+        if serialized_len(&value) > max {
             let next = &mut value["guidance"]["next_step"];
             next["arguments"]
                 .as_object_mut()

@@ -2,6 +2,7 @@
 //! documents from their own revisions for migration attribution.
 use super::*;
 use crate::graph::diff::git;
+use shared_serialization_infrastructure::serialized_len;
 
 struct Tree {
     root: PathBuf,
@@ -294,7 +295,7 @@ pub(super) fn compare(
         let task = json!({"order":report.tasks.len()+1,"change":change,"kind":object,"path":file,"severity":severity,
             "message":message,"provenance":{"from":from,"to":to,"before":before,"after":after},
             "impacted_targets":affected,"impacted_modules":modules,"impacted_files":paths});
-        compiler.budget.charge(task.to_string().len())?;
+        compiler.budget.charge(serialized_len(&task))?;
         report.tasks.push(task);
     }
     Ok(if let Some(config) = new.nested {

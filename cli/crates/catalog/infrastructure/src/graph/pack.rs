@@ -3,6 +3,7 @@ use super::*;
 use catalog_application::retrieval::{Ranked, Retrieval};
 pub(super) use catalog_domain::ranking::*;
 use shared_serialization_infrastructure::serde_json::{Value, json};
+use shared_serialization_infrastructure::serialized_len;
 
 impl ArchGraph {
     fn select<'a>(
@@ -125,6 +126,7 @@ impl ArchGraph {
 
         let ultra_compact = max <= MIN_BYTES;
         let compact_budget = max <= 4096;
+        let detail_limit = if compact_budget { 2 } else { 3 };
         let max_folded_sections: usize = if ultra_compact {
             0
         } else if compact_budget {
@@ -164,7 +166,7 @@ impl ArchGraph {
                 "warnings": [],
                 "graph_stats": {
                     "nodes": self.graph.node_count(), "edges": self.graph.edge_count(),
-                    "sections": self.sections.sections.len(),
+                    "sections": self.sections.entries().len(),
                     "inherit_cycles": self.inherit_cycles, "cache_hit": hit
                 },
                 "budget": budget_obj
@@ -179,50 +181,21 @@ impl ArchGraph {
         let build_rule_and_section =
             |n: &GraphNode, r: &Rank, m_reason: Option<&str>| -> (Value, Option<(Value, bool)>) {
                 let mandatory = m_reason.is_some();
-                let idx = self.index.get(&key(n.kind, &n.target, &n.path)).copied();
                 let precedence = usize::from(n.target != ARBITER);
-                let mut why = r.why.clone();
-                if let Some(reason) = m_reason {
-                    why.insert(0, format!("mandatory:{reason}"));
-                }
-                why.truncate(if ultra_compact {
-                    1
-                } else if compact_budget {
-                    2
+                // The expansion ID and its preview must point to the same
+                // hit, including the primary fallback for non-lexical rules.
+                let top_sec = if ultra_compact {
+                    None
                 } else {
-                    3
-                });
-                let top_sec = (!ultra_compact)
-                    .then(|| {
-                        idx.and_then(|ni| {
+                    self.index
+                        .get(&key(n.kind, &n.target, &n.path))
+                        .and_then(|ni| {
                             bm25_map
-                                .get(&ni)
-                                .and_then(|b| {
-                                    b.top_sections
-                                        .first()
-                                        .map(|&(si, _)| &self.sections.sections[si])
-                                })
-                                .or_else(|| self.sections.primary_section(ni))
+                                .get(ni)
+                                .and_then(|b| b.top_sections.first())
+                                .map(|&(si, _)| &self.sections.entries()[si])
+                                .or_else(|| self.sections.primary_section(*ni))
                         })
-                    })
-                    .flatten();
-                let section_ids: Vec<&str> = if ultra_compact {
-                    Vec::new()
-                } else {
-                    idx.map(|ni| {
-                        if let Some(bm) = bm25_map.get(&ni) {
-                            bm.top_sections
-                                .iter()
-                                .take(1)
-                                .map(|&(si, _)| self.sections.sections[si].section_id.as_str())
-                                .collect()
-                        } else if let Some(sec) = self.sections.primary_section(ni) {
-                            vec![sec.section_id.as_str()]
-                        } else {
-                            Vec::new()
-                        }
-                    })
-                    .unwrap_or_default()
                 };
                 let summary = if ultra_compact && n.summary.len() > 48 {
                     let end = (0..=44)
@@ -239,7 +212,6 @@ impl ArchGraph {
                 } else {
                     n.summary.clone()
                 };
-                let overrides_target = n.path.strip_prefix("product/overrides/").map(str::to_owned);
                 let mut rule_obj = if ultra_compact {
                     let mut obj = json!({
                         "rule_id": n.id,
@@ -259,6 +231,11 @@ impl ArchGraph {
                     }
                     obj
                 } else {
+                    let mut why = r.why.clone();
+                    if let Some(reason) = m_reason {
+                        why.insert(0, format!("mandatory:{reason}"));
+                    }
+                    why.truncate(detail_limit);
                     json!({
                         "rule_id": n.id,
                         "target": n.target,
@@ -273,15 +250,14 @@ impl ArchGraph {
                         "why_matched": why,
                     })
                 };
-                if !section_ids.is_empty() {
-                    rule_obj["section_ids"] = json!(section_ids);
+                if let Some(sec) = top_sec {
+                    rule_obj["section_ids"] = json!([sec.section_id]);
                 }
-                if let Some(orig) = overrides_target {
+                if let Some(orig) = n.path.strip_prefix("product/overrides/") {
                     rule_obj["overrides"] = json!(orig);
                 }
                 let sec_obj = top_sec.map(|sec| {
-                    let mut dep = r.dep_path.clone();
-                    dep.truncate(if compact_budget { 2 } else { 3 });
+                    let dep = &r.dep_path[..r.dep_path.len().min(detail_limit)];
                     let (snippet, repeated) = if compact_budget && sec.snippet.len() > 96 {
                         let end = (0..=92)
                             .rev()
@@ -319,7 +295,7 @@ impl ArchGraph {
             check_cancelled()?;
             let reason = reason.label();
             let (rule_val, sec_val) = build_rule_and_section(n, &r, Some(reason));
-            let rule_cost = rule_val.to_string().len() + 1;
+            let rule_cost = serialized_len(&rule_val) + 1;
             let more_mandatory_after = m_idx + 1 < mandatory_count;
             // Under ultra-tight budgets, leave minimal headroom for an unresolved_mandatory
             // marker if additional mandatory rules still follow and will overflow.
@@ -392,7 +368,7 @@ impl ArchGraph {
                 // would repeat a summary, offer that space to the next rule.
                 if repeated
                     && emitted_sections > 0
-                    && out.remaining > sec_val.to_string().len()
+                    && out.remaining > serialized_len(&sec_val)
                     && let Some((n, r)) = rel_iter.next()
                     && out.push("rules", build_rule_and_section(n, &r, None).0)
                 {

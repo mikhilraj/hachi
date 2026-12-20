@@ -2,6 +2,7 @@
 use crate::MAX_RESPONSE_BYTES;
 use crate::request::{is_valid_request_id, jsonrpc_error, jsonrpc_ok};
 use shared_serialization_infrastructure::serde_json::{self, Value, json};
+pub use shared_serialization_infrastructure::serialized_len;
 use std::io::{self, Write};
 
 /// The message of the shortest answer a request can get (see [`minimal_response`]).
@@ -62,25 +63,6 @@ pub(crate) fn reply_id(message: &Value) -> Value {
 /// that echoes the ID and says the response would exceed the size limit.
 pub(crate) fn minimal_response(id: Value) -> Value {
     jsonrpc_error(id, -32603, MINIMAL_MESSAGE)
-}
-
-/// How many bytes `value` takes serialized, counted without being stored.
-pub fn serialized_len(value: &Value) -> usize {
-    struct Count(usize);
-    impl Write for Count {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0 += data.len();
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    // A `Value` always serializes, and this writer never fails.
-    let _ = serde_json::to_writer(&mut count, value);
-    count.0
 }
 
 /// The wire bytes of `resp` when they take at most `limit` bytes once serialized.

@@ -1,4 +1,5 @@
 use super::*;
+use shared_serialization_infrastructure::serialized_len;
 use shared_text_infrastructure::regex::Regex;
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
@@ -395,7 +396,7 @@ impl Compiler {
                         if include_comments {
                             item["comment"] = json!(doc);
                         }
-                        self.budget.charge(item.to_string().len())?;
+                        self.budget.charge(serialized_len(&item))?;
                         symbols.push(item);
                     }
                     if include_comments && !doc.is_empty() {

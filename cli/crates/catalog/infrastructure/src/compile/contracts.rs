@@ -1,6 +1,6 @@
 use super::super::bindings::{Binding, Bindings, unanswered};
 use super::*;
-use shared_serialization_infrastructure::toml_edit;
+use shared_serialization_infrastructure::{serialized_len, toml_edit};
 use toml_edit::{ImDocument, Item};
 
 pub(super) const FEATURES: &str = "product/features/feature-scope.toml";
@@ -808,7 +808,7 @@ impl Compiler {
             let mut item = bindings.report();
             item["id"] = json!(id);
             item["path"] = json!(path);
-            self.budget.charge(item.to_string().len())?;
+            self.budget.charge(serialized_len(&item))?;
             contracts.push(item);
             all.0.extend(bindings.0);
         }
