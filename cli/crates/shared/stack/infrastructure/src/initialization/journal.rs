@@ -9,13 +9,14 @@ use super::{INIT_IN_PROGRESS_FILE_NAME, Initialization};
 use crate::pin::HachiPin;
 use marker::{
     InitMarker, OwnedMarkerFile, existing_template_name, is_retired_name,
-    remove_retired_owned_files, sha256_hex, stored_file_name, write_init_marker,
+    remove_retired_owned_files, stored_file_name, write_init_marker,
 };
 use recovery::{
     capture_entry, file_digest, file_matches, open_rel_dir, rel_path, remove_created_dir,
     reopen_recorded_dir, restore_captured, restore_removed_file, revalidate_after_copy,
     revalidate_directories, roll_back_file,
 };
+use shared_digest_infrastructure::sha256_hex;
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::{
     dir::{Dir, EntryIdentity, EntryKind},

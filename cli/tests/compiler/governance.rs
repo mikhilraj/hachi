@@ -323,7 +323,7 @@ fn approval_and_replay_preserve_preconditions() {
     plan["operations"][1] = json!({"action":"create","path":"new/deep/file","content":"different"});
     failure(apply(&mut s, &plan), "PRECONDITION_FAILED");
     assert!(!root.join("another").exists());
-    let hash = format!("{:x}", Sha256::digest(b"abc"));
+    let hash = sha256_hex(b"abc");
     plan["operations"][1] =
         json!({"action":"update","path":"new/deep/file","content":"def","expected_sha256":hash});
     tool_payload(&apply(&mut s, &plan));
@@ -332,7 +332,7 @@ fn approval_and_replay_preserve_preconditions() {
         json!({"operations":[{"path":"new/deep/file","action":"delete","expected_sha256":hash}]});
     failure(apply(&mut s, &plan), "PRECONDITION_FAILED");
     assert!(dest.exists());
-    plan["operations"][0]["expected_sha256"] = json!(format!("{:x}", Sha256::digest(b"def")));
+    plan["operations"][0]["expected_sha256"] = json!(sha256_hex(b"def"));
     tool_payload(&apply(&mut s, &plan));
     assert!(!dest.exists());
     failure(apply(&mut s, &plan), "PRECONDITION_FAILED");
@@ -415,7 +415,7 @@ fn approved_previews_reject_changed_contracts_and_sources() {
         assert_eq!(replay["summary"]["noop"], 1);
     }
     let mut corrupt = fresh.clone();
-    corrupt["operations"][0]["post_sha256"] = json!(format!("{:x}", Sha256::digest(b"different")));
+    corrupt["operations"][0]["post_sha256"] = json!(sha256_hex(b"different"));
     failure(apply(&mut s, &corrupt), "PRECONDITION_FAILED");
     assert_eq!(fs::read_to_string(root.join(FILE)).unwrap(), op["content"]);
     s.finish();
@@ -667,7 +667,7 @@ fn competing_approved_updates_serialize_and_progress_frames_stay_distinct() {
     let tmp = repo();
     let root = tmp.path();
     let mut s = McpSession::spawn(|_| {});
-    let hash = format!("{:x}", Sha256::digest(fs::read(root.join(FILE)).unwrap()));
+    let hash = sha256_hex(fs::read(root.join(FILE)).unwrap());
     let stdin = s.child.stdin.as_mut().unwrap();
     for id in [1, 2] {
         let plan = json!({"operations":[{"action":"update","path":FILE,"content":format!("writer {id}"),"expected_sha256":hash}]});
@@ -1349,7 +1349,7 @@ fn content_free_noop_checks_the_live_postimage_before_any_write() {
     write_file(&root.join("existing"), "keep");
     let mut s = McpSession::spawn(|_| {});
     let mut apply = |approve, content: &str| {
-        let digest = format!("{:x}", Sha256::digest(content));
+        let digest = sha256_hex(content);
         s.call(
             "hachi_apply_plan",
             json!({"repo_dir":root,"approve":approve,"plan":{

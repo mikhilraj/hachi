@@ -9883,7 +9883,7 @@ fn forced_recovery_removes_a_retired_template_the_marker_lists_as_owned() {
 #[cfg(unix)]
 #[test]
 fn forced_recovery_retires_both_spellings_without_removing_a_consumer_hard_link() {
-    use shared_digest_infrastructure::{Digest, Sha256};
+    use shared_digest_infrastructure::sha256_hex;
     use std::os::unix::fs::MetadataExt;
 
     for (first, second) in [
@@ -9908,7 +9908,7 @@ fn forced_recovery_retires_both_spellings_without_removing_a_consumer_hard_link(
             json!({
                 "rel": [".code-generation-config", "config", name],
                 "identity": {"volume": meta.dev(), "index": meta.ino()},
-                "sha256": format!("{:x}", Sha256::digest(content)),
+                "sha256": sha256_hex(content),
             })
         };
         let owned = [publish(first, "first"), publish(second, "second")];

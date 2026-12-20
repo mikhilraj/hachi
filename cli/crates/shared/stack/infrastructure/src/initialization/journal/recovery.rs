@@ -1,7 +1,7 @@
 //! Reopen recorded directories and undo only entries still owned by this transaction.
 use super::templates::ExactLength;
 use super::*;
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, DigestWriter, Sha256, finalize_hex};
 use std::{io, path::PathBuf};
 
 /// The current config directory to publish the pin into, after checking that every
@@ -352,7 +352,10 @@ pub(super) fn file_digest(
         return Ok(None);
     }
     let mut digest = Sha256::new();
-    io::copy(&mut ExactLength::new(file, len), &mut digest)
-        .map_err(|e| HachiError::io(&path, e))?;
-    Ok(Some(format!("{:x}", digest.finalize())))
+    io::copy(
+        &mut ExactLength::new(file, len),
+        &mut DigestWriter(&mut digest),
+    )
+    .map_err(|e| HachiError::io(&path, e))?;
+    Ok(Some(finalize_hex(digest)))
 }

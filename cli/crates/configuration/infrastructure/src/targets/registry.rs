@@ -8,7 +8,7 @@ use configuration_domain::{
     },
 };
 use shared_architecture_domain::gates::{self, Operation};
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn scripts(ctx: &Context<'_>, result: &mut Report) {
@@ -71,7 +71,7 @@ fn scripts(ctx: &Context<'_>, result: &mut Report) {
                     .push(format!("{path}: refusing a symbolic link"));
             } else if let Some(copy) = ctx.repo_files.get(path.as_str()) {
                 compared += 1;
-                if format!("{:x}", Sha256::digest(copy.as_bytes())) == op.digest() {
+                if sha256_hex(copy.as_bytes()) == op.digest() {
                     same += 1;
                 } else {
                     result.failures.push(format!("{path}: differs from the last supported legacy copy. Review local changes and switch to hachi {}",op.name()));

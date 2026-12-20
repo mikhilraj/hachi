@@ -1,5 +1,5 @@
 use super::*;
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::sha256_hex;
 
 mod contracts;
 mod documentation;

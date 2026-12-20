@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hachi::error::{HachiError, Result};
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::sha256_hex;
 mod configuration;
 
 use shared_architecture_domain::gates::Operation;
@@ -15,7 +15,7 @@ pub fn supports(name: &str, bytes: &[u8]) -> bool {
     [Operation::Check]
         .into_iter()
         .chain(Operation::REPOSITORY)
-        .any(|op| op.script() == name && format!("{:x}", Sha256::digest(bytes)) == op.digest())
+        .any(|op| op.script() == name && sha256_hex(bytes) == op.digest())
 }
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {

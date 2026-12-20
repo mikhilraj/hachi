@@ -2,7 +2,7 @@
 //! resolves against the index, never by opening a path supplied by a rule.
 use super::*;
 use catalog_domain::search::{in_markdown_code, is_markdown_separator_row};
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, DigestWriter, Sha256, finalize_hex, sha256_hex};
 use shared_graph_infrastructure::{self as directed, DiGraph, EdgeRef, NodeIndex};
 use shared_platform_infrastructure::proc::check_cancelled;
 use shared_serialization_infrastructure::{serde_json, toml};
@@ -774,7 +774,7 @@ impl ArchGraph {
             digest.update(hash);
         }
         digest.update([0]);
-        arch.contract_fingerprint = format!("{:x}", inputs.finalize());
+        arch.contract_fingerprint = finalize_hex(inputs);
         // Sorted targets and document scans give stable node indices and edge order.
         // Include parallel edges, diagnostic self-edges and ownership payloads.
         for edge in arch.graph.edge_references() {
@@ -783,10 +783,12 @@ impl ArchGraph {
                 edge.target().index(),
                 SnapshotEdge::from(edge.weight()),
             );
-            serde_json::to_writer(&mut digest, &record).expect("serializable graph edge");
+            serde_json::to_writer(DigestWriter(&mut digest), &record)
+                .expect("serializable graph edge");
         }
-        serde_json::to_writer(&mut digest, &arch.warnings).expect("serializable graph warnings");
-        arch.snapshot_id = format!("{:x}", digest.finalize());
+        serde_json::to_writer(DigestWriter(&mut digest), &arch.warnings)
+            .expect("serializable graph warnings");
+        arch.snapshot_id = finalize_hex(digest);
         Ok(arch)
     }
 }
@@ -1510,7 +1512,8 @@ impl Builder {
         // Some citations resolve without an edge. Record each outcome in document
         // order using only graph-relative paths, even for repeated references.
         let mut record = |outcome: &str, path: &str| {
-            serde_json::to_writer(&mut *digest, &(outcome, path)).expect("serializable citation");
+            serde_json::to_writer(DigestWriter(digest), &(outcome, path))
+                .expect("serializable citation");
         };
         for Citation {
             from,

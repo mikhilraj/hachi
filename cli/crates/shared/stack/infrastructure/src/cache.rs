@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256, finalize_hex};
 use shared_serialization_infrastructure::serde::{Deserialize, Serialize};
 
 use shared_kernel_domain::error::{HachiError, Result};
@@ -208,7 +208,7 @@ pub fn cache_entry_key(repo: &str, version: &str) -> Result<String> {
     hasher.update(repo_clean.as_bytes());
     hasher.update(b"\0");
     hasher.update(ver_clean.as_bytes());
-    let digest = hex_encode(&hasher.finalize());
+    let digest = finalize_hex(hasher);
     Ok(format!("{safe_prefix}-{}", &digest[..16]))
 }
 
@@ -322,7 +322,7 @@ fn tree_sha256_of(root: &Dir, kind: TreeKind) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     hash_dir(root, "", kind, &mut hasher, &mut buf)?;
-    Ok(hex_encode(&hasher.finalize()))
+    Ok(finalize_hex(hasher))
 }
 
 /// Feed every regular file below `dir` (whose tree-relative path is `rel_dir`) into the digest.
@@ -512,15 +512,6 @@ fn utf8_component<'a>(component: &'a OsStr, within: &Path) -> Result<&'a str> {
             within.display()
         ))
     })
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 /// The paths of one cache entry.
@@ -2258,7 +2249,7 @@ mod tests {
             hasher.update(content.as_bytes());
             hasher.update(b"\n");
         }
-        hex_encode(&hasher.finalize())
+        finalize_hex(hasher)
     }
 
     fn blob(path: &str) -> TreeBlob {

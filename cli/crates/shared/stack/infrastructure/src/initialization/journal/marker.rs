@@ -1,7 +1,6 @@
 //! Encode and validate interrupted writes, then reconcile the recorded ownership.
 use super::templates::read_exact_to_end;
 use super::*;
-use shared_digest_infrastructure::{Digest, Sha256};
 use shared_platform_infrastructure::publication::{Publication, publish_in};
 use shared_serialization_infrastructure::{
     serde::{Deserialize, Serialize},
@@ -63,10 +62,6 @@ pub(super) struct InitMarker {
     /// Durable before the first backup unlink. A later pin save is immaterial.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) committed: bool,
-}
-
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 impl InitMarker {

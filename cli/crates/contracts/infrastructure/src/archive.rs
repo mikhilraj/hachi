@@ -5,7 +5,7 @@ use contracts_domain::{
     validate_bundle_url, verify_digest,
 };
 use shared_archive_infrastructure::{self as archive, ArchiveError, MAX_STREAM};
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::{Digest, Sha256, finalize_hex};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::{proc, publication::temp_name};
 use shared_stack_infrastructure::cache::{cache_root, is_offline, lock_file_exclusive};
@@ -39,7 +39,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(format!("sha256:{}", finalize_hex(hasher)))
 }
 
 fn is_ci_env() -> bool {

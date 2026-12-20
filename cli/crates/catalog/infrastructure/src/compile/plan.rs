@@ -73,7 +73,7 @@ pub(super) fn invalid(reason: &str) -> HachiError {
 }
 
 pub(super) fn hash(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text))
+    sha256_hex(text)
 }
 
 pub(super) fn parse(text: &str, source: &str) -> Result<Toml> {

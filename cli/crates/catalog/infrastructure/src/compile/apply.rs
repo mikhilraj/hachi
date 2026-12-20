@@ -57,7 +57,7 @@ impl Repository for Held<'_> {
         shared_text_infrastructure::casefold::name_key(path)
     }
     fn digest(&self, bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        sha256_hex(bytes)
     }
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let parts = path_components(path);

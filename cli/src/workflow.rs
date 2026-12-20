@@ -3,7 +3,7 @@
 use super::*;
 use crate::dir::{Dir, EntryIdentity};
 use crate::graph::{self, Inspection};
-use shared_digest_infrastructure::{Digest, Sha256};
+use shared_digest_infrastructure::sha256_hex;
 use shared_serialization_infrastructure::serde_json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -129,7 +129,7 @@ impl Store {
         })?;
 
         let flow = Flow::start(spec, live).map_err(failure)?;
-        let id = format!("{:x}", Sha256::digest(crate::pin::temp_name("workflow")));
+        let id = sha256_hex(crate::pin::temp_name("workflow"));
         let token = format!("wf_{}", &id[..32]);
 
         let session = Session { binding, flow };
