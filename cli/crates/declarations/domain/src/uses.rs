@@ -21,11 +21,17 @@ pub struct Site {
 #[derive(Default)]
 pub struct Uses {
     pub sites: Vec<Site>,
+    pub imports: BTreeMap<String, String>,
+}
+
+// Keep per-snippet lookup state only until all use sites have been found.
+#[derive(Default)]
+struct Analysis {
+    result: Uses,
     used: BTreeSet<usize>,
     parameters: Vec<(String, usize, usize)>,
     aliases: BTreeSet<usize>,
     local: Names,
-    pub imports: BTreeMap<String, String>,
 }
 
 pub fn skip_call(t: &Tokens<'_>, i: usize) -> bool {
@@ -87,7 +93,7 @@ fn parameter_extent(t: &Tokens<'_>, i: usize) -> usize {
     t.len()
 }
 
-fn generics(t: &Tokens<'_>, uses: &mut Uses) -> Vec<usize> {
+fn generics(t: &Tokens<'_>, uses: &mut Analysis) -> Vec<usize> {
     if !matches!(t.lang, "rust" | "swift" | "kotlin" | "typescript" | "cpp") {
         return Vec::new();
     }
@@ -235,7 +241,7 @@ fn generics(t: &Tokens<'_>, uses: &mut Uses) -> Vec<usize> {
     sites
 }
 
-impl Uses {
+impl Analysis {
     fn name(&mut self, t: &Tokens<'_>, i: usize, name: &str, context: &'static str) {
         if (!type_name(name, t.lang) || primitive(t.lang, name))
             && !(context == "import" && name == "default")
@@ -279,7 +285,7 @@ impl Uses {
         if t.lang == "python" && context != "import" && self.local.contains(name) {
             return;
         }
-        self.sites.push(Site {
+        self.result.sites.push(Site {
             name: name.into(),
             at: i,
             context,
@@ -346,7 +352,8 @@ impl Uses {
                         if &t[j + 1] == "as" {
                             self.alias(t, decls, j, j + 2, false);
                         } else {
-                            self.imports
+                            self.result
+                                .imports
                                 .insert(t[j].into(), (start..=j).map(|k| &t[k]).collect());
                         }
                         if let Some(k) = (start..=j).rev().find(|&k| type_name(&t[k], t.lang)) {
@@ -406,7 +413,7 @@ impl Uses {
                         if alias != original {
                             self.aliases.insert(alias);
                         }
-                        let before = self.sites.len();
+                        let before = self.result.sites.len();
                         self.add(
                             t,
                             if &t[original] == "default" && alias != original {
@@ -420,12 +427,14 @@ impl Uses {
                                 "export"
                             },
                         );
-                        if before < self.sites.len() {
-                            self.sites[before].module = module.clone();
+                        if before < self.result.sites.len() {
+                            self.result.sites[before].module = module.clone();
                         }
                         if &t[i] == "import" {
                             self.local.insert(t[alias].into());
-                            self.imports.insert(t[alias].into(), t[original].into());
+                            self.result
+                                .imports
+                                .insert(t[alias].into(), t[original].into());
                         } else if alias != original {
                             decls.push(Declaration {
                                 name: t[alias].into(),
@@ -650,7 +659,7 @@ impl Uses {
 }
 
 pub fn analyze(t: &Tokens<'_>, decls: &mut Vec<Declaration>, allow: &Sources) -> Uses {
-    let mut uses = Uses::default();
+    let mut uses = Analysis::default();
     let generic = generics(t, &mut uses);
     uses.imports(t, decls, allow);
     let enumerations = decls
@@ -736,6 +745,6 @@ pub fn analyze(t: &Tokens<'_>, decls: &mut Vec<Declaration>, allow: &Sources) ->
             uses.add(t, j, "generic")
         }
     }
-    uses
+    uses.result
 }
 mod script;

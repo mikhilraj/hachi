@@ -1,5 +1,5 @@
 //! Annotation and expression sites in the two scripting languages.
-use super::{Declaration, Tokens, Uses, dotted, identifier, skip_call, upper};
+use super::{Analysis, Declaration, Tokens, dotted, identifier, skip_call, upper};
 
 fn type_boundary(t: &Tokens<'_>, i: usize) -> bool {
     let parent = t.parent(i);
@@ -121,7 +121,7 @@ fn receiver(t: &Tokens<'_>, i: usize) -> bool {
     }
 }
 
-impl Uses {
+impl Analysis {
     fn annotation(&mut self, t: &Tokens<'_>, i: usize, ctx: &'static str) {
         let python = t.lang == "python";
         let mut j = i + 1;
