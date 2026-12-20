@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from contextlib import redirect_stdout
 from importlib.util import find_spec
@@ -6146,6 +6147,23 @@ class RepositoryScriptTests(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
+
+    def test_wear_screenshot_fakes_stay_in_the_test_source_set(self):
+        template = scripts_dir.parent / "wear-app/code-structures/kotlin/composition_root/_template/module_build_script.toml"
+        body = tomllib.loads(template.read_text(encoding="utf-8"))["template"]["body"]
+        path = "android/wear/app/build.gradle.kts"
+        edge = 'screenshotTestImplementation(project(":sdk:testing-android"))'
+        self.assertIn(edge, body)
+        self.write_files({path: body})
+        self.check_script("check_boundaries.sh", 0)
+        for config in ("implementation", "debugImplementation", "screenshotImplementation"):
+            with self.subTest(config=config):
+                self.write_files({path: body.replace(edge, config + '(project(":sdk:testing-android"))')})
+                output = "\n".join(self.check_script("check_boundaries.sh", 1))
+                self.assertIn(":sdk:testing-android is a test-only sdk project", output)
+        self.write_files({path: body.replace(edge, edge.replace("testing-android", "testing"))})
+        output = "\n".join(self.check_script("check_boundaries.sh", 1))
+        self.assertIn(":sdk:testing is a test-only sdk project", output)
 
     def test_rust_and_typescript_layer_edges_agree(self):
         layers = ("domain", "application", "infrastructure", "presentation")

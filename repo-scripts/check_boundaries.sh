@@ -9353,6 +9353,9 @@ while IFS=$'\t' read -r src_proj file; do
                 violation "$file:$lineno: JVM SDK project $src_proj may not depend on :sdk:testing-android (S-68)"
               elif [ "$proj" = ":sdk:testing" ] && { [ "$src_target" = "kotlin-app" ] || [ "$src_target" = "wear-app" ]; }; then
                 violation "$file:$lineno: $proj is a test-only sdk project reserved for SDK tests, use :sdk:testing-android in $src_proj tests"
+              elif [[ "$cfg" == screenshotTestImplementation &&
+                      ( "$src_proj" == :wear:app || "$src_proj" == :wear:feature:* ) ]]; then
+                : # Wear app and feature screenshot tests use the Android SDK fakes directly (S-21).
               elif [ "$is_test" -ne 1 ] || [[ "$cfg" != test* && "$cfg" != androidTest* ]]; then
                 if [ "$proj" = ":sdk:testing-android" ] && [ "$cfg" = "api" ] &&
                    { [ "$file" = "android/core/testing/build.gradle.kts" ] ||
