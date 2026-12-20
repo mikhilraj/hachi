@@ -1,7 +1,6 @@
 //! Clone-independent CLI and scoped MCP server for the hachi reusable stack (S-67).
 
 pub mod cache;
-pub(crate) use shared_text_infrastructure::casefold;
 pub mod commands;
 mod commits;
 pub mod contracts_artifact;
