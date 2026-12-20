@@ -419,10 +419,10 @@ impl McpServer {
                             .map(std::path::PathBuf::from)
                             .collect())
                     };
-                let ref_source = crate::blocks::parse_ref_source(
-                    opt_str("reference_source")?.unwrap_or("git-rev"),
-                )
-                .map_err(invalid)?;
+                let ref_source = opt_str("reference_source")?
+                    .map(crate::blocks::parse_ref_source)
+                    .transpose()
+                    .map_err(invalid)?;
                 let req = blocks_application::install::InstallRequest {
                     block_id: req_str("id")?.to_owned(),
                     target: req_str("target")?.to_owned(),

@@ -16,15 +16,17 @@ use crate::ports::{
 };
 use crate::validation::{
     ExpectedReferencePin, canonical_infra_dep_edges, format_dep_edge,
-    is_canonical_local_workspace_dep, validate_effective_workspace_msrv,
-    validate_incompatible_external_owners, validate_local_workspace_dep,
+    is_canonical_local_workspace_dep, is_supported_generated_edition,
+    validate_copy_mode_no_stale_external_pin, validate_effective_workspace_msrv,
+    validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
+    validate_local_workspace_dep, validate_lock_managed_path_overlaps,
     validate_managed_package_name_collisions, validate_owner_registry_conflicts,
     validate_reference_crate_edges, validate_reference_workspace_dep,
-    validate_unmatched_workspace_member_globs,
+    validate_unmatched_workspace_member_globs, validate_workspace_package_edition,
 };
 use blocks_domain::model::{
     BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, join_workspace_rel_path,
-    normalize_workspace_root,
+    normalize_repo_rel_path, normalize_workspace_root,
 };
 use shared_kernel_domain::error::Result;
 use std::borrow::Cow;
@@ -109,10 +111,15 @@ pub fn verify_workspace_with_options(
     let mut missing_files = 0usize;
     let mut wiring_drift_count = 0usize;
     let mut blocks = Vec::new();
+    let mut block_keys: Vec<String> = Vec::new();
+    let mut lock_ownership_map: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
     let mut ok = true;
 
-    for locked in lock.blocks.values() {
+    for (lock_key, locked) in &lock.blocks {
         let mut wiring_issues = Vec::new();
+        let mut owned_crates = locked.normalized_crate_paths();
+        let mut owned_files = locked.normalized_file_paths();
 
         // 1. Load authoritative catalog manifest & verify bundle integrity + lock identity parity.
         let require_dist = require_cached_distribution
@@ -164,6 +171,9 @@ pub fn verify_workspace_with_options(
         }
 
         if let Some(manifest) = &manifest_opt {
+            for member in derive_expected_members(locked, manifest) {
+                owned_crates.insert(join_workspace_rel_path(&ws_root, &member));
+            }
             let expected_files = derive_expected_managed_files(
                 catalog,
                 workspace,
@@ -172,6 +182,9 @@ pub fn verify_workspace_with_options(
                 manifest,
                 &wiring.workspace_package,
             );
+            for path in expected_files.keys() {
+                owned_files.insert(normalize_repo_rel_path(path));
+            }
             for path in locked_by_path.keys() {
                 if !expected_files.contains_key(path) {
                     wiring_issues.push(format!(
@@ -274,6 +287,8 @@ pub fn verify_workspace_with_options(
             ok = false;
         }
 
+        lock_ownership_map.insert(lock_key.clone(), (owned_crates, owned_files));
+        block_keys.push(lock_key.clone());
         blocks.push(VerifyBlockReport {
             id: locked.id.clone(),
             version: locked.version.clone(),
@@ -288,6 +303,22 @@ pub fn verify_workspace_with_options(
             wiring_issues,
             files: file_reports,
         });
+    }
+
+    // Fail closed if ANY two distinct lock keys claim overlapping normalized managed crates
+    // or managed files (even when both entries have identical features/digests).
+    let overlap_by_key = validate_lock_managed_path_overlaps(&lock_ownership_map);
+    for (idx, lock_key) in block_keys.iter().enumerate() {
+        if let Some(overlap_issues) = overlap_by_key.get(lock_key)
+            && !overlap_issues.is_empty()
+        {
+            wiring_drift_count += overlap_issues.len();
+            blocks[idx]
+                .wiring_issues
+                .extend(overlap_issues.iter().cloned());
+            blocks[idx].wiring_ok = false;
+            ok = false;
+        }
     }
 
     Ok(VerifyReport {
@@ -758,6 +789,9 @@ fn verify_live_workspace_wiring(
     for malformed in &wiring.malformed_manifests {
         wiring_issues.push(format!("malformed Cargo manifest: {malformed}"));
     }
+    wiring_issues.extend(validate_workspace_package_edition(
+        ws_root, &locked.id, wiring,
+    ));
     for (_, message) in validate_unmatched_workspace_member_globs(ws_root, wiring, &[]) {
         wiring_issues.push(message);
     }
@@ -824,9 +858,21 @@ fn verify_live_workspace_wiring(
                         "{member_cargo} inherits version.workspace=true but {ws_cargo} [workspace.package] lacks version"
                     ));
                 }
-                if pkg.edition_workspace && !wiring.workspace_package.has_edition {
+                if pkg.edition_workspace {
+                    if !wiring.workspace_package.has_edition {
+                        wiring_issues.push(format!(
+                            "{member_cargo} inherits edition.workspace=true but {ws_cargo} [workspace.package] lacks edition"
+                        ));
+                    }
+                } else if pkg.invalid_edition
+                    || !pkg
+                        .edition
+                        .as_deref()
+                        .is_some_and(is_supported_generated_edition)
+                {
                     wiring_issues.push(format!(
-                        "{member_cargo} inherits edition.workspace=true but {ws_cargo} [workspace.package] lacks edition"
+                        "{member_cargo} [package].edition '{:?}' is missing or unsupported for generated crate (expected '2018', '2021', or '2024')",
+                        pkg.edition
                     ));
                 }
                 if pkg.rust_version_workspace && !wiring.workspace_package.has_rust_version {
@@ -863,13 +909,14 @@ fn verify_live_workspace_wiring(
     //    zero-dep domain crate (no dependencies, build-dependencies, target build-dependencies,
     //    or dev-dependencies) when a local domain port was generated.
     if locked.used_kernel_port {
-        if wiring.workspace_members.iter().any(|m| m == &domain_member)
-            || wiring.workspace_dep_keys.contains_key(&domain_pkg)
-        {
-            wiring_issues.push(format!(
-                "{ws_cargo} declares duplicate local domain crate '{domain_pkg}' while '{}' is locked to reuse shared-kernel-domain",
-                locked.id
-            ));
+        for (_, message) in validate_kernel_reuse_no_duplicate_local_domain(
+            ws_root,
+            &domain_member,
+            &domain_pkg,
+            &locked.id,
+            wiring,
+        ) {
+            wiring_issues.push(message);
         }
         if !wiring.workspace_dep_keys.contains_key(CANONICAL_KERNEL_PKG) {
             wiring_issues.push(format!(
@@ -993,6 +1040,7 @@ fn verify_live_workspace_wiring(
             let e = port_edges[0];
             if !e.workspace
                 || e.target_cfg.is_some()
+                || e.optional == Some(true)
                 || e.version.is_some()
                 || e.git.is_some()
                 || e.rev.is_some()
@@ -1002,11 +1050,13 @@ fn verify_live_workspace_wiring(
                 || e.registry.is_some()
                 || e.registry_index.is_some()
                 || e.package_alias.is_some()
+                || e.default_features.is_some()
                 || !e.features.is_empty()
+                || !e.extra_keys.is_empty()
                 || !e.invalid_keys.is_empty()
             {
                 wiring_issues.push(format!(
-                    "{owner_cargo} port dependency '{port_pkg}' must inherit cleanly via `workspace = true` without overrides"
+                    "{owner_cargo} port dependency '{port_pkg}' must inherit cleanly via required `workspace = true` without optional/source/alias/default-features/extra overrides"
                 ));
             }
         }
@@ -1104,21 +1154,14 @@ fn verify_live_workspace_wiring(
     } else if locked.mode == InstallMode::Copy
         && let Some(ref_pkg) = &manifest_ref_pkg
     {
-        if wiring.workspace_dep_keys.contains_key(ref_pkg) {
-            wiring_issues.push(format!(
-                "{ws_cargo} [workspace.dependencies] still contains stale external dependency '{ref_pkg}' while block '{}' is locked in copy mode",
-                locked.id
-            ));
-        }
-        for edge in owner_edges
-            .iter()
-            .filter(|e| e.key == *ref_pkg || e.package_alias.as_deref() == Some(ref_pkg.as_str()))
-        {
-            wiring_issues.push(format!(
-                "{owner_cargo} still depends on external package '{ref_pkg}' via '{}' while block '{}' is locked in copy mode",
-                format_dep_edge(edge),
-                locked.id
-            ));
+        for (_, message) in validate_copy_mode_no_stale_external_pin(
+            ws_root,
+            &owner_path,
+            ref_pkg,
+            &locked.id,
+            wiring,
+        ) {
+            wiring_issues.push(message);
         }
     }
 
@@ -1129,7 +1172,8 @@ fn verify_live_workspace_wiring(
 
     // 6. Verify exact `[owners.<owner_key>]` entry in `<ws_root>/dependency-owners.toml` with
     //    exact normalized managed `owns_external`, matching crate_path/package/block_id/mode,
-    //    no conflicting legacy `external` key, and no conflicting ownership in other `[owners.*]`.
+    //    notice_sha256, no conflicting legacy `external` key, and no conflicting ownership in
+    //    other `[owners.*]`.
     let mut expected_owns: BTreeSet<String> = manifest_opt
         .map(|m| m.wraps_external.iter().cloned().collect())
         .unwrap_or_default();
@@ -1146,6 +1190,18 @@ fn verify_live_workspace_wiring(
     } else {
         None
     };
+    let expected_notice_sha: Option<String> = manifest_opt
+        .map(|m| {
+            if m.provenance.notice_path.is_empty() {
+                None
+            } else {
+                m.distribution_files
+                    .iter()
+                    .find(|f| f.path == m.provenance.notice_path)
+                    .map(|f| f.sha256.clone())
+            }
+        })
+        .unwrap_or_else(|| locked.notice_sha256.clone());
     for (_, _, message) in validate_owner_registry_conflicts(
         ws_root,
         &locked.id,
@@ -1156,6 +1212,7 @@ fn verify_live_workspace_wiring(
         &expected_owns,
         incompatible_slice,
         owner_ref_pkg,
+        expected_notice_sha.as_deref(),
         wiring,
         true,
     ) {
@@ -1204,13 +1261,20 @@ fn verify_live_workspace_wiring(
 /// and adjacency edges come ONLY from resolved local `path` dependencies (direct `path = "..."`
 /// or inherited `workspace = true` pointing to a `[workspace.dependencies]` entry with a `path`),
 /// so registry/git dependencies sharing a name with a local crate never trigger false cycles.
-fn verify_workspace_dependency_cycles(
+pub(crate) fn verify_workspace_dependency_cycles(
     ws_root: &str,
     wiring: &WorkspaceWiringSnapshot,
     wiring_issues: &mut Vec<String>,
 ) {
+    struct CycleCrateNode<'a> {
+        src_dir: String,
+        is_ws_member: bool,
+        edges: &'a [CrateDepObserved],
+        inherited_targets: Option<&'a BTreeMap<String, String>>,
+    }
+
     let mut name_by_dir: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut raw_crates: Vec<(String, bool, &[CrateDepObserved])> = Vec::new();
+    let mut raw_crates: Vec<CycleCrateNode<'_>> = Vec::new();
     let mut ws_members_seen: BTreeSet<String> = BTreeSet::new();
 
     for member in wiring
@@ -1234,12 +1298,22 @@ fn verify_workspace_dependency_cycles(
             .get(member)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        raw_crates.push((norm_dir, true, edges));
+        raw_crates.push(CycleCrateNode {
+            src_dir: norm_dir,
+            is_ws_member: true,
+            edges,
+            inherited_targets: None,
+        });
     }
     for (norm_dir, local) in &wiring.path_dep_crates {
         if !name_by_dir.contains_key(norm_dir) {
             name_by_dir.insert(norm_dir.clone(), local.package.name.clone());
-            raw_crates.push((norm_dir.clone(), false, local.edges.as_slice()));
+            raw_crates.push(CycleCrateNode {
+                src_dir: norm_dir.clone(),
+                is_ws_member: false,
+                edges: local.edges.as_slice(),
+                inherited_targets: Some(&local.inherited_path_targets),
+            });
         }
     }
 
@@ -1258,7 +1332,13 @@ fn verify_workspace_dependency_cycles(
     }
 
     let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (src_dir, is_ws_member, edges) in raw_crates {
+    for CycleCrateNode {
+        src_dir,
+        is_ws_member,
+        edges,
+        inherited_targets,
+    } in raw_crates
+    {
         let entry = adj.entry(src_dir.clone()).or_default();
         for edge in edges {
             if !matches!(edge.kind, CrateDepKind::Normal | CrateDepKind::Build) {
@@ -1272,6 +1352,11 @@ fn verify_workspace_dependency_cycles(
                     .get(&edge.key)
                     .and_then(|obs| obs.path.as_deref())
                     .and_then(|rel| normalize_joined_rel_path(ws_root, rel))
+                    .filter(|dir| name_by_dir.contains_key(dir))
+            } else if edge.workspace && !is_ws_member {
+                inherited_targets
+                    .and_then(|map| map.get(&edge.key))
+                    .cloned()
                     .filter(|dir| name_by_dir.contains_key(dir))
             } else {
                 None

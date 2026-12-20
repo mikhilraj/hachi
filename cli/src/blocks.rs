@@ -133,7 +133,10 @@ pub fn run_blocks_action(
                 target,
                 workspace_root,
                 mode: parse_opt_mode(mode.as_deref())?,
-                reference_source: parse_ref_source(&reference_source)?,
+                reference_source: reference_source
+                    .as_deref()
+                    .map(parse_ref_source)
+                    .transpose()?,
                 reference_git_override: reference_git_url,
                 requested_features: features,
                 msrv,

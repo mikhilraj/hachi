@@ -1,6 +1,6 @@
 //! Core domain types for immutable catalog indexes, block manifests, local owners, and lockfiles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Architectural role played by a building block inside Hexagonal DDD.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -394,6 +394,34 @@ pub struct LockedBlock {
     pub files: Vec<LockedFile>,
 }
 
+impl LockedBlock {
+    /// Returns normalized repo-relative directories of all managed crates owned by this lock entry.
+    pub fn normalized_crate_paths(&self) -> BTreeSet<String> {
+        let mut paths = BTreeSet::new();
+        for member in &self.installed_members {
+            if !member.trim().is_empty() {
+                paths.insert(join_workspace_rel_path(&self.workspace_root, member));
+            }
+        }
+        if !self.owner_crate_path.trim().is_empty() {
+            paths.insert(join_workspace_rel_path(
+                &self.workspace_root,
+                &self.owner_crate_path,
+            ));
+        }
+        paths
+    }
+
+    /// Returns normalized repo-relative paths of all managed files owned by this lock entry.
+    pub fn normalized_file_paths(&self) -> BTreeSet<String> {
+        self.files
+            .iter()
+            .filter(|f| !f.path.trim().is_empty())
+            .map(|f| normalize_repo_rel_path(&f.path))
+            .collect()
+    }
+}
+
 /// Consumer lockfile persisted at `.hachi/blocks.lock.toml`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BlocksLock {
@@ -422,19 +450,59 @@ impl BlocksLock {
     }
 
     pub fn find_file_base_sha256(&self, repo_rel_path: &str) -> Option<(&LockedBlock, &str)> {
+        let target_norm = normalize_repo_rel_path(repo_rel_path);
         for block in self.blocks.values() {
-            if let Some(entry) = block.files.iter().find(|f| f.path == repo_rel_path) {
+            if let Some(entry) = block
+                .files
+                .iter()
+                .find(|f| normalize_repo_rel_path(&f.path) == target_norm)
+            {
                 return Some((block, entry.base_sha256.as_str()));
             }
         }
         None
     }
+
+    /// Look up the locked `base_sha256` for `repo_rel_path` strictly within `lock_key`.
+    pub fn find_file_base_sha256_for_key(
+        &self,
+        lock_key: &str,
+        repo_rel_path: &str,
+    ) -> Option<(&LockedBlock, &str)> {
+        let target_norm = normalize_repo_rel_path(repo_rel_path);
+        let block = self.blocks.get(lock_key)?;
+        block
+            .files
+            .iter()
+            .find(|f| normalize_repo_rel_path(&f.path) == target_norm)
+            .map(|entry| (block, entry.base_sha256.as_str()))
+    }
+
+    /// Returns all lock entries with `other_key != current_key` that claim `repo_rel_path`
+    /// (after canonical repo-relative path normalization).
+    pub fn find_other_file_owners(
+        &self,
+        current_key: &str,
+        repo_rel_path: &str,
+    ) -> Vec<(&str, &LockedBlock)> {
+        let target_norm = normalize_repo_rel_path(repo_rel_path);
+        self.blocks
+            .iter()
+            .filter(|(k, block)| {
+                k.as_str() != current_key
+                    && block
+                        .files
+                        .iter()
+                        .any(|f| normalize_repo_rel_path(&f.path) == target_norm)
+            })
+            .map(|(k, block)| (k.as_str(), block))
+            .collect()
+    }
 }
 
-/// Normalize a repo-relative workspace root path (`""`, `"."`, `"./"`, `"./sdk/"`, `"sdk/."`)
-/// into a canonical form (`"."` for repository root, or `"sdk"` / `"a/b"` without leading `./`
-/// or trailing `/`).
-pub fn normalize_workspace_root(raw: &str) -> String {
+/// Normalize a repo-relative path (`"./sdk/crates//a/"`, `"sdk/./a"`) into a canonical
+/// slash-separated form (`"."` for repository root, or `"sdk/crates/a"`).
+pub fn normalize_repo_rel_path(raw: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for seg in raw.trim().split('/') {
         match seg {
@@ -447,6 +515,25 @@ pub fn normalize_workspace_root(raw: &str) -> String {
     } else {
         parts.join("/")
     }
+}
+
+/// Returns `true` when two normalized repo-relative directory paths are identical or one is an
+/// ancestor of the other.
+pub fn managed_crate_paths_overlap(a: &str, b: &str) -> bool {
+    let na = normalize_repo_rel_path(a);
+    let nb = normalize_repo_rel_path(b);
+    na == nb
+        || na == "."
+        || nb == "."
+        || (na.starts_with(nb.as_str()) && na.as_bytes().get(nb.len()) == Some(&b'/'))
+        || (nb.starts_with(na.as_str()) && nb.as_bytes().get(na.len()) == Some(&b'/'))
+}
+
+/// Normalize a repo-relative workspace root path (`""`, `"."`, `"./"`, `"./sdk/"`, `"sdk/."`)
+/// into a canonical form (`"."` for repository root, or `"sdk"` / `"a/b"` without leading `./`
+/// or trailing `/`).
+pub fn normalize_workspace_root(raw: &str) -> String {
+    normalize_repo_rel_path(raw)
 }
 
 /// Join a workspace root (`"."` or `"sdk"`) with a workspace-relative path (`"Cargo.toml"`,

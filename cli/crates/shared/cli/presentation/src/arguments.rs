@@ -258,8 +258,8 @@ pub enum BlocksAction {
         workspace_root: Option<String>,
         #[arg(long, value_parser = ["reference", "copy"])]
         mode: Option<String>,
-        #[arg(long, default_value = "git-rev", value_parser = ["git-rev", "version"])]
-        reference_source: String,
+        #[arg(long, value_parser = ["git-rev", "version"])]
+        reference_source: Option<String>,
         #[arg(long)]
         reference_git_url: Option<String>,
         /// Enable Cargo optional features declared in `[reference]` (reference mode only).

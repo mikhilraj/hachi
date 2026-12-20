@@ -46,6 +46,8 @@ pub struct OwnerEntrySpec {
 pub struct WorkspacePackageFields {
     pub has_version: bool,
     pub has_edition: bool,
+    pub edition: Option<String>,
+    pub invalid_edition: bool,
     pub has_rust_version: bool,
     pub rust_version: Option<String>,
     pub has_license: bool,
@@ -55,7 +57,10 @@ pub struct WorkspacePackageFields {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CratePackageObserved {
     pub name: Option<String>,
+    pub edition: Option<String>,
+    pub invalid_edition: bool,
     pub rust_version: Option<String>,
+    pub workspace: Option<String>,
     pub version_workspace: bool,
     pub edition_workspace: bool,
     pub rust_version_workspace: bool,
@@ -87,6 +92,9 @@ impl CrateDepKind {
 pub struct LocalCrateObserved {
     pub package: CratePackageObserved,
     pub edges: Vec<CrateDepObserved>,
+    /// Resolved repo-relative target directories for non-dev `workspace = true` path
+    /// dependencies inherited from this external crate's own enclosing workspace.
+    pub inherited_path_targets: BTreeMap<String, String>,
 }
 
 /// Observed manifest metadata for canonical `contracts/crates/shared/kernel/domain/Cargo.toml`.
@@ -254,6 +262,9 @@ pub struct WorkspaceWiringSnapshot {
     pub workspace_members: Vec<String>,
     /// Validated raw `[workspace].members` glob patterns (e.g. `"crates/*"`).
     pub workspace_member_globs: Vec<String>,
+    /// Raw filesystem hit count per `[workspace].members` glob BEFORE applying
+    /// `[workspace].exclude` or checking for `Cargo.toml` (matches Cargo semantics).
+    pub workspace_member_glob_raw_hits: BTreeMap<String, usize>,
     /// Validated literal normalized `[workspace].exclude` directory paths.
     pub workspace_excludes: Vec<String>,
     pub workspace_package: WorkspacePackageFields,
@@ -270,6 +281,7 @@ pub struct CrateDepObserved {
     pub key: String,
     pub kind: CrateDepKind,
     pub workspace: bool,
+    pub optional: Option<bool>,
     pub version: Option<String>,
     pub git: Option<String>,
     pub rev: Option<String>,
@@ -282,6 +294,8 @@ pub struct CrateDepObserved {
     pub default_features: Option<bool>,
     pub features: Vec<String>,
     pub target_cfg: Option<String>,
+    /// Unrecognized or extra keys present on the crate dependency table.
+    pub extra_keys: Vec<String>,
     /// Source/alias/feature keys whose TOML value type was malformed (fail-closed).
     pub invalid_keys: Vec<String>,
 }
@@ -313,6 +327,7 @@ pub struct OwnerEntryObserved {
     pub package: Option<String>,
     pub block_id: Option<String>,
     pub mode: Option<String>,
+    pub notice_sha256: Option<String>,
     /// Crates declared via catalog-managed `owns_external = [...]`.
     pub owns_external: Vec<String>,
     /// Crates declared via legacy/SDK `external = [...]`.

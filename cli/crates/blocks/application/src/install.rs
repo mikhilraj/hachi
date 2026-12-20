@@ -5,16 +5,19 @@ use crate::kernel::{
 };
 use crate::ports::{CatalogStore, DigestPort, OwnerEntrySpec, WorkspaceDepSpec, WorkspaceStore};
 use crate::validation::{
-    ExpectedReferencePin, canonical_infra_dep_edges, validate_effective_workspace_msrv,
-    validate_incompatible_external_owners, validate_local_workspace_dep,
-    validate_managed_package_name_collisions, validate_owner_registry_conflicts,
-    validate_planned_workspace_glob_conflicts, validate_reference_crate_edges,
-    validate_reference_workspace_dep, validate_unmatched_workspace_member_globs,
+    ExpectedReferencePin, canonical_infra_dep_edges, validate_copy_mode_no_stale_external_pin,
+    validate_effective_workspace_msrv, validate_incompatible_external_owners,
+    validate_kernel_reuse_no_duplicate_local_domain, validate_local_workspace_dep,
+    validate_managed_package_name_collisions, validate_managed_path_overlaps_for_install,
+    validate_owner_registry_conflicts, validate_planned_workspace_glob_conflicts,
+    validate_reference_crate_edges, validate_reference_workspace_dep,
+    validate_unmatched_workspace_member_globs, validate_workspace_package_edition,
 };
+use crate::verify::verify_workspace_dependency_cycles;
 use blocks_domain::closure::resolve_closure;
 use blocks_domain::model::{
     BlockAvailability, BlockManifest, BlocksLock, CopySource, InstallMode, LockedBlock, LockedFile,
-    join_workspace_rel_path, normalize_workspace_root,
+    join_workspace_rel_path, normalize_repo_rel_path, normalize_workspace_root,
 };
 use blocks_domain::plan::{
     BlockInstallPlan, InstallConflict, PlanAction, PlannedOp, ResolvedPackagePin,
@@ -42,7 +45,9 @@ pub struct InstallRequest {
     pub target: String,
     pub workspace_root: Option<String>,
     pub mode: Option<InstallMode>,
-    pub reference_source: ReferenceSourceMode,
+    /// Explicit reference source mode when provided by caller; `None` preserves an existing
+    /// locked reference source on reapply (defaulting to `GitRev` on fresh install).
+    pub reference_source: Option<ReferenceSourceMode>,
     /// Optional local git URL override (e.g. `file:///...` for isolated offline git testing).
     pub reference_git_override: Option<String>,
     pub requested_features: Vec<String>,
@@ -142,6 +147,33 @@ pub fn plan_install(
                 path: ws_cargo_path.clone(),
                 code: "malformed_manifest".into(),
                 message: format!("malformed or unreadable workspace manifest: {malformed}"),
+            });
+        }
+        let mut plan = BlockInstallPlan {
+            target: request.target.clone(),
+            workspace_root: ws_root,
+            requested_block: request.block_id.clone(),
+            catalog_snapshot: index.index_sha256,
+            resolved_packages,
+            summary: Default::default(),
+            operations,
+            conflicts,
+            warnings,
+        };
+        plan.finalize();
+        return Ok(plan);
+    }
+
+    // Fail closed BEFORE any writes if the pre-existing workspace or any external local path
+    // crate already contains a Cargo dependency cycle (matches `cargo metadata` & `verify`).
+    let mut preflight_cycles = Vec::new();
+    verify_workspace_dependency_cycles(&ws_root, &existing_wiring, &mut preflight_cycles);
+    if !preflight_cycles.is_empty() {
+        for message in preflight_cycles {
+            conflicts.push(InstallConflict {
+                path: ws_cargo_path.clone(),
+                code: "dependency_cycle".into(),
+                message,
             });
         }
         let mut plan = BlockInstallPlan {
@@ -271,6 +303,39 @@ pub fn plan_install(
             });
         }
 
+        // Fail closed on unsupported `[workspace.package].edition` (e.g. `"2015"` or non-string)
+        // before generating crates that inherit `edition.workspace = true`.
+        for message in validate_workspace_package_edition(&ws_root, &block.id, &existing_wiring) {
+            preflight_blocked = true;
+            conflicts.push(InstallConflict {
+                path: ws_cargo_path.clone(),
+                code: "unsupported_workspace_edition".into(),
+                message,
+            });
+        }
+
+        // Fail closed BEFORE any writes if ANY planned managed crate path intersects another
+        // lock entry (`other_key != lock_key`), preventing two lock keys from owning the same
+        // generated files/crates under the same workspace_root.
+        let mut planned_crate_paths = BTreeSet::new();
+        if !use_kernel_port && !block.port_copy_files.is_empty() {
+            planned_crate_paths.insert(block.rust_crate_rel_dir(&ws_root, &slot, "domain"));
+        }
+        planned_crate_paths.insert(block.rust_crate_rel_dir(&ws_root, &slot, &block.layer));
+        for (conflict_path, message) in validate_managed_path_overlaps_for_install(
+            &lock_key,
+            &planned_crate_paths,
+            &BTreeSet::new(),
+            &updated_lock,
+        ) {
+            preflight_blocked = true;
+            conflicts.push(InstallConflict {
+                path: conflict_path,
+                code: "managed_path_overlap".into(),
+                message,
+            });
+        }
+
         if preflight_blocked {
             any_preflight_blocked = true;
             continue;
@@ -353,6 +418,21 @@ pub fn plan_install(
         // 1. If NOT reusing an existing kernel port, install the pure zero-dep `domain` port in `copy` mode!
         let mut managed_crates: Vec<(String, String)> = Vec::new();
         let domain_pkg_name = if use_kernel_port {
+            let domain_member = format!("crates/shared/{slot}/domain");
+            let domain_pkg = BlockManifest::rust_package_name(&slot, "domain");
+            for (conflict_path, message) in validate_kernel_reuse_no_duplicate_local_domain(
+                &ws_root,
+                &domain_member,
+                &domain_pkg,
+                &block.id,
+                &existing_wiring,
+            ) {
+                conflicts.push(InstallConflict {
+                    path: conflict_path,
+                    code: "duplicate_local_domain".into(),
+                    message,
+                });
+            }
             if !existing_wiring
                 .workspace_dep_keys
                 .contains_key("shared-kernel-domain")
@@ -538,12 +618,66 @@ pub fn plan_install(
                 resolved_feature_set = combined_features;
 
                 // Pin common version/git with default-features = false in [workspace.dependencies].
-                let (ver, git, rev) = match request.reference_source {
+                // On reapply without an explicit source override flag, preserve the existing
+                // locked source kind and Git mirror URL instead of silently resetting to the
+                // catalog default URL.
+                let explicit_git_override = if block.id == request.block_id {
+                    request.reference_git_override.as_deref()
+                } else {
+                    None
+                };
+                if request.reference_source == Some(ReferenceSourceMode::VersionPin)
+                    && explicit_git_override.is_some()
+                {
+                    return Err(HachiError::InvalidArgument(
+                        "cannot combine --reference-source version with --reference-git-url".into(),
+                    ));
+                }
+                let prev_ref = existing_lock
+                    .blocks
+                    .get(&lock_key)
+                    .filter(|p| p.mode == InstallMode::Reference);
+                let effective_source = if explicit_git_override.is_some() {
+                    ReferenceSourceMode::GitRev
+                } else if let Some(explicit) = request.reference_source {
+                    explicit
+                } else if prev_ref.and_then(|p| p.reference_source_kind.as_deref())
+                    == Some("version")
+                {
+                    ReferenceSourceMode::VersionPin
+                } else {
+                    ReferenceSourceMode::GitRev
+                };
+
+                let (ver, git, rev) = match effective_source {
                     ReferenceSourceMode::GitRev => {
-                        let effective_git = request
-                            .reference_git_override
-                            .clone()
-                            .unwrap_or_else(|| block.provenance.repo.clone());
+                        let effective_git = if let Some(override_url) = explicit_git_override {
+                            override_url.to_string()
+                        } else if let Some(prev_git) = prev_ref
+                            .filter(|p| p.reference_source_kind.as_deref() != Some("version"))
+                            .and_then(|p| p.reference_git_url.as_deref())
+                        {
+                            prev_git.to_string()
+                        } else {
+                            block.provenance.repo.clone()
+                        };
+                        if let Some(prev) = prev_ref {
+                            let prev_kind =
+                                prev.reference_source_kind.as_deref().unwrap_or("git-rev");
+                            if prev_kind == "version" {
+                                warnings.push(format!(
+                                    "migrating reference source for '{}' from version pin to git '{}'",
+                                    block.id, effective_git
+                                ));
+                            } else if let Some(prev_url) = prev.reference_git_url.as_deref()
+                                && prev_url != effective_git
+                            {
+                                warnings.push(format!(
+                                    "migrating reference git URL for '{}' from '{}' to '{}'",
+                                    block.id, prev_url, effective_git
+                                ));
+                            }
+                        }
                         ref_source_kind = Some("git-rev".into());
                         ref_git_url = Some(effective_git.clone());
                         (
@@ -553,6 +687,14 @@ pub fn plan_install(
                         )
                     }
                     ReferenceSourceMode::VersionPin => {
+                        if let Some(prev) = prev_ref
+                            && prev.reference_source_kind.as_deref() != Some("version")
+                        {
+                            warnings.push(format!(
+                                "migrating reference source for '{}' from git to version '={}'",
+                                block.id, spec.package_version
+                            ));
+                        }
                         ref_source_kind = Some("version".into());
                         (Some(format!("={}", spec.package_version)), None, None)
                     }
@@ -695,6 +837,24 @@ pub fn plan_install(
                         block.id
                     )));
                 }
+                // Share verify's exact stale external pin / edge check in install preflight BEFORE
+                // any writes so unused external pins (e.g. `hachi-clock = "=0.1.0"`) fail closed
+                // cleanly at preview & apply rather than installing and failing immediate verify.
+                if let Some(spec) = block.reference.as_ref() {
+                    for (conflict_path, message) in validate_copy_mode_no_stale_external_pin(
+                        &ws_root,
+                        &infra_member,
+                        &spec.package_name,
+                        &block.id,
+                        &existing_wiring,
+                    ) {
+                        conflicts.push(InstallConflict {
+                            path: conflict_path,
+                            code: "stale_external_pin".into(),
+                            message,
+                        });
+                    }
+                }
                 let mappings = if use_kernel_port && !block.kernel_copy_files.is_empty() {
                     &block.kernel_copy_files
                 } else {
@@ -735,6 +895,7 @@ pub fn plan_install(
             &expected_owns_set,
             &block.incompatible_external_owners,
             ref_pkg_name.as_deref(),
+            notice_sha256.as_deref(),
             &existing_wiring,
             false,
         ) {
@@ -760,11 +921,29 @@ pub fn plan_install(
         )?;
         planned_files.insert(format!("{infra_dir}/Cargo.toml"), infra_cargo);
 
-        // 3. Detect local edits / untracked files strictly before proposing any overwrite.
-        //    For any previously locked managed file (including managed `Cargo.toml` files),
-        //    refuse BEFORE writing whenever `on_disk_sha256 != locked.base_sha256`. When
-        //    pristine (`on_disk_sha256 == locked.base_sha256`), workspace-shape regeneration
+        // 3. Detect cross-lock managed path overlaps, local edits, and untracked files strictly
+        //    before proposing any overwrite.
+        //    For any previously locked managed file owned by this lock key (including managed
+        //    `Cargo.toml` files), refuse BEFORE writing whenever `on_disk_sha256 != locked.base_sha256`.
+        //    When pristine (`on_disk_sha256 == locked.base_sha256`), workspace-shape regeneration
         //    updates both disk bytes and lockfile baseline cleanly.
+        let planned_file_paths: BTreeSet<String> = planned_files
+            .keys()
+            .map(|p| normalize_repo_rel_path(p))
+            .collect();
+        for (conflict_path, message) in validate_managed_path_overlaps_for_install(
+            &lock_key,
+            &BTreeSet::new(),
+            &planned_file_paths,
+            &updated_lock,
+        ) {
+            conflicts.push(InstallConflict {
+                path: conflict_path,
+                code: "managed_path_overlap".into(),
+                message,
+            });
+        }
+
         for (repo_path, content) in planned_files {
             let post_sha = digest.sha256_hex(content.as_bytes());
             let old = workspace.read_file(&repo_path)?;
@@ -772,8 +951,13 @@ pub fn plan_install(
 
             if let Some(existing_text) = old.as_deref() {
                 let actual_sha = pre_sha.as_deref().unwrap_or_default();
-                if let Some((owner_block, base_sha)) =
-                    existing_lock.find_file_base_sha256(&repo_path)
+                if !updated_lock
+                    .find_other_file_owners(&lock_key, &repo_path)
+                    .is_empty()
+                {
+                    // Already reported as `managed_path_overlap` above.
+                } else if let Some((owner_block, base_sha)) =
+                    existing_lock.find_file_base_sha256_for_key(&lock_key, &repo_path)
                 {
                     if actual_sha != base_sha {
                         conflicts.push(InstallConflict {
