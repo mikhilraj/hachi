@@ -1527,6 +1527,66 @@ fn pending_empty_bindings_block_contract_workflows() {
 }
 
 #[test]
+fn rust_sdk_export_decisions_match_the_presentation_layer() {
+    let tmp = workflow_repo();
+    let repo = tmp.path();
+    let config = repo.join(".code-generation-config");
+    let manifest = config.join("product/product.toml");
+    write_file(
+        &config.join("stack/_cross_target/folder-structures/repo.toml"),
+        "[targets.rust-sdk]\nstatus='active'\n[targets.rust-backend]\nstatus='active'\n",
+    );
+    write_file(
+        &config.join("product/features/feature-scope.toml"),
+        "[phases]\nphase_1=['LF-02']\n[[features]]\nid='LF-02'\nname='Borrow'\nowners={rust_sdk='loans'}\n",
+    );
+    let valid = "[targets]\nactive=['rust-sdk']\n[[modules]]\nname='loans'\ntarget='rust-sdk'\nphase=1\nfeatures=['LF-02']\nlayers=['domain','application','presentation']\nexports = true\n";
+    let mut session = McpSession::spawn(|c| {
+        c.current_dir(repo);
+    });
+    for (product, blocked) in [
+        (valid.replace("exports = true", "exports = false"), true),
+        (valid.replace(",'presentation'", ""), true),
+        (valid.replace("true", "'true'"), true),
+        (valid.replace("true", "true # [fill]"), true),
+        (valid.replace("exports = true", ""), true),
+        (
+            valid
+                .replace(",'presentation'", "")
+                .replace("true", "false"),
+            false,
+        ),
+        (valid.to_string(), false),
+    ] {
+        write_file(&manifest, &product);
+        for (tool, key) in [
+            ("hachi_resolve_contract", "conflicts"),
+            ("hachi_finalize_product", "next_questions"),
+        ] {
+            let report =
+                tool_payload(&session.call(tool, json!({"target":"rust-sdk","feature":"LF-02"})));
+            assert_eq!(
+                has_issue(&report[key], "feature_scope"),
+                blocked,
+                "{product} {report}"
+            );
+        }
+        let workflow = verify_workflow(
+            &mut session,
+            repo,
+            json!({"workflow":"scaffold","scope":"target","target":"rust-sdk"}),
+            json!({"layout":"stub"}),
+        );
+        assert_eq!(
+            workflow["status"],
+            if blocked { "failed" } else { "complete" },
+            "{product} {workflow}"
+        );
+    }
+    session.finish();
+}
+
+#[test]
 fn invalid_module_answers_block_planning_and_verification() {
     let tmp = workflow_repo();
     let cfg = tmp.path().join(".code-generation-config");

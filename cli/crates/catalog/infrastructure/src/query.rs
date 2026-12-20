@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 
-use shared_architecture_domain::layers::valid_module;
+use shared_architecture_domain::layers::{valid_module, validate_exports};
 use shared_serialization_infrastructure::serde::Serialize;
 
 use shared_kernel_domain::error::{HachiError, Result};
@@ -155,12 +155,24 @@ pub struct ModuleSummary {
     #[serde(skip)]
     pub(crate) invalid_layers: bool,
     #[serde(skip)]
+    pub(crate) invalid_exports: bool,
+    #[serde(skip)]
     pub(crate) pending_identity: bool,
     pub layers: Vec<String>,
     pub exports: Option<bool>,
     pub features: Vec<String>,
     /// Stack role names the row fills (`permission-module`, `device-module`, `surface-module`).
     pub roles: Vec<String>,
+}
+
+impl ModuleSummary {
+    pub(crate) fn confirmed(&self) -> bool {
+        !self.pending_identity
+            && !self.invalid_phase
+            && !self.invalid_features
+            && !self.invalid_layers
+            && !self.invalid_exports
+    }
 }
 
 /// Optional identity summary from `config/project.toml`.
@@ -1127,6 +1139,11 @@ fn load_scope_from(
                             || !valid_module(&target, &name, &seen)
                     })
                 });
+            let layers = charged_strings(tbl, "layers", budget)?;
+            let exports = tbl.get("exports").map(toml::Value::as_bool);
+            let invalid_exports = row.get("exports").is_some_and(|v| marked(v, &text))
+                || validate_exports(&target, layers.iter().any(|l| l == "presentation"), exports)
+                    .is_err();
             let module = ModuleSummary {
                 pending_identity: unanswered_value(&name)
                     || dir::component_problem(&name).is_some()
@@ -1154,8 +1171,9 @@ fn load_scope_from(
                         })
                     }),
                 invalid_layers,
-                layers: charged_strings(tbl, "layers", budget)?,
-                exports: tbl.get("exports").and_then(|v| v.as_bool()),
+                invalid_exports,
+                layers,
+                exports: exports.flatten(),
                 features: charged_strings(tbl, "features", budget)?,
                 roles: charged_strings(tbl, "roles", budget)?,
             };

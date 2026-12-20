@@ -231,10 +231,7 @@ impl<'a> FeatureScope<'a> {
     }
 
     pub(super) fn module_eligible(&self, m: &ModuleSummary) -> bool {
-        !m.pending_identity
-            && !m.invalid_phase
-            && !m.invalid_features
-            && !m.invalid_layers
+        m.confirmed()
             && matches!(m.phase.as_str(), "" | "1")
             && !(m.target == "rust-backend" && self.deferred_backend.contains(m.name.as_str()))
             && m.features.iter().all(|f| self.eligible(f))
@@ -315,6 +312,18 @@ impl Compiler {
                     "Supply valid module layers for {} (received {:?})",
                     m.name, m.layers
                 ),
+            );
+        }
+        for m in modules.iter().filter(|m| m.invalid_exports) {
+            let requirement = if m.target == "rust-sdk" {
+                "set exports to true if the module has a presentation layer and false otherwise"
+            } else {
+                "supply a boolean for exports"
+            };
+            self.plan.issue(
+                "feature_scope",
+                PRODUCT,
+                &format!("For {} on {}, {requirement}", m.name, m.target),
             );
         }
         for m in modules.iter().filter(|m| m.pending_identity) {

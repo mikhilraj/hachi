@@ -8,7 +8,7 @@ use configuration_domain::{
     report::Report,
     targets::{ARBITER, FEATURES, MANIFEST},
 };
-use shared_architecture_domain::layers::GRAPHICS_OWNERS;
+use shared_architecture_domain::layers::{ExportProblem, GRAPHICS_OWNERS, validate_exports};
 use shared_serialization_infrastructure::toml_edit::Item;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -121,15 +121,17 @@ fn layers(
             fail.push(format!("{label}: layer {} is not a string", layer.repr()));
         }
     }
-    let exports = row.field("exports");
-    if target == Some("rust-sdk") || !exports.is_none() {
-        if let Some(value) = exports.as_bool() {
-            if target == Some("rust-sdk") && value != names.contains(&"presentation") {
-                fail.push(format!("{label}: rust-sdk exports={} must match presence of 'presentation' in layers {description} (S-65)",exports.repr()));
-            }
-        } else {
-            fail.push(format!("{label}: exports must be a boolean"));
-        }
+    match validate_exports(
+        target.unwrap_or_default(),
+        names.contains(&"presentation"),
+        row.get("exports").map(Item::as_bool),
+    ) {
+        Ok(()) => {}
+        Err(ExportProblem::NotBoolean) => fail.push(format!("{label}: exports must be a boolean")),
+        Err(ExportProblem::PresentationMismatch) => fail.push(format!(
+            "{label}: rust-sdk exports={} must match presence of 'presentation' in layers {description} (S-65)",
+            row.field("exports").repr()
+        )),
     }
     if let Some(t) = target {
         module_layers(fail, t, name, &names, label, &description);

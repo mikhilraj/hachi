@@ -64,10 +64,7 @@ impl ArchGraph {
         for row in &self.scope.modules {
             if target.is_none_or(|t| t == row.target) {
                 report.modules_ok &= modules.insert((row.target.as_str(), row.name.as_str()))
-                    && !row.pending_identity
-                    && !row.invalid_phase
-                    && !row.invalid_features
-                    && !row.invalid_layers
+                    && row.confirmed()
                     && self.valid_membership(row);
             }
         }

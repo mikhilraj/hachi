@@ -234,6 +234,9 @@ fn fixture() -> TempDir {
             product.push_str(&format!(
                 "[[modules]]\nname='{module}'\ntarget='{target}'\nlayers={layers}\n"
             ));
+            if target == "rust-sdk" {
+                product.push_str("exports=false\n");
+            }
         }
         write_file(&repo.join(path), source(path).1);
     }

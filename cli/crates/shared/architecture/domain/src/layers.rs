@@ -183,9 +183,47 @@ pub fn valid_module(target: &str, owner: &str, layers: &BTreeSet<&str>) -> bool 
             }))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExportProblem {
+    NotBoolean,
+    PresentationMismatch,
+}
+
+/// In a Rust SDK module, the presentation crate is the export surface.
+/// Other targets need a boolean only if the product supplies the field.
+pub fn validate_exports(
+    target: &str,
+    presentation: bool,
+    field: Option<Option<bool>>,
+) -> Result<(), ExportProblem> {
+    match (target, field) {
+        ("rust-sdk", Some(Some(value))) if value != presentation => {
+            Err(ExportProblem::PresentationMismatch)
+        }
+        ("rust-sdk", None) | (_, Some(None)) => Err(ExportProblem::NotBoolean),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_rust_sdk_requires_an_explicit_export_decision() {
+        for &(target, _) in PROFILES {
+            for presentation in [false, true] {
+                let check = |value| validate_exports(target, presentation, value);
+                assert_eq!(check(None).is_err(), target == "rust-sdk");
+                assert_eq!(check(Some(None)), Err(ExportProblem::NotBoolean));
+                assert_eq!(check(Some(Some(presentation))), Ok(()));
+                assert_eq!(
+                    check(Some(Some(!presentation))).is_err(),
+                    target == "rust-sdk"
+                );
+            }
+        }
+    }
 
     #[test]
     fn inward_edges_do_not_skip_the_application() {
