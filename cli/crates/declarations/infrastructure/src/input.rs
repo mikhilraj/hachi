@@ -247,6 +247,22 @@ fn extract(
 
 /// Resolve declarations in the stack and its worked example, independent of the consumer.
 pub fn scan(input: &Input<'_>, show_accepted: bool) -> Report {
+    prepare(input).check(show_accepted)
+}
+
+/// The extracted snippets and declaration sources own all their data. Callers
+/// can release the stack inventory and TOML trees before semantic analysis.
+pub struct Prepared(Corpus);
+
+impl Prepared {
+    pub fn check(self, show_accepted: bool) -> Report {
+        let Self(mut corpus) = self;
+        crate::python::parse(&mut corpus);
+        declarations_application::check(corpus, show_accepted)
+    }
+}
+
+pub fn prepare(input: &Input<'_>) -> Prepared {
     static CONTRACT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\b[A-Z][A-Za-z0-9]{2,}\b").unwrap());
     let mut corpus = Corpus {
@@ -311,6 +327,5 @@ pub fn scan(input: &Input<'_>, show_accepted: bool) -> Report {
             &mut corpus,
         );
     }
-    crate::python::parse(&mut corpus);
-    declarations_application::check(corpus, show_accepted)
+    Prepared(corpus)
 }

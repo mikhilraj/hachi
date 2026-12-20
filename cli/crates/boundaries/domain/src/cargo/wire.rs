@@ -17,8 +17,15 @@ pub(super) fn violation(
     if workspace != "backend"
         && (name == "shared-api-presentation" || dst == "contracts/crates/shared/api/presentation")
     {
+        let rule = match workspace {
+            "sdk" => "S-66; use shared-api-infrastructure in shared-gateway-infrastructure only",
+            "runtime" => {
+                "S-70; use shared-api-infrastructure in shared-gateway-infrastructure only"
+            }
+            _ => "S-72",
+        };
         return Some(format!(
-            "{workspace} manifest references shared-api-presentation (via '{key}') (forbidden everywhere in {workspace}/) ([forbidden_edges] wire_crate_importers)"
+            "{workspace} manifest references shared-api-presentation (via '{key}') (forbidden everywhere in {workspace}/ under {rule}) ([forbidden_edges] wire_crate_importers)"
         ));
     }
     if dep.kind == Kind::Workspace {
@@ -49,8 +56,9 @@ pub(super) fn violation(
                 | "wasm/crates/shared/contracts/infrastructure"
         )
     {
+        let article = if workspace == "sdk" { "an" } else { "a" };
         return Some(format!(
-            "a {workspace} crate other than {owner} depends on shared-api-infrastructure (via '{key}') ([forbidden_edges] wire_crate_importers)"
+            "{article} {workspace} crate other than {owner} depends on shared-api-infrastructure (via '{key}') ([forbidden_edges] wire_crate_importers)"
         ));
     }
     None

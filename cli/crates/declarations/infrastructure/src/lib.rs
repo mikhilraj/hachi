@@ -6,5 +6,5 @@ mod markers;
 mod snippets;
 
 pub use declarations_domain::model::Report;
-pub use input::{Input, scan};
+pub use input::{Input, Prepared, prepare, scan};
 mod python;

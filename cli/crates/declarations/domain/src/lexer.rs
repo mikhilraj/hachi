@@ -15,7 +15,7 @@ struct Token<'a> {
 pub struct Tokens<'a> {
     pub source: &'a Snippet,
     pub lang: Language,
-    items: Vec<Token<'a>>,
+    items: Box<[Token<'a>]>,
 }
 
 impl Index<usize> for Tokens<'_> {
@@ -443,7 +443,7 @@ impl<'a> Tokens<'a> {
         Self {
             source,
             lang,
-            items,
+            items: items.into_boxed_slice(),
         }
     }
     pub fn is_empty(&self) -> bool {

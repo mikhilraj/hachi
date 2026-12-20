@@ -73,7 +73,7 @@ fn dispatch(file: &str, stack: &Path, args: &[OsString]) -> Result<u8> {
                 Ok(0)
             } else {
                 for message in &issues {
-                    eprintln!("{message}");
+                    println!("{message}");
                 }
                 eprintln!(
                     "check_module_files: {} violation(s); a module file only names its children (L-148)",

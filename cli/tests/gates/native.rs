@@ -71,10 +71,16 @@ fn current_pins_need_only_git_and_keep_mcp_failures() {
     let issue = call("module-files");
     assert_eq!(issue["exit_code"], 1, "{issue}");
     assert!(
-        issue["stderr"]
+        issue["stdout"]
             .as_str()
             .unwrap()
             .contains("sdk/src/mod.rs:1")
+    );
+    assert!(
+        issue["stderr"]
+            .as_str()
+            .unwrap()
+            .starts_with("check_module_files: 1 violation(s)")
     );
     write_file(
         &app.join("ts-sdk/package.json"),
@@ -102,6 +108,34 @@ fn current_pins_need_only_git_and_keep_mcp_failures() {
         "{external}"
     );
     session.finish();
+}
+
+#[test]
+fn non_utf8_gradle_comments_do_not_hide_dependencies_or_abort_the_gate() {
+    let (_tmp, app, bin) = fixture();
+    let path = app.join("android/app/build.gradle.kts");
+    write_file(&path, "");
+    fs::write(
+        &path,
+        b"// caf\xe9\ndependencies { implementation(project(\":sdk:runtime\")) }\n",
+    )
+    .unwrap();
+    run_git(&app, &["add", "android"]);
+    let run = || {
+        let mut cmd = hachi_cmd(&app);
+        configure(&mut cmd, &bin);
+        cmd.arg("boundaries").output().unwrap()
+    };
+    let valid = run();
+    assert!(valid.status.success(), "{valid:?}");
+    fs::write(
+        &path,
+        b"// caf\xe9\ndependencies { implementation(project(\":sdk:orders:domain\")) }\n",
+    )
+    .unwrap();
+    let invalid = run();
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(String::from_utf8_lossy(&invalid.stdout).contains(":sdk:orders:domain"));
 }
 
 #[test]

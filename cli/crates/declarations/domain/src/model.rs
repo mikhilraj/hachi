@@ -38,9 +38,10 @@ pub struct Snippet {
     pub language: Language,
     pub file: String,
     pub line: usize,
-    pub text: String,
+    /// Keep only the completed text and line map, without builder capacity.
+    pub text: Box<str>,
     /// Byte positions where the physical TOML line changes, including line folds.
-    pub lines: Vec<(usize, usize)>,
+    pub lines: Box<[(usize, usize)]>,
     pub excerpt: bool,
     pub body: bool,
     pub module: bool,

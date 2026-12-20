@@ -1,6 +1,6 @@
 //! Exercise public reports from immutable, in-memory stack snapshots. No interpreter,
 //! repository checkout or generated product is needed for these fixtures.
-use declarations_infrastructure::{Input, Report, scan};
+use declarations_infrastructure::{Input, Report, prepare, scan};
 use shared_serialization_infrastructure::toml_edit::ImDocument;
 use std::collections::BTreeMap;
 
@@ -280,5 +280,40 @@ fn malformed_documents_return_diagnostics() {
             .failures
             .iter()
             .any(|s| s.contains("does not parse as TOML"))
+    );
+}
+
+#[test]
+fn prepared_scan_outlives_the_source_documents() {
+    let ready = {
+        let registry = "_cross_target/folder-structures/repo.toml";
+        let path = "source/code-structures/python/sample.toml";
+        let example = format!(
+            "example = '''\n{}value: 'Missing'\n'''",
+            "# 🦀\n".repeat(1024)
+        );
+        let files = BTreeMap::from([
+            (
+                registry,
+                "[targets.source]\nstatus='active'\nlanguages=['python']",
+            ),
+            (ALLOW, ""),
+            (path, example.as_str()),
+        ]);
+        let doc = ImDocument::parse(example.clone()).unwrap();
+        let registry_doc = ImDocument::parse(files[registry].to_string()).unwrap();
+        let allow = ImDocument::parse(String::new()).unwrap();
+        prepare(&Input {
+            files,
+            toml: BTreeMap::from([(registry, &registry_doc), (path, &doc), (ALLOW, &allow)]),
+            targets: &["source".into()],
+        })
+    };
+    let report = ready.check(false);
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert!(
+        report.failures[0].contains(":1026: K1 undeclared type `Missing`"),
+        "{:?}",
+        report.failures
     );
 }

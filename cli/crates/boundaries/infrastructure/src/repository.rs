@@ -71,7 +71,11 @@ fn source(file: File, path: &str) -> Result<String> {
     let bytes = read_bytes(file, path)?;
     match String::from_utf8(bytes) {
         Ok(text) => Ok(text),
-        Err(e) if crate::native::is_input(path) || path.ends_with(".swift") => {
+        Err(e)
+            if crate::native::is_input(path)
+                || crate::gradle::is_input(path)
+                || path.ends_with(".swift") =>
+        {
             Ok(String::from_utf8_lossy(e.as_bytes()).into_owned())
         }
         Err(_) => Err(HachiError::GateScope(format!(
