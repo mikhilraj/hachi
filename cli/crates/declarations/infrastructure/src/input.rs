@@ -9,6 +9,13 @@ use declarations_domain::rules::{LANGS, pascal};
 
 use crate::{data, snippets};
 
+use declarations_domain::lexer::IdentifierRules;
+use shared_syntax_infrastructure::unicode_ident;
+pub(super) const IDENTIFIERS: IdentifierRules = IdentifierRules {
+    start: unicode_ident::is_xid_start,
+    continuation: unicode_ident::is_xid_continue,
+};
+
 const REGISTRY: &str = "_cross_target/folder-structures/repo.toml";
 const ALLOW: &str = "scripts/declarations_allow.toml";
 const RULES: &str = "_cross_target/design-rules/";
@@ -258,7 +265,7 @@ impl Prepared {
     pub fn check(self, show_accepted: bool) -> Report {
         let Self(mut corpus) = self;
         crate::python::parse(&mut corpus);
-        declarations_application::check(corpus, show_accepted)
+        declarations_application::check(corpus, show_accepted, IDENTIFIERS)
     }
 }
 
@@ -328,4 +335,19 @@ pub fn prepare(input: &Input<'_>) -> Prepared {
         );
     }
     Prepared(corpus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn structured_properties_and_metadata_are_not_methods() {
+        let doc=ImDocument::parse("[metadata]\nname='unrelated'\n[properties.size]\nname='size'\n[[methods.common]]\nname='read'".to_owned()).unwrap();
+        let mut corpus = Corpus::default();
+        structured("reader.toml", doc.as_item(), &mut corpus);
+        assert_eq!(
+            corpus.structured["reader.toml"],
+            [("size".into(), "property"), ("read".into(), "method")].into()
+        );
+    }
 }

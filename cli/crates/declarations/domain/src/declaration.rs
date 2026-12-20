@@ -447,6 +447,7 @@ pub fn declarations(t: &Tokens<'_>) -> Vec<Declaration> {
             continue;
         }
         if t.lang == "cpp"
+            && identifier(&t[j + 1])
             && (&t[j] == "class"
                 || t[j].ends_with("_API")
                 || t[j].ends_with("_EXPORT")
@@ -458,7 +459,10 @@ pub fn declarations(t: &Tokens<'_>) -> Vec<Declaration> {
         if kind == "fun" {
             (j, receiver) = callable(t, i);
         }
-        if !upper(&t[j]) && receiver == 0 {
+        if !upper(&t[j])
+            && receiver == 0
+            && !(t.lang == "kotlin" && t.source.text[t.pos(j)..].starts_with('`'))
+        {
             continue;
         }
         if t[j].contains("Placeholder") && t.lang != "kotlin" {

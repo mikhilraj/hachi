@@ -12,7 +12,14 @@ struct Token<'a> {
     parent: usize,
 }
 
+/// Unicode character properties supplied by the syntax adapter.
+#[derive(Clone, Copy)]
+pub struct IdentifierRules {
+    pub start: fn(char) -> bool,
+    pub continuation: fn(char) -> bool,
+}
 pub struct Tokens<'a> {
+    unicode: IdentifierRules,
     pub source: &'a Snippet,
     pub lang: Language,
     items: Box<[Token<'a>]>,
@@ -144,7 +151,7 @@ fn literal(text: &str, lang: &str) -> Option<(usize, bool)> {
     let (end, more) = skip_quote(
         &text[width..],
         &text[..width],
-        !(triple && lang == "kotlin"),
+        !(triple && matches!(lang, "kotlin" | "goose")),
         interpolation,
     );
     Some((end + width, more))
@@ -171,11 +178,20 @@ fn skip_block(text: &str, nested: bool) -> usize {
     text.len()
 }
 
-fn regexp(text: &str) -> usize {
+// At a statement boundary a slash can start a literal even after a type,
+// a closing brace or a parenthesized control header. At a value boundary
+// the same spelling denotes division. Never let a candidate span a line.
+fn regexp(text: &str, tokens: &[Token<'_>], line: usize) -> usize {
+    // A JSX self-closing tag followed by a closing tag can otherwise
+    // look like one regular expression spanning both tags.
+    if text.starts_with("/>") && tokens.last().is_some_and(|t| t.word == "}") {
+        return 1;
+    }
     let mut escaped = false;
     let mut class = false;
+    let mut depth = 0usize;
     for (i, c) in text.bytes().enumerate().skip(1) {
-        if c == b'\n' {
+        if matches!(c, b'\n' | b'\r') {
             break;
         }
         if escaped {
@@ -186,15 +202,109 @@ fn regexp(text: &str) -> usize {
             b'\\' => escaped = true,
             b'[' => class = true,
             b']' => class = false,
-            b'/' if !class => return i + 1,
+            b'(' if !class => depth += 1,
+            b')' if !class => {
+                if depth == 0 {
+                    return 1;
+                }
+                depth -= 1;
+            }
+            b'/' if !class => {
+                let end = i
+                    + 1
+                    + text[i + 1..]
+                        .bytes()
+                        .take_while(u8::is_ascii_alphabetic)
+                        .count();
+                if depth == 0 && operand(tokens, line, &text[1..i], &text[end..]) {
+                    return end;
+                }
+                break;
+            }
             _ => {}
         }
     }
     1
 }
 
+fn operand(tokens: &[Token<'_>], line: usize, body: &str, after: &str) -> bool {
+    let last = tokens.last().unwrap();
+    let prev = tokens[tokens.len().saturating_sub(2)].word;
+    let at = |i: usize| tokens[i.saturating_sub(1)].word;
+    match last.word {
+        "" | "=" | "(" | "," | ":" | "[" | "!" | "{" | "=>" | "|" | "&" | ";" | "+" | "-" | "*"
+        | "%" | "^" | "~" | "?" => return true,
+        "return" | "case" | "throw" | "delete" | "typeof" | "instanceof" | "new" | "else"
+        | "do" | "in"
+            if !matches!(prev, "." | "#") =>
+        {
+            return true;
+        }
+        ")" if matches!(
+            at(last.pair),
+            "if" | "while" | "for" | "with" | "catch" | "switch" | "await"
+        ) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    // Reject a division continuing through another expression or a quote
+    // in a subsequent statement. An adjacent operand cannot follow a literal.
+    if body.trim_start().starts_with(|c: char| c.is_ascii_digit())
+        && body.contains([';', '?', '=', '"', '\''])
+        || after
+            .trim_start()
+            .starts_with(|c: char| c.is_ascii_digit() || c.is_alphabetic())
+    {
+        return false;
+    }
+    match last.word {
+        "await" | "yield" | "void" | "of" => {
+            !matches!(prev, "." | "#")
+                && (tokens[tokens.len().saturating_sub(2)].line < last.line
+                    || !matches!(
+                        prev,
+                        "as" | "satisfies" | "is" | "asserts" | "keyof" | "typeof"
+                    ))
+        }
+        ">" => {
+            last.pair == 0
+                || matches!(at(last.pair), "=" | "(" | "," | ";" | "return")
+                || after.starts_with('.')
+        }
+        "}" => {
+            line > last.line
+                && (at(last.pair) == ":"
+                    || tokens[last.pair].line > tokens[last.pair.saturating_sub(1)].line
+                    || tokens[..last.pair]
+                        .iter()
+                        .rev()
+                        .take_while(|t| t.line == tokens[last.pair].line && t.word != ";")
+                        .any(|t| t.word == "type"))
+                || !matches!(
+                    at(last.pair),
+                    "=" | "return" | "(" | "," | "=>" | "+" | "-" | "!" | "void"
+                ) && !tokens[..last.pair]
+                    .iter()
+                    .rev()
+                    .take_while(|t| !matches!(t.word, ";" | "{" | "}"))
+                    .any(|t| t.word == "=")
+        }
+        _ => line > last.line,
+    }
+}
+
 impl<'a> Tokens<'a> {
-    pub fn new(source: &'a Snippet) -> Self {
+    pub fn identifier(&self, i: usize) -> bool {
+        self[i].starts_with(|c: char| {
+            c == '_'
+                || c == '$'
+                || (self.unicode.start)(c)
+                || self.lang == "typescript" && matches!(c, '\u{309b}' | '\u{309c}')
+        })
+    }
+    pub fn new(source: &'a Snippet, unicode: IdentifierRules) -> Self {
         let lang = source.language;
         let text = &source.text;
         let mut items = vec![Token::default()];
@@ -300,21 +410,16 @@ impl<'a> Tokens<'a> {
                 continue;
             } else if lang == "typescript"
                 && b == b'/'
-                && matches!(
-                    items[i - 1].word,
-                    "" | "=" | "(" | "," | ":" | "return" | "[" | "!" | "{" | "=>" | "|" | "&"
-                )
+                && let len = regexp(tail, &items, line)
+                && len > 1
             {
-                let len = regexp(tail);
-                if len > 1 {
-                    items.push(Token {
-                        word: &tail[..len],
-                        at,
-                        line,
-                        parent,
-                        pair: 0,
-                    });
-                }
+                items.push(Token {
+                    word: &tail[..len],
+                    at,
+                    line,
+                    parent,
+                    pair: 0,
+                });
                 at += len;
                 continue;
             } else if lang == "typescript"
@@ -329,7 +434,12 @@ impl<'a> Tokens<'a> {
             {
                 let n = tail
                     .find(|c: char| {
-                        !(c.is_alphanumeric() || c == '_' || lang == "typescript" && c == '$')
+                        !((unicode.continuation)(c)
+                            || lang == "typescript"
+                                && matches!(
+                                    c,
+                                    '$' | '\u{200c}' | '\u{200d}' | '\u{309b}' | '\u{309c}'
+                                ))
                     })
                     .unwrap_or(tail.len());
                 let n = if lang == "typescript"
@@ -443,6 +553,7 @@ impl<'a> Tokens<'a> {
         Self {
             source,
             lang,
+            unicode,
             items: items.into_boxed_slice(),
         }
     }

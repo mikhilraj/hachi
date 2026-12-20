@@ -50,7 +50,7 @@ pub fn skip_call(t: &Tokens<'_>, i: usize) -> bool {
 
 pub fn dotted(t: &Tokens<'_>, i: usize) -> usize {
     let j = i + 1 + usize::from(&t[i + 1] == "?");
-    if &t[j] == "." && identifier(&t[j + 1]) {
+    if &t[j] == "." && t.identifier(j + 1) {
         j + 1
     } else {
         0
@@ -60,6 +60,7 @@ pub fn dotted(t: &Tokens<'_>, i: usize) -> usize {
 fn parameter_extent(t: &Tokens<'_>, i: usize) -> usize {
     for j in t.top(t.after(i), t.len()) {
         match &t[j] {
+            "{" if t.lang == "typescript" && &t[j - 1] == ":" && &t[t.after(j)] == "{" => continue,
             "{" => return t.pair(j).max(j),
             ";" | "}" => return j,
             _ if t.lang != "cpp"
@@ -157,7 +158,10 @@ fn generics(t: &Tokens<'_>, uses: &mut Uses) -> Vec<usize> {
                     .find(|&j| {
                         matches!(&t[j], ";" | ")" | "]" | ",")
                             || t.line(j) > t.line(j - 1)
-                                && matches!(&t[j], "let" | "const" | "class" | "var")
+                                && matches!(
+                                    &t[j],
+                                    "let" | "const" | "class" | "var" | "!" | "++" | "--"
+                                )
                             || prefix == "extends" && &t[j] == "?"
                     })
                     .unwrap_or(t.len());
@@ -169,7 +173,10 @@ fn generics(t: &Tokens<'_>, uses: &mut Uses) -> Vec<usize> {
                         matches!(&t[j], ")" | "]" | "," | ";")
                             || &t[j] == ">" && t.pair(j) > 0 && t.pair(j) < i
                             || t.line(j) > t.line(j - 1)
-                                && matches!(&t[j], "let" | "const" | "class" | "var")
+                                && matches!(
+                                    &t[j],
+                                    "let" | "const" | "class" | "var" | "!" | "++" | "--"
+                                )
                     })
                     .unwrap_or(limit);
             }
@@ -294,7 +301,10 @@ impl Uses {
         exported: bool,
     ) {
         self.aliases.insert(alias);
-        if upper(&t[i]) && upper(&t[alias]) {
+        if (upper(&t[i]) || t.lang == "kotlin" && t.source.text[t.pos(i)..].starts_with('`'))
+            && (upper(&t[alias])
+                || t.lang == "kotlin" && t.source.text[t.pos(alias)..].starts_with('`'))
+        {
             decls.push(Declaration {
                 name: t[alias].into(),
                 kind: "typealias",

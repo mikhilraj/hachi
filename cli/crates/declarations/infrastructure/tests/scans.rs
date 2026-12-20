@@ -362,3 +362,161 @@ fn python_collection_lengths_do_not_expand_large_sequences() {
         report.failures
     );
 }
+
+// Source attribution and cross-file cases from DeclarationLexerTests and
+// DeclarationVisibilityTests in scripts/tests/test_declaration_lexer.py.
+#[test]
+fn check_19_accepts_ecmascript_numeric_globals() {
+    const REGISTRY: &str = "_cross_target/folder-structures/repo.toml";
+    let registry = include_str!("../../../../../_cross_target/folder-structures/repo.toml");
+    let doc = ImDocument::parse(registry.to_owned()).unwrap();
+    let active = doc["targets"]
+        .as_table()
+        .unwrap()
+        .iter()
+        .filter_map(|(name, row)| (row["status"].as_str() == Some("active")).then_some(name))
+        .collect::<Vec<_>>();
+    let report = inspect(
+        "typescript",
+        &active,
+        &[
+            (REGISTRY, registry),
+            (
+                ALLOW,
+                include_str!("../../../../../scripts/declarations_allow.toml"),
+            ),
+            (
+                "react-web/code-structures/typescript/globals.toml",
+                "body = 'let x = Infinity; let y = NaN;'",
+            ),
+        ],
+    );
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    for name in ["Infinity", "NaN"] {
+        assert!(report.notes.contains(&format!("source: react-web {name}/typescript <- allow language.typescript.typescript-stdlib (1 uses)")),"{:?}",report.notes);
+    }
+}
+
+#[test]
+fn rust_use_aliases_preserve_uniffi_declaration_sources() {
+    let report = inspect(
+        "rust",
+        &["rust-sdk", "kotlin-sdk"],
+        &[
+            (
+                "_cross_target/folder-structures/repo.toml",
+                "[targets.rust-sdk]\nstatus='active'\nlanguages=['rust']\n[targets.kotlin-sdk]\nstatus='active'\nlanguages=['kotlin']",
+            ),
+            (EDGES, "[dependency_flow.edges]\nkotlin-sdk=['rust-sdk']"),
+            (
+                "rust-sdk/code-structures/rust/presentation/cabi.toml",
+                "body = '''\nstruct InternalError;\nuse crate::InternalError as BeforeError;\n'''",
+            ),
+            (
+                "rust-sdk/code-structures/rust/presentation/errors.toml",
+                "body = '''\npub enum BeforeError { Closed }\npub enum AfterError { Busy }\npub use crate::InternalError as AliasOnlyError;\n'''",
+            ),
+            (
+                "rust-sdk/code-structures/rust/presentation/helpers.toml",
+                "body = 'use crate::InternalError as AfterError;'",
+            ),
+            (
+                "kotlin-sdk/code-structures/kotlin/api.toml",
+                "body = '''\nval a: BeforeException = TODO()\nval b: AfterException = TODO()\nval c: AliasOnlyException = TODO()\n'''",
+            ),
+        ],
+    );
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert!(report.failures[0].contains("K1 undeclared type `AliasOnlyException`"));
+    for name in ["BeforeException", "AfterException"] {
+        assert!(report.notes.iter().any(|n|n.starts_with(&format!("source: kotlin-sdk {name}/kotlin <- template rust-sdk/code-structures/rust/presentation/errors.toml:"))),"{:?}",report.notes);
+    }
+}
+
+fn python_generic(setup: &str, base: &str) {
+    for key in ["Code", "\"Code\""] {
+        let provider =
+            format!("example = '''\n{setup}\nclass Code: pass\nRecord = {base}[{key}]\n'''");
+        let report = inspect(
+            "python",
+            &["source"],
+            &[
+                ("source/code-structures/python/example-0.toml", &provider),
+                (
+                    "source/code-structures/python/example-1.toml",
+                    "example = '''\nfrom schema import Record\ndef read(value: Record): pass\n'''",
+                ),
+            ],
+        );
+        assert!(
+            report.failures.is_empty(),
+            "{provider}: {:?}",
+            report.failures
+        );
+    }
+    let code = format!("{setup}\n{base}[Missing]\nclass Missing: pass\n{base}[Missing]");
+    let report = example("python", &code);
+    assert_eq!(
+        report.failures,
+        [format!(
+            "source/code-structures/python/sample.toml:{}: K1 undeclared type `Missing` (type)",
+            setup.lines().count() + 2
+        )],
+        "{code}"
+    );
+}
+#[test]
+fn python_imported_member_writes_stay_with_their_origin() {
+    for parent in ["xml", "..xml", ".other"] {
+        python_generic(
+            &format!("from .xml import etree as a\nfrom {parent} import etree as b\na.Box = {{}}"),
+            "b.Box",
+        );
+    }
+}
+#[test]
+fn python_lowercase_standard_library_generics() {
+    for (module, name) in [
+        ("collections", "deque"),
+        ("collections", "defaultdict"),
+        ("weakref", "ref"),
+    ] {
+        python_generic(&format!("from {module} import {name}"), name);
+        python_generic(&format!("from {module} import {name} as seq"), "seq");
+        python_generic(&format!("import {module}"), &format!("{module}.{name}"));
+        python_generic(&format!("import {module} as lib"), &format!("lib.{name}"));
+    }
+}
+
+#[test]
+fn self_closing_jsx_does_not_hide_the_following_close_tag() {
+    let code = r#"function Page() {
+  const Heading = headingTag ?? "h1";
+  return (<section><Heading>{title ?? <Label {...props} />}</Heading></section>);
+}"#;
+    let report = example("typescript", code);
+    assert_eq!(
+        report.failures,
+        ["source/code-structures/typescript/sample.toml:4: K1 undeclared type `Label` (jsx)"]
+    );
+}
+
+#[test]
+fn uncertain_paths_preserve_references_without_installing_bindings() {
+    for code in [
+        "[Missing.make() for _ in values]",
+        "False and Missing.make()",
+        "Missing.make() if flag else pass_through()",
+        "[Missing.make() for _ in []]",
+    ] {
+        let report = example("python", code);
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|v| v.contains("K1 undeclared type `Missing` (receiver)")),
+            "{code}: {:?}",
+            report.failures
+        );
+    }
+}

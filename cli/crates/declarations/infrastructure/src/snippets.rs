@@ -323,9 +323,15 @@ fn normalize(sample: &Sample<'_>, lines: &mut [(usize, usize)]) -> (String, usiz
         if re!(r#"(?s)^\s*(?:(?:/\*.*?\*/|//[^\n]*)\s*)*from\s*["']"#)
             .is_match(&text[capture.end()..])
             && !text[capture.end()..].starts_with('.')
-            && before
-                .trim_end_matches(|c: char| c.is_whitespace())
-                .contains("import")
+            && before.rsplit_once("import").is_some_and(|(prefix, tail)| {
+                let line = prefix.rsplit('\n').next().unwrap_or_default();
+                !line.contains("//")
+                    && !line.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && re!(
+                        r"(?s)^\s*(?:type\b\s*)?(?:[\w$]+\s*,\s*)?(?:(?:/\*.*?\*/|//[^\n]*)\s*)*$"
+                    )
+                    .is_match(tail)
+            })
         {
             continue;
         }
@@ -481,6 +487,140 @@ pub(super) fn extract(
                 module,
                 body: key == "body",
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn check(text: &str, expected: &str, count: usize) {
+        let mut lines = text
+            .match_indices('\n')
+            .enumerate()
+            .map(|(line, (at, _))| (at + 1, line + 1))
+            .collect::<Vec<_>>();
+        let sample = Sample {
+            offset: 0,
+            text,
+            language: Some("typescript"),
+            fence: false,
+        };
+        assert_eq!(normalize(&sample, &mut lines), (expected.to_owned(), count));
+        let expected_lines = expected
+            .match_indices('\n')
+            .enumerate()
+            .map(|(line, (at, _))| (at + 1, line + 1))
+            .collect::<Vec<_>>();
+        assert_eq!(lines, expected_lines);
+    }
+
+    #[test]
+    fn typescript_commented_import_preserves_offsets_inside_fences() {
+        check(
+            r#"```ts
+import /* before
+ */ {MissingType} /* after */ from './{module}';
+// import {example} from './unused';
+```"#,
+            r#"```ts
+import /* before
+ */ {MissingType} /* after */ from './Placeholder';
+// import Placeholder from './unused';
+```"#,
+            2,
+        );
+    }
+    #[test]
+    fn fenced_imports_are_independent_of_markdown_prose() {
+        check(
+            r#"{title}
+```ts
+import {FirstType} from './{path}'; /*
+```
+Here's another:
+~~~ts
+import /* note */ {SecondType} from './lib';
+~~~"#,
+            r#"Placeholder
+```ts
+import {FirstType} from './Placeholder'; /*
+```
+Here's another:
+~~~ts
+import /* note */ {SecondType} from './lib';
+~~~"#,
+            2,
+        );
+    }
+    #[test]
+    fn typescript_binding_patterns_own_the_local_spelling() {
+        check(
+            r#"const {Project}Api = create(); const {Factory} = source;"#,
+            r#"const PlaceholderApi = create(); const {Factory} = source;"#,
+            1,
+        );
+    }
+
+    fn extract_source(language: &'static str, source: &str) -> Corpus {
+        let doc =
+            shared_serialization_infrastructure::toml_edit::ImDocument::parse(source.to_owned())
+                .unwrap();
+        let mut corpus = Corpus::default();
+        extract(
+            "app/code-structures/examples.toml",
+            source,
+            "app",
+            &[language],
+            doc.as_item(),
+            &mut corpus,
+        );
+        corpus
+    }
+    #[test]
+    fn typescript_single_line_import_keeps_only_real_placeholders() {
+        let corpus = extract_source(
+            "typescript",
+            r#"declaration = "import {MissingType} from './{module}';"
+"#,
+        );
+        assert_eq!(corpus.stats.placeholders, 1);
+        assert_eq!(corpus.snippets.len(), 1);
+        assert_eq!(
+            corpus.snippets[0].text.as_ref(),
+            "import {MissingType} from './Placeholder';"
+        );
+    }
+    #[test]
+    fn example_notes_keep_only_fenced_code() {
+        let corpus = extract_source(
+            "kotlin",
+            r#"[examples]
+notes = """
+The registry exposes its constants: `RegistryValues.SAMPLE` is generated.
+"""
+sample_file = """val x: `SampleType` = create()"""
+[examples.more]
+notes = """
+A note about the sample: `IgnoredType`.
+```kotlin
+val f: `FencedType` = create()
+```
+"""
+[examples.short]
+notes = "A note about a call: `IgnoredType`.create()"
+sample_file = "val s: `SingleLineType` = create()"
+"#,
+        );
+        let expected = [
+            ("SampleType", 5),
+            ("FencedType", 10),
+            ("SingleLineType", 15),
+        ];
+        assert_eq!(corpus.snippets.len(), expected.len());
+        for (snippet, (name, line)) in corpus.snippets.iter().zip(expected) {
+            let at = snippet.text.find(name).unwrap();
+            assert_eq!(snippet.line_at(at), line);
         }
     }
 }

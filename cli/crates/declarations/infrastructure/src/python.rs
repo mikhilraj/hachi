@@ -3,6 +3,7 @@
 mod collections;
 mod expressions;
 mod generators;
+mod parameters;
 mod statements;
 use declarations_domain::{
     model::{Corpus, Names, PythonFacts, Snippet, Sources},
@@ -42,10 +43,12 @@ struct Scope {
     globals: Names,
     nonlocal: Names,
     class: bool,
+    annotation: bool,
     comprehension: bool,
 }
 
 struct Function<'a> {
+    first_write: usize,
     args: &'a ast::Arguments,
     body: &'a [Stmt],
     params: &'a [ast::TypeParam],
@@ -64,7 +67,9 @@ struct Effects {
 }
 
 struct Visitor<'a> {
+    observing: bool,
     effects: Vec<Effects>,
+    writes: Vec<(String, Option<Origin>)>,
     generator_depth: usize,
     facts: PythonFacts,
     snippet: &'a Snippet,
@@ -77,6 +82,7 @@ struct Visitor<'a> {
     collections: Vec<collections::Collection>,
     generators: Vec<Option<generators::Generator<'a>>>,
     remaining: usize,
+    bounds: Vec<(usize, &'a Expr, Names)>,
     pending: Vec<(usize, &'a Expr, &'static str)>,
     active: BTreeSet<usize>,
     visited: BTreeSet<usize>,
@@ -126,7 +132,7 @@ fn builtin_type(name: &str) -> bool {
     builtin_generic(name)
         || matches!(
             name,
-            "int" | "str" | "bytes" | "bool" | "float" | "complex" | "object"
+            "int" | "str" | "bytes" | "bytearray" | "bool" | "float" | "complex" | "object"
         )
 }
 fn typing_factory(name: &str) -> bool {
@@ -158,7 +164,10 @@ pub(super) fn parse(corpus: &mut Corpus) {
         .enumerate()
         .filter(|(_, s)| s.language == "python")
     {
-        if let Ok(tree) = suite(&s.file, &s.text) {
+        if let Some(tree) = suite(&s.file, &s.text)
+            .ok()
+            .or_else(|| parameters::defaults(s))
+        {
             if s.template() {
                 for stmt in &tree {
                     if let Stmt::ClassDef(class) = stmt {
@@ -195,9 +204,12 @@ pub(super) fn parse(corpus: &mut Corpus) {
             functions: Vec::new(),
             collections: Vec::new(),
             generators: Vec::new(),
+            observing: false,
             effects: Vec::new(),
+            writes: Vec::new(),
             generator_depth: 0,
             remaining: 16_384,
+            bounds: Vec::new(),
             pending: Vec::new(),
             active: BTreeSet::new(),
             visited: BTreeSet::new(),
@@ -231,7 +243,11 @@ impl<'a> Visitor<'a> {
     }
     fn resolve(&self, name: &str) -> (Option<&Origin>, bool) {
         for (i, s) in self.scopes.iter().enumerate().rev() {
-            if s.class && i + 1 < self.scopes.len() {
+            if s.class
+                && i + 1 < self.scopes.len()
+                && !self.scopes[i + 1].annotation
+                && !matches!(s.bindings.get(name), Some(Origin::Generic))
+            {
                 continue;
             }
             if s.globals.contains(name) {
@@ -267,7 +283,13 @@ impl<'a> Visitor<'a> {
         } else if i + 1 != self.scopes.len() {
             self.invalidate();
         }
-        self.scopes[i].bindings.insert(name.into(), origin);
+        let previous = self.scopes[i].bindings.insert(name.into(), origin);
+        if i == 0
+            && self.scopes.len() > 1
+            && self.scopes.last().is_some_and(|s| s.globals.contains(name))
+        {
+            self.writes.push((name.into(), previous));
+        }
     }
     fn declare(&mut self, name: &str, kind: &'static str) {
         if self.scopes.len() == 1
@@ -285,7 +307,14 @@ impl<'a> Visitor<'a> {
         if context == "import" {
             unbound = false
         } else if bound.is_some()
-            || matches!(context, "type" | "base" | "implicit") && builtin_exception(name)
+            || matches!(context, "type" | "base" | "implicit")
+                && builtin_exception(name)
+                && !self
+                    .scopes
+                    .iter()
+                    .skip(1)
+                    .rev()
+                    .any(|scope| scope.locals.contains(name) && !scope.globals.contains(name))
         {
             return;
         }

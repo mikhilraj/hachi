@@ -74,6 +74,53 @@ fn argument(t: &Tokens<'_>, i: usize) -> bool {
     t.prev(j, 1) == "function" || t.prev(j, 1) == "def" || &t[t.after(parent)] == "=>"
 }
 
+// Grouping and optional chaining can wrap either end of a member call.
+// Follow only the receiver expression. A neighbouring call in a sequence
+// or in an argument list is not a call through this name.
+fn receiver(t: &Tokens<'_>, i: usize) -> bool {
+    let mut open = t.parent(i);
+    let mut start = i;
+    let mut next = i + 1;
+    let mut member = false;
+    loop {
+        if &t[open] == "("
+            && open + 1 == start
+            && t.pair(open) > open
+            && (&t[next] == ")" && next == t.pair(open) || &t[next] == "as" && next < t.pair(open))
+        {
+            if identifier(&t[open - 1])
+                && !matches!(&t[open - 1], "return" | "throw" | "yield" | "await")
+            {
+                return false;
+            }
+            next = t.after(open);
+            start = open;
+            open = t.parent(open);
+            continue;
+        }
+        let optional = &t[next] == "?" && &t[next + 1] == ".";
+        if optional {
+            next += 2;
+        }
+        if member {
+            if &t[next] == "<" {
+                next = t.after(next);
+            }
+            return &t[next] == "(";
+        }
+        if &t[next] == "[" && t.pair(next) > next {
+            next = t.after(next);
+        } else if optional && t.identifier(next) {
+            next += 1;
+        } else if &t[next] == "." && t.identifier(next + 1) {
+            next += 2;
+        } else {
+            return false;
+        }
+        member = true;
+    }
+}
+
 impl Uses {
     fn annotation(&mut self, t: &Tokens<'_>, i: usize, ctx: &'static str) {
         let python = t.lang == "python";
@@ -82,7 +129,10 @@ impl Uses {
         while j < t.len() {
             let word = &t[j];
             if j > end {
-                if matches!(word, "=" | ";" | "}" | ")" | "]" | "," | ":" | "+" | "-") {
+                if matches!(
+                    word,
+                    "/" | "=" | ";" | "}" | ")" | "]" | "," | ":" | "+" | "-"
+                ) {
                     break;
                 }
                 if word == "{" && t.pair(j) > j {
@@ -299,12 +349,7 @@ impl Uses {
                     continue;
                 }
             }
-            if !python
-                && matches!(&t[i + 1], "[" | "?")
-                && t.top(i + 1, t.len())
-                    .take(5)
-                    .any(|j| &t[j] == "(" && &t[j - 1] == "]")
-            {
+            if !python && receiver(t, i) {
                 self.add(t, i, "receiver");
                 continue;
             }

@@ -1,6 +1,61 @@
 use super::collections::Collection;
 use super::*;
 
+// Fold literal truth values only. Unknown inputs are not evidence that a
+// guarded mutation runs. Never evaluate an expression from the snippet.
+pub(super) fn truth(expr: &Expr) -> Option<bool> {
+    let sequence = |items: &[Expr]| {
+        if items.is_empty() {
+            Some(false)
+        } else {
+            items
+                .iter()
+                .any(|v| !matches!(v, Expr::Starred(_)))
+                .then_some(true)
+        }
+    };
+    match expr {
+        Expr::Constant(c) => match &c.value {
+            Constant::Bool(v) => Some(*v),
+            Constant::None => Some(false),
+            Constant::Str(s) => Some(!s.is_empty()),
+            Constant::Bytes(s) => Some(!s.is_empty()),
+            Constant::Int(n) => Some(n.to_string() != "0"),
+            Constant::Float(v) => Some(*v != 0.0),
+            _ => None,
+        },
+        Expr::UnaryOp(n) if n.op == ast::UnaryOp::Not => truth(&n.operand).map(|v| !v),
+        Expr::List(n) => sequence(&n.elts),
+        Expr::Tuple(n) => sequence(&n.elts),
+        Expr::Set(n) => sequence(&n.elts),
+        Expr::Dict(n) if n.keys.is_empty() => Some(false),
+        Expr::Dict(n) => n.keys.iter().any(Option::is_some).then_some(true),
+        Expr::BoolOp(n) => {
+            let stop = n.op == ast::BoolOp::Or;
+            for v in &n.values {
+                if truth(v)? == stop {
+                    return Some(stop);
+                }
+            }
+            Some(!stop)
+        }
+        _ => None,
+    }
+}
+fn compare(left: &Expr, op: ast::CmpOp, right: &Expr) -> Option<bool> {
+    let a = collections::literal(left)?.parse::<i128>().ok()?;
+    let b = collections::literal(right)?.parse::<i128>().ok()?;
+    use ast::CmpOp::*;
+    match op {
+        Lt => Some(a < b),
+        LtE => Some(a <= b),
+        Gt => Some(a > b),
+        GtE => Some(a >= b),
+        Eq => Some(a == b),
+        NotEq => Some(a != b),
+        _ => None,
+    }
+}
 fn root(expr: &Expr) -> Option<&ast::ExprName> {
     match expr {
         Expr::Name(name) => Some(name),
@@ -240,6 +295,7 @@ impl Visitor<'_> {
                 return;
             }
             Expr::Attribute(attr) => {
+                self.expr(&attr.value, "");
                 if let Some(key) = self.key(attr) {
                     self.invalidate();
                     self.attributes.insert(key, value);
@@ -301,7 +357,8 @@ impl Visitor<'_> {
         let mut receiver = None;
         let function = if let Expr::Attribute(attr) = call.func.as_ref() {
             let owner = self.expr(&attr.value, "");
-            if attr.attr.as_str() == "__value__"
+            if !self.observing
+                && attr.attr.as_str() == "__value__"
                 && let Origin::Alias(index) = owner
             {
                 self.first_access(index);
@@ -325,7 +382,8 @@ impl Visitor<'_> {
             let item = self.expr(arg, ctx);
             if i == 0 {
                 first = item;
-            } else if i == 1
+            } else if !self.observing
+                && i == 1
                 && matches!(&function,Origin::Imported(path) if path=="builtins.list.extend")
             {
                 self.consume(&item, false);
@@ -341,6 +399,9 @@ impl Visitor<'_> {
                 .is_some_and(|name| matches!(name.as_str(), "bound" | "default" | "tp"));
             self.expr(&key.value, if annotation { "type" } else { "" });
         }
+        if self.observing {
+            return Origin::Unknown;
+        }
         if let Origin::Function(id) = function {
             return self.invoke(id);
         }
@@ -351,11 +412,17 @@ impl Visitor<'_> {
             && let Some(builtin) = path.strip_prefix("builtins.")
         {
             match builtin {
-                "list" | "sorted" | "set" | "tuple" | "frozenset" | "dict" => {
+                "bytes" | "bytearray" | "list" | "sorted" | "set" | "tuple" | "frozenset"
+                | "dict" => {
                     let n = if call.args.is_empty() {
                         0
                     } else {
                         self.consume(&first, false)
+                    };
+                    let n = if builtin == "dict" {
+                        n.max(call.keywords.iter().filter(|k| k.arg.is_some()).count())
+                    } else {
+                        n
                     };
                     return if matches!(builtin, "list" | "sorted") {
                         self.list(n)
@@ -394,27 +461,59 @@ impl Visitor<'_> {
         }
     }
     fn comprehension(&mut self, items: &[ast::Comprehension], values: &[&Expr]) -> usize {
+        // Python evaluates the leftmost iterable outside the implicit
+        // comprehension scope. Recheck a second iteration only when it is
+        // still guaranteed after the first pass mutates shared containers.
+        let first = self.expr(&items[0].iter, "");
         self.scopes.push(Scope {
             comprehension: true,
             ..Scope::default()
         });
+        let outer = self.observing;
         let mut count = 1usize;
-        for item in items {
-            let source = self.expr(&item.iter, "");
-            count = count.saturating_mul(self.consume(&source, false));
-            if count == 0 {
-                break;
+        let mut repeat = None;
+        for (i, item) in items.iter().enumerate() {
+            let source = if i == 0 {
+                first.clone()
+            } else {
+                self.expr(&item.iter, "")
+            };
+            let n = match source {
+                _ if self.observing => 0,
+                Origin::Value | Origin::Unknown | Origin::CallResult => 0,
+                _ => self.consume(&source, false),
+            };
+            count = count.saturating_mul(n);
+            self.observing |= count == 0 || item.is_async;
+            if n > 1 {
+                repeat = Some(source);
             }
             self.assign(&item.target, Origin::Value);
             for filter in &item.ifs {
                 self.expr(filter, "");
+                if truth(filter) != Some(true) {
+                    count = 0;
+                    self.observing = true;
+                }
             }
         }
-        if count != 0 {
+        for value in values {
+            self.expr(value, "");
+        }
+        if !self.observing
+            && count > 1
+            && self.remaining > 0
+            && repeat.is_some_and(|source| match source {
+                Origin::Collection(i) => self.collections[i].len > 1,
+                _ => true,
+            })
+        {
+            self.remaining -= 1;
             for value in values {
                 self.expr(value, "");
             }
         }
+        self.observing = outer;
         self.scopes.pop();
         count
     }
@@ -433,7 +532,8 @@ impl Visitor<'_> {
             }
             Expr::Attribute(n) => {
                 let receiver = self.expr(&n.value, ctx);
-                if n.attr.as_str() == "__value__"
+                if !self.observing
+                    && n.attr.as_str() == "__value__"
                     && let Origin::Alias(index) = receiver
                 {
                     self.first_access(index);
@@ -472,6 +572,13 @@ impl Visitor<'_> {
             }
             Expr::Call(call) => return self.arguments(call),
             Expr::Constant(c) => {
+                if ctx.is_empty() {
+                    match &c.value {
+                        Constant::Str(s) => return Origin::Count(s.chars().count()),
+                        Constant::Bytes(s) => return Origin::Count(s.len()),
+                        _ => (),
+                    }
+                }
                 if matches!(ctx, "type" | "base" | "return")
                     && self.quoted.is_none()
                     && let Constant::Str(text) = &c.value
@@ -512,18 +619,28 @@ impl Visitor<'_> {
                 }
             }
             Expr::BoolOp(n) => {
+                // Potential references remain visible, but only guaranteed
+                // branches can install bindings or mutate a live collection.
+                let outer = self.observing;
                 for value in &n.values {
                     self.expr(value, ctx);
+                    self.observing |= truth(value) != Some(n.op == ast::BoolOp::And);
                 }
+                self.observing = outer;
             }
             Expr::UnaryOp(n) => {
                 self.expr(&n.operand, ctx);
             }
             Expr::Compare(n) => {
                 self.expr(&n.left, ctx);
-                for value in &n.comparators {
+                let outer = self.observing;
+                let mut left = n.left.as_ref();
+                for (&op, value) in n.ops.iter().zip(&n.comparators) {
                     self.expr(value, ctx);
+                    self.observing |= compare(left, op, value) != Some(true);
+                    left = value;
                 }
+                self.observing = outer;
             }
             Expr::Slice(n) => {
                 self.opt(n.lower.as_deref(), ctx);
@@ -541,7 +658,11 @@ impl Visitor<'_> {
                     .collect::<Rc<[_]>>();
                 return self.new_collection(Collection {
                     list: true,
-                    len: elements.len(),
+                    len: n
+                        .elts
+                        .iter()
+                        .filter(|v| !matches!(v, Expr::Starred(_)))
+                        .count(),
                     elements,
                     ..Collection::default()
                 });
@@ -597,11 +718,24 @@ impl Visitor<'_> {
             }
             Expr::IfExp(n) => {
                 self.expr(&n.test, "");
-                self.expr(&n.body, ctx);
-                self.expr(&n.orelse, ctx);
+                let guard = truth(&n.test);
+                let outer = self.observing;
+                self.observing |= guard != Some(true);
+                let yes = self.expr(&n.body, ctx);
+                self.observing = outer || guard != Some(false);
+                let no = self.expr(&n.orelse, ctx);
+                self.observing = outer;
+                return match guard {
+                    Some(true) => yes,
+                    Some(false) => no,
+                    None => Origin::Unknown,
+                };
             }
             Expr::NamedExpr(n) => {
                 let value = self.expr(&n.value, ctx);
+                if self.observing {
+                    return value;
+                }
                 let mut nested = Vec::new();
                 while self.scopes.last().is_some_and(|s| s.comprehension) {
                     nested.push(self.scopes.pop().unwrap());

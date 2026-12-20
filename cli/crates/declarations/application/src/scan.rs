@@ -14,12 +14,16 @@ pub(crate) struct Sample<'a> {
     pub(crate) uses: Uses,
 }
 
-pub fn check(mut corpus: Corpus, show_accepted: bool) -> Report {
+pub fn check(
+    mut corpus: Corpus,
+    show_accepted: bool,
+    unicode: declarations_domain::lexer::IdentifierRules,
+) -> Report {
     let mut index = Index::default();
     let empty = Default::default();
     let mut samples = Vec::with_capacity(corpus.snippets.len());
     for (id, source) in corpus.snippets.iter().enumerate() {
-        let tokens = Tokens::new(source);
+        let tokens = Tokens::new(source, unicode);
         let (mut decls, uses) =
             if let Some(facts) = corpus.python.remove(&id) {
                 let mut uses = Uses::default();

@@ -50,9 +50,18 @@ impl<'a> Visitor<'a> {
                 Stmt::Import(node) => {
                     for alias in &node.names {
                         Self::register(&mut self.modules, alias.name.as_str());
+                        scope.locals.insert(alias.asname.as_ref().map_or_else(
+                            || alias.name.as_str().split('.').next().unwrap().to_owned(),
+                            ToString::to_string,
+                        ));
                     }
                 }
                 Stmt::ImportFrom(node) => {
+                    for item in &node.names {
+                        scope
+                            .locals
+                            .insert(item.asname.as_ref().unwrap_or(&item.name).to_string());
+                    }
                     if let Some(path) = &node.module {
                         let path = format!(
                             "{}{}",
@@ -99,6 +108,12 @@ impl<'a> Visitor<'a> {
             } else {
                 completed = None;
                 self.stmt(statement);
+                if matches!(
+                    statement,
+                    Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_)
+                ) {
+                    break;
+                }
             }
         }
     }
@@ -120,11 +135,42 @@ impl<'a> Visitor<'a> {
             if self.functions[i].parent == id && !self.visited.contains(&i) {
                 let outer = self.scopes.clone();
                 let members = self.attributes.clone();
+                // Only uncalled bodies use the lexical position. Suspended
+                // callers see the actual effects at invocation instead.
+                let saved = self.writes.len();
+                for (name, prior) in self.writes[self.functions[i].first_write.min(saved)..]
+                    .iter()
+                    .rev()
+                {
+                    if let Some(value) = prior {
+                        self.scopes[0].bindings.insert(name.clone(), value.clone());
+                    } else {
+                        self.scopes[0].bindings.remove(name);
+                    }
+                }
                 self.function(i);
+                self.writes.truncate(saved);
                 self.attributes = members;
                 self.scopes = outer;
             }
             i += 1;
+        }
+        for (level, node, names) in std::mem::take(&mut self.bounds) {
+            if level == id {
+                let mut scope = Scope {
+                    annotation: true,
+                    ..Scope::default()
+                };
+                scope
+                    .bindings
+                    .extend(names.into_iter().map(|name| (name, Origin::Generic)));
+                self.scopes.push(scope);
+                self.expr(node, "type");
+                self.resolve_quoted(level + 1);
+                self.scopes.pop();
+            } else {
+                self.bounds.push((level, node, names));
+            }
         }
         let mut pending = std::mem::take(&mut self.pending);
         for (level, node, ctx) in pending.drain(..) {
@@ -134,6 +180,9 @@ impl<'a> Visitor<'a> {
                 self.pending.push((level, node, ctx));
             }
         }
+        self.resolve_quoted(id);
+    }
+    fn resolve_quoted(&mut self, id: usize) {
         for (level, start, end, text, ctx) in std::mem::take(&mut self.forwards) {
             if level == id {
                 if let Ok(node) = Expr::parse(text.trim(), "annotation") {
@@ -146,22 +195,57 @@ impl<'a> Visitor<'a> {
             }
         }
     }
-    fn type_params(&mut self, params: &'a [ast::TypeParam]) {
+    fn type_params(&mut self, params: &'a [ast::TypeParam], defer_bounds: bool) {
+        let mut names = Names::new();
         for param in params {
             let name = match param {
-                ast::TypeParam::TypeVar(v) => {
-                    if let Some(bound) = &v.bound {
-                        self.defer(bound, "type");
-                    }
-                    &v.name
-                }
+                ast::TypeParam::TypeVar(v) => &v.name,
                 ast::TypeParam::ParamSpec(v) => &v.name,
                 ast::TypeParam::TypeVarTuple(v) => &v.name,
             };
             self.bind(name.as_str(), Origin::Generic);
+            names.insert(name.to_string());
+        }
+        if defer_bounds {
+            for param in params {
+                if let ast::TypeParam::TypeVar(v) = param
+                    && let Some(bound) = &v.bound
+                {
+                    self.bounds
+                        .push((self.scopes.len() - 2, bound, names.clone()));
+                }
+            }
         }
     }
-    pub(super) fn function(&mut self, i: usize) {
+    // Collapse simple module-level forwarding chains without increasing
+    // recursion limits. A cycle still consumes at most the shared budget.
+    pub(super) fn function(&mut self, mut i: usize) {
+        let mut chain = BTreeSet::new();
+        while self.remaining > 0
+            && self.functions[i].parent == 0
+            && self.functions[i].params.is_empty()
+            && self.functions[i].args.args.is_empty()
+            && self.functions[i].args.posonlyargs.is_empty()
+            && self.functions[i].args.kwonlyargs.is_empty()
+            && self.functions[i].args.vararg.is_none()
+            && self.functions[i].args.kwarg.is_none()
+            && let [Stmt::Expr(stmt)] = self.functions[i].body
+            && let Expr::Call(call) = stmt.value.as_ref()
+            && call.args.is_empty()
+            && call.keywords.is_empty()
+            && let Expr::Name(name) = call.func.as_ref()
+            && let Some(Origin::Function(next)) =
+                self.scopes[0].bindings.get(name.id.as_str()).cloned()
+            && self.functions[next].steps.is_none()
+            && self.functions[next].parent == 0
+        {
+            if !chain.insert(i) {
+                return;
+            }
+            self.remaining -= 1;
+            self.visited.insert(i);
+            i = next;
+        }
         if self.remaining == 0 || self.active.len() >= 48 || !self.active.insert(i) {
             return;
         }
@@ -176,7 +260,7 @@ impl<'a> Visitor<'a> {
         } = self.functions[i];
         let saved = self.scopes.split_off((parent + 1).min(self.scopes.len()));
         self.scopes.push(Scope::default());
-        self.type_params(params);
+        self.type_params(params, false);
         self.bind_parameters(args);
         self.block(body);
         self.deferred(self.scopes.len() - 1);
@@ -211,8 +295,11 @@ impl<'a> Visitor<'a> {
         }
         let has_params = !params.is_empty();
         if has_params {
-            self.scopes.push(Scope::default());
-            self.type_params(params);
+            self.scopes.push(Scope {
+                annotation: true,
+                ..Scope::default()
+            });
+            self.type_params(params, true);
         }
         for arg in args
             .args
@@ -241,6 +328,7 @@ impl<'a> Visitor<'a> {
         }
         let id = self.functions.len();
         self.functions.push(Function {
+            first_write: self.writes.len(),
             steps: generators::plan(body),
             args,
             body,
@@ -278,7 +366,7 @@ impl<'a> Visitor<'a> {
                     class: true,
                     ..Scope::default()
                 });
-                self.type_params(&n.type_params);
+                self.type_params(&n.type_params, true);
                 for base in &n.bases {
                     self.expr(base, "base");
                 }
@@ -370,7 +458,7 @@ impl<'a> Visitor<'a> {
                         self.defer(&n.value, "type")
                     } else {
                         self.scopes.push(Scope::default());
-                        self.type_params(&n.type_params);
+                        self.type_params(&n.type_params, true);
                         self.expr(&n.value, "type");
                         self.deferred(self.scopes.len() - 1);
                         self.scopes.pop();
@@ -398,8 +486,13 @@ impl<'a> Visitor<'a> {
             }
             Stmt::If(n) => {
                 self.expr(&n.test, "");
-                self.block(&n.body);
-                self.block(&n.orelse);
+                let truth = expressions::truth(&n.test);
+                if truth != Some(false) {
+                    self.block(&n.body);
+                }
+                if truth != Some(true) {
+                    self.block(&n.orelse);
+                }
             }
             Stmt::While(n) => {
                 self.expr(&n.test, "");

@@ -383,7 +383,8 @@ impl Module {
     }
     fn arguments(&mut self, t: &Tokens<'_>, open: usize) {
         let mut j = t.after(open);
-        if &t[j] == ":" {
+        let signature = &t[j] == ":";
+        if signature {
             j += 1;
             while &t[j] == "(" && &t[t.after(j)] == "=>" {
                 j = t.after(j) + 1;
@@ -397,7 +398,8 @@ impl Module {
         }
         if &t[j] == "=>" {
             j += 1
-        } else if &t[j] != "{" || matches!(&t[open - 1], "if" | "for" | "while" | "switch" | "with")
+        } else if !(&t[j] == "{" || signature && matches!(&t[j], ";" | "}"))
+            || matches!(&t[open - 1], "if" | "for" | "while" | "switch" | "with")
         {
             return;
         }
@@ -510,6 +512,53 @@ impl Module {
     }
 }
 
+// A loop-scoped binding includes the entire controlled statement. Return
+// the first token outside it, including any dangling else or catch clause.
+fn controlled_end(t: &Tokens<'_>, start: usize, depth: usize) -> usize {
+    if depth == 64 || start >= t.len() {
+        return start;
+    }
+    let nested = |i| controlled_end(t, i, depth + 1);
+    match &t[start] {
+        "{" => t.after(start),
+        "for" | "while" | "if" | "with" | "switch" => {
+            let header = start + 1 + usize::from(&t[start + 1] == "await");
+            let end = nested(t.after(header));
+            if &t[start] == "if" && &t[end] == "else" {
+                nested(end + 1)
+            } else {
+                end
+            }
+        }
+        "do" => {
+            let end = nested(start + 1);
+            if &t[end] != "while" {
+                return end;
+            }
+            let after = t.after(end + 1);
+            after + usize::from(&t[after] == ";")
+        }
+        "try" => {
+            let mut end = t.after(start + 1);
+            if &t[end] == "catch" {
+                end += 1;
+                if &t[end] == "(" {
+                    end = t.after(end);
+                }
+                end = t.after(end);
+            }
+            if &t[end] == "finally" {
+                end = t.after(end + 1);
+            }
+            end
+        }
+        _ => {
+            let end = statement_end(t, start, t.len(), false);
+            end + usize::from(&t[end] == ";")
+        }
+    }
+}
+
 pub fn parse(t: &Tokens<'_>) -> Module {
     let mut module = Module::default();
     for i in 1..t.len() {
@@ -546,15 +595,10 @@ pub fn parse(t: &Tokens<'_>) -> Module {
                             block = t.block(block);
                         }
                         Some(block..if block == 0 { t.len() } else { t.pair(block) })
-                    } else if t.prev(p, 1) == "for" {
-                        let start = t.after(p);
-                        Some(
-                            p..if &t[start] == "{" {
-                                t.pair(start)
-                            } else {
-                                statement_end(t, start, t.len(), false)
-                            },
-                        )
+                    } else if t.prev(p, 1) == "for"
+                        || t.prev(p, 1) == "await" && t.prev(p, 2) == "for"
+                    {
+                        Some(p..controlled_end(t, t.after(p), 0))
                     } else {
                         None
                     };

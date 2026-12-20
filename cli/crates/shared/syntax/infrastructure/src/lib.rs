@@ -3,3 +3,4 @@
 pub mod python;
 pub use proc_macro2;
 pub use syn;
+pub use unicode_ident;

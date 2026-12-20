@@ -109,7 +109,7 @@ fn external(from: &str, dep: &Dependency) -> bool {
     let owner = match dep.name.as_str() {
         "thiserror" => "shared-kernel-domain",
         "libc" => "shared-platform-infrastructure",
-        "syn" | "proc-macro2" | "rustpython-parser" | "rustpython-ast" => {
+        "syn" | "proc-macro2" | "rustpython-parser" | "rustpython-ast" | "unicode-ident" => {
             "shared-syntax-infrastructure"
         }
         "regex" | "fancy-regex" | "unicode-normalization" => "shared-text-infrastructure",

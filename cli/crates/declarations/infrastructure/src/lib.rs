@@ -7,4 +7,6 @@ mod snippets;
 
 pub use declarations_domain::model::Report;
 pub use input::{Input, Prepared, prepare, scan};
+#[cfg(test)]
+mod lexer_tests;
 mod python;

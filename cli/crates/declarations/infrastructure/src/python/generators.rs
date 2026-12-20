@@ -20,7 +20,7 @@ pub(super) struct Frame<'a> {
 
 pub(super) enum Generator<'a> {
     Body(Box<Frame<'a>>),
-    Expression(Box<Expr>, Box<Expr>, Origin),
+    Expression(Box<Expr>, Box<Expr>, Origin, usize),
 }
 
 pub(super) fn plan(body: &[Stmt]) -> Option<Rc<[Step<'_>]>> {
@@ -99,6 +99,7 @@ impl<'a> Visitor<'a> {
             Box::new(n.generators[0].target.clone()),
             n.elt.clone(),
             source,
+            self.scopes.len(),
         ))
     }
     fn advance(&mut self, frame: &mut Frame<'a>, one: bool) -> usize {
@@ -167,9 +168,12 @@ impl<'a> Visitor<'a> {
     }
     fn resume(&mut self, index: usize, generator: Generator<'a>, one: bool) -> usize {
         match generator {
-            Generator::Expression(target, value, source) => {
+            Generator::Expression(target, value, source, level) => {
                 let n = self.consume(&source, one);
                 if n != 0 {
+                    // The assignment expression belongs to the defining scope,
+                    // even when another function advances the generator.
+                    let saved = self.scopes.split_off(level.min(self.scopes.len()));
                     self.scopes.push(Scope {
                         comprehension: true,
                         ..Scope::default()
@@ -177,13 +181,15 @@ impl<'a> Visitor<'a> {
                     self.assign(&target, Origin::Value);
                     self.expr(&value, "");
                     self.scopes.pop();
+                    self.scopes.extend(saved);
                     if one && (n > 1 || matches!(source, Origin::Generator(_))) {
                         let rest = if matches!(source, Origin::Generator(_)) {
                             source
                         } else {
                             Origin::Count(n - 1)
                         };
-                        self.generators[index] = Some(Generator::Expression(target, value, rest));
+                        self.generators[index] =
+                            Some(Generator::Expression(target, value, rest, level));
                     }
                 }
                 if one { n.min(1) } else { n }

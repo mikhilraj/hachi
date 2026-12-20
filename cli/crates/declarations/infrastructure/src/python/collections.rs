@@ -26,7 +26,7 @@ pub(super) fn literal(expr: &Expr) -> Option<String> {
 }
 
 pub(super) fn range_len(args: &[Expr]) -> usize {
-    let number = |arg: &Expr| literal(arg)?.parse::<i64>().ok();
+    let number = |arg: &Expr| literal(arg)?.parse::<i128>().ok();
     let (start, end, step) = match args {
         [end] => (Some(0), number(end), Some(1)),
         [start, end] => (number(start), number(end), Some(1)),
@@ -84,7 +84,12 @@ impl Visitor<'_> {
         if let Origin::Collection(id) = target {
             self.mutation(id);
         }
-        if matches!(sub.slice.as_ref(), Expr::Slice(_)) {
+        self.expr(&sub.slice, "");
+        if let Expr::Slice(slice) = sub.slice.as_ref() {
+            // An extended slice assignment cannot change the list length.
+            if slice.step.is_some() {
+                return;
+            }
             let len = self.consume(value, false);
             if let Origin::Collection(id) = target {
                 self.collections[id].len = len;
@@ -119,7 +124,7 @@ impl Visitor<'_> {
             "append" | "insert" if list => {
                 self.collections[id].len = self.collections[id].len.saturating_add(1)
             }
-            "discard" | "pop" | "remove" => self.collections[id].remove(args.first()),
+            "discard" | "pop" | "popitem" | "remove" => self.collections[id].remove(args.first()),
             "add" if let Some(key) = args.first() => self.collections[id].put(key),
             "clear" => {
                 self.collections[id] = Collection {
