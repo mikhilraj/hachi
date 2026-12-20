@@ -1,5 +1,6 @@
 //! Dependency rules for normalized Gradle projects, independent of the build DSL.
 pub mod config;
+pub mod libraries;
 mod sdk;
 
 use crate::{mobile::android_violation, registry::ModulePolicy};
@@ -55,17 +56,7 @@ fn testing(from: &str, to: &str, cfg: &str, test: bool, policy: ModulePolicy) ->
         format!("{from} may not depend on :sdk:testing even in tests")
     } else if is_sdk && test && config::api(cfg) {
         format!("{from} may not export SDK test fakes {to} via {cfg}")
-    } else if is_sdk
-        && to == ":sdk:testing-android"
-        && test
-        && (matches!(
-            from,
-            ":sdk:kernel"
-                | ":sdk:shared:common:infrastructure"
-                | ":sdk:shared:observability:infrastructure"
-        ) || from.ends_with(":domain")
-            || from.ends_with(":application"))
-    {
+    } else if is_sdk && to == ":sdk:testing-android" && test && sdk::jvm(from) {
         format!("JVM SDK project {from} may not depend on {to}")
     } else if to == ":sdk:testing" && matches!(target(from), Some("kotlin-app" | "wear-app")) {
         format!(
@@ -179,6 +170,9 @@ pub fn source_problem(
     import: &str,
     allowed: &impl Fn(&str, &str) -> bool,
 ) -> Option<String> {
+    if let Some(problem) = libraries::import_problem(project, import) {
+        return Some(format!("{project}: {problem}"));
+    }
     let local = match project {
         // The composition root and generated bindings omit the project suffix.
         ":sdk:runtime" => ".sdk".into(),

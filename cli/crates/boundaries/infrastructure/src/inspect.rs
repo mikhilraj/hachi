@@ -47,7 +47,9 @@ pub fn is_input(path: &str) -> bool {
 }
 
 pub(crate) fn selected(path: &str, current: bool) -> bool {
-    if current && boundaries_domain::android::source_project(path).is_some() {
+    if current
+        && (path == gradle::CATALOG || boundaries_domain::android::source_project(path).is_some())
+    {
         return true;
     }
     if is_configuration(path) {

@@ -31,7 +31,7 @@ pub(crate) fn check(
     for i in tokens.top(0, tokens.items.len()) {
         match tokens.word(i) {
             "package" => package = qualified(&tokens, i + 1),
-            "import" if !package.is_empty() => {
+            "import" => {
                 let name = qualified(&tokens, i + 1);
                 if let Some(message) = android::source_problem(&project, &package, &name, allowed) {
                     findings.push(Finding {

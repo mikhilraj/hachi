@@ -4,8 +4,8 @@ use super::config;
 const KERNEL: &str = ":sdk:kernel";
 const RUNTIME: &str = ":sdk:runtime";
 const COMMON: &str = ":sdk:shared:common:api";
-const CORE_INFRA: &str = ":sdk:shared:core:infrastructure";
-const FFI: &str = ":sdk:shared:ffi:infrastructure";
+pub(super) const CORE_INFRA: &str = ":sdk:shared:core:infrastructure";
+pub(super) const FFI: &str = ":sdk:shared:ffi:infrastructure";
 const KEYSTORE: &str = ":sdk:shared:keystore:infrastructure";
 
 #[derive(Clone, Copy)]
@@ -40,6 +40,19 @@ pub(super) fn valid(project: &str) -> bool {
         project,
         KERNEL | RUNTIME | ":sdk:testing" | ":sdk:testing-android" | ":sdk:fixture"
     ) || layer(project).is_some()
+}
+
+/// JVM-only rows of the SDK layer table. Test libraries do not grant
+/// access to Android platform classes in these projects.
+pub(super) fn jvm(project: &str) -> bool {
+    matches!(
+        project,
+        KERNEL
+            | ":sdk:testing"
+            | ":sdk:shared:common:infrastructure"
+            | ":sdk:shared:observability:infrastructure"
+    ) || project.starts_with(":sdk:")
+        && (project.ends_with(":domain") || project.ends_with(":application"))
 }
 
 pub(super) fn feature_api(project: &str) -> bool {

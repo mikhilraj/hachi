@@ -148,7 +148,7 @@ fn outer_config<'a>(t: &Tokens<'a>, open: usize, at: usize) -> Option<&'a str> {
     Some(cfg)
 }
 
-fn scope<'a>(t: &Tokens<'a>, at: usize) -> (&'a str, bool) {
+pub(super) fn scope<'a>(t: &Tokens<'a>, at: usize) -> (&'a str, bool) {
     let mut group = t.parent(at);
     let mut opens = Vec::new();
     let mut constraint = false;

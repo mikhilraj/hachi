@@ -3,6 +3,7 @@
 mod declarations;
 pub(crate) mod kotlin;
 mod lexer;
+mod libraries;
 mod receiver;
 mod settings;
 
@@ -11,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const SETTINGS: &str = "android/settings.gradle.kts";
 const RUNTIME: &str = "android/sdk/runtime/build.gradle.kts";
+pub(crate) const CATALOG: &str = "android/gradle/libs.versions.toml";
 
 fn project_name(path: &str) -> Option<String> {
     let (dir, base) = path.strip_prefix("android/")?.rsplit_once('/')?;
@@ -45,11 +47,18 @@ pub(crate) fn check_policy<'a>(
     edge_allowed: impl Fn(&str, &str) -> bool,
     policy: ModulePolicy,
 ) -> Vec<(&'a str, Finding)> {
-    let inputs: BTreeMap<_, _> = files
+    let mut inputs: BTreeMap<_, _> = files
         .into_iter()
-        .filter(|(path, _)| is_input(path))
+        .filter(|(path, _)| is_input(path) || (*path == CATALOG && policy == ModulePolicy::DddV1))
         .collect();
     let mut out = Vec::new();
+    let document = inputs
+        .remove(CATALOG)
+        .and_then(|source| libraries::parse(source, &mut out));
+    let catalog = document
+        .as_ref()
+        .map(|doc| libraries::catalog(doc, &mut out))
+        .unwrap_or_default();
     let mut includes = BTreeSet::new();
     let mut public = BTreeSet::from([":sdk:runtime".to_string()]);
     let mut projects = Vec::new();
@@ -67,6 +76,9 @@ pub(crate) fn check_policy<'a>(
                 report(1, reason);
             }
             let edges = declarations::extract(&tokens, &mut report);
+            if policy == ModulePolicy::DddV1 {
+                libraries::check(&tokens, &project, &catalog, &mut report);
+            }
             projects.push((path, project, edges));
         } else {
             for (line, name) in settings::includes(&tokens) {
