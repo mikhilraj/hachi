@@ -2,6 +2,14 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 
+pub const SERVER_INSTRUCTIONS: &str = concat!(
+    "Start with hachi_project_context(repo_path) to discover the pinned Hachi stack and active targets. ",
+    "Use tools/list for the installed tools and their path arguments. Architecture queries follow the active targets. ",
+    "Queries and previews are read-only. hachi_apply_plan and hachi_export_clean write only with explicit approval. ",
+    "Workflow tools keep session state in memory. ",
+    "hachi_run_gates uses native Rust checks on current stacks. Older pins can run stack and repository scripts with the server's permissions."
+);
+
 /// Protocol revision whose `tools/call` reports known-tool argument validation failures as
 /// `result.isError: true` instead of JSON-RPC `-32602`.
 pub const TOOL_VALIDATION_IS_ERROR_VERSION: &str = "2025-11-25";

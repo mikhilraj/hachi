@@ -30,9 +30,9 @@ Created and maintained by **Rusty**.
 
 - **Versioned architectural source of truth** — Consumer repositories pin a stack release in `.hachi/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
 - **Target-scoped MCP context** — Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
-- **Unified cross-target contracts** — `_cross_target/` acts as the single arbiter for wire schemas, error codes, C ABI / UniFFI boundaries, naming, observability, security, commit guidelines, and OSS/README hygiene across all 15 platforms.
+- **Unified cross-target contracts** — `_cross_target/` acts as the single arbiter for wire schemas, error codes, C ABI / UniFFI boundaries, naming, observability, security, commit guidelines, and OSS/README hygiene across [registered targets](#supported-targets).
 - **Four mechanical gates** — Architecture drift is blocked before review by deterministic checks across configuration consistency (`hachi check`), dependency boundaries (`hachi boundaries`), module-file hygiene (`hachi module-files`), and project naming (`hachi rename --check`).
-- **Zero-trace OSS publishing** — `hachi_scaffold(kind="oss")` generates craft READMEs, SVG banners, CI workflows, and Apache-2.0 + §4 `NOTICE` files; `hachi export --git-init` strips `.hachi/` and inline markers, validates `oss_hygiene`, and initializes clean Conventional Commit releases.
+- **Zero-trace OSS publishing** — `hachi_scaffold(kind="oss")` previews a README, SVG banner, CI workflow, Apache-2.0 license and §4 `NOTICE`. `hachi export --git-init` strips `.hachi/` and inline markers, validates `oss_hygiene`, and initializes clean Conventional Commit releases.
 
 ---
 
@@ -62,11 +62,15 @@ sequenceDiagram
 
     Agent->>MCP: hachi_task_pack / hachi_get_rule (active targets only)
     MCP-->>Agent: Scoped rules, contracts, templates & checks
-    Agent->>MCP: hachi_scaffold(kind="repo" | "oss") + hachi_apply_plan
-    MCP->>Repo: Write verified layout, craft README, SVG banner & NOTICE
+    Agent->>MCP: hachi_scaffold(repo_dir, kind="oss")
+    MCP-->>Agent: Preview release files for review
+    Agent->>MCP: hachi_apply_plan(repo_dir, plan, approve=true)
+    MCP->>Repo: Write approved README, SVG banner, NOTICE & other release files
     Agent->>MCP: hachi_run_gates + hachi_check_commits
     MCP-->>Agent: 4 mechanical gates + Conventional Commits PASS
-    Agent->>MCP: hachi_export_clean(git_init=true, tag="v0.1.0")
+    Agent->>MCP: hachi_export_clean(repo_dir, output_dir, git_init=true, tag="v0.1.0")
+    MCP-->>Agent: Preview files, removed markers & remaining traces
+    Agent->>MCP: Repeat hachi_export_clean with approve=true after review
     MCP->>OSS: Strip .hachi/ & markers · verify oss_hygiene · feat: release v0.1.0
 ```
 
@@ -125,13 +129,13 @@ hachi upgrade <tag>
 ```
 
 > [!TIP]
-> Ready to publish? Run `hachi export --output ../public --git-init --tag v0.1.0` to produce a standalone, zero-trace repository with `oss_hygiene` checks and a Conventional Commit release history.
+> Ready to publish? Preview the export with `hachi export --output ../public --git-init --tag v0.1.0 --dry-run`. Review `remaining_traces` and `oss_hygiene`, then omit `--dry-run` to write the repository and tag its initial commit.
 
 <a id="connect-your-coding-agent-hachi-mcp"></a>
 
 ### ▸ 3. Connect Your Coding Agent (`hachi mcp`)
 
-Register `hachi mcp` once per client. Use an absolute `repo_path` for classic queries and gates, `repo_dir` for graph queries and workflow starts, and the returned `token` for workflow steps.
+Register `hachi mcp` once per client. Use an absolute `repo_path` for classic queries and gates. Graph queries, previews, audits, exports, commit checks and workflow starts use `repo_dir`. Pass the returned `token` for workflow steps. Check `tools/list` for the arguments each tool accepts.
 
 ```sh
 # Claude Code (user scope, or use `-s project` for team .mcp.json)
@@ -203,7 +207,7 @@ args = ["mcp"]
 | Tool | Read-Only | Purpose |
 |---|---|---|
 | `hachi_project_context` | Yes | Pinned stack version, resolution mode, active targets, reading order, project identity and module manifest summaries |
-| `hachi_list_rules` | Yes | Lists design-rule specs for one active target (or `_cross_target`) |
+| `hachi_list_rules` | Yes | Lists active rules including applicable `_cross_target` rules. Filter by target, category or text and page the results. |
 | `hachi_get_rule` | Yes | Returns the selected design rule's full specification (stack or product override), precedence notes and inner-scope exclusions |
 | `hachi_get_folder_structure` | Yes | Reads generated workspace folder specs |
 | `hachi_get_template` | Yes | Reads code-structure and comment-structure templates |
@@ -240,7 +244,7 @@ Review the diffs, including any updates to existing files. Pass the complete pla
 
 ### Guided workflows
 
-Query, preview, commit and gate tools accept `guide: true` for a suggested start or `token` for session-specific `guidance` with the current status, staleness and next call. Omit both to keep the original payload. Guided calls use local stacks or cached pins. The two workflow tools never run gates, contact a remote or write repository files. Each connection retains the 64 most recently used workflow tokens in memory.
+Every tool except `hachi_workflow_start` and `hachi_workflow_step` accepts `guide: true` for a suggested start or `token` for session-specific `guidance` with the current status, staleness and next call. Omit both to keep the original payload. Guided calls use local stacks or cached pins. The two workflow tools never run gates, contact a remote or write repository files. Each connection retains the 64 most recently used workflow tokens in memory.
 
 For example, call `hachi_workflow_start` with these arguments.
 
@@ -285,7 +289,7 @@ Working-tree status preserves Git’s two columns for staged and unstaged change
 
 Bare contract references select a declared ID first, then a unique filename stem anywhere under `product/contracts/`. Use `invoice.toml` to bypass a matching declared ID. If several files share a stem, use a path such as `billing/invoice.toml` or `product/contracts/billing/invoice.toml`.
 
-On MCP `2025-06-18` and `2025-11-25`, `tools/list` includes an `outputSchema` for each graph and workflow tool. Successful calls return the same JSON object in `structuredContent` and as text in `content`. Earlier revisions return text only.
+On MCP `2025-06-18` and `2025-11-25`, check `tools/list` for an `outputSchema`. Tools advertising one return the same JSON object in `structuredContent` and as text in `content` on success. Classic queries and the gate runner return text only, as do all tools on earlier revisions.
 
 All four revisions support read-only JSON resources. Call a graph tool, then use `resources/list` to discover concrete URIs or `resources/templates/list` to see the templates. Pass a listed URI to `resources/read` and parse `contents[0].text` as JSON.
 
@@ -391,7 +395,7 @@ cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- serve --s
 |---|---|
 | `_cross_target/` | Arbiter rules shared across two or more targets, target registry, contract layouts, comment schemas |
 | [Registered target folders](#supported-targets) | Per-target `folder-structures/`, `design-rules/`, `code-structures/`, `comment-structures/`, and `compliance-test-prompts-for-llm-agent/` |
-| `cli/` | Standalone Rust `hachi` binary (`init`, `fetch`, `check`, `boundaries`, `module-files`, `rename`, `upgrade`, `mcp`) |
+| `cli/` | Standalone Rust CLI and scoped MCP server. Run `hachi --help` for the current command list. |
 | `scripts/` | Declaration vocabulary, target data and the boundary lexer corpus |
 | `repo-scripts/gates.toml` | Versioned native gate selection shared by CLI and MCP |
 | `cli/crates/` | Domain rules, application logic, infrastructure and presentation grouped by capability |

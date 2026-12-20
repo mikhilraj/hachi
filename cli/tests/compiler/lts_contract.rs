@@ -1,6 +1,6 @@
 use super::*;
 use shared_serialization_infrastructure::serde_json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const REVISIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
@@ -36,6 +36,14 @@ fn keys(value: &Value) -> BTreeSet<&str> {
 
 #[test]
 fn tools_prompts_and_workflow_envelope() {
+    let documented = include_str!("../../../README.md")
+        .lines()
+        .filter_map(|line| {
+            let mut cells = line.strip_prefix('|')?.split('|').map(str::trim);
+            let name = cells.next()?.strip_prefix('`')?.strip_suffix('`')?;
+            name.starts_with("hachi_").then_some((name, cells.next()?))
+        })
+        .collect::<BTreeMap<_, _>>();
     let tmp = workflow_repo();
     let repo = tmp.path();
     let stack = repo.join(".code-generation-config/stack/rust-backend");
@@ -80,6 +88,7 @@ fn tools_prompts_and_workflow_envelope() {
         let list = s.request(request("tools/list", json!({})));
         let tools = list["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 25);
+        assert_eq!(documented.len(), tools.len(), "README tool list");
         assert_eq!(tools[24]["annotations"]["openWorldHint"], false);
         assert_eq!(tools[23]["annotations"]["openWorldHint"], false);
         let mut token = Value::Null;
@@ -242,6 +251,14 @@ fn tools_prompts_and_workflow_envelope() {
             let workflow = name.starts_with("hachi_workflow_");
             let destructive = matches!(name, "hachi_run_gates" | "hachi_apply_plan");
             let read = !workflow && !destructive && name != "hachi_export_clean";
+            let mode = if workflow {
+                "Stateful"
+            } else if read {
+                "Yes"
+            } else {
+                "No"
+            };
+            assert_eq!(documented.get(name), Some(&mode), "README mode for {name}");
             for (key, want) in [
                 ("readOnlyHint", read),
                 ("destructiveHint", destructive),

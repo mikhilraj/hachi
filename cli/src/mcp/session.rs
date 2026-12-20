@@ -79,7 +79,7 @@ impl mcp_infrastructure::Endpoint for McpServer {
                             "name": "hachi",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Scoped query and gate-runner MCP server for the hachi stack. Start with hachi_project_context(repo_path) to discover the pinned stack version and active targets; all queries are strictly scoped to the repository's active targets. Queries and preview tools are read-only. hachi_apply_plan and hachi_export_clean write only with explicit approval. Workflow tools keep session state in memory. hachi_run_gates executes the pinned stack's gate scripts as subprocesses."
+                        "instructions": protocol::SERVER_INSTRUCTIONS
                     }),
                 ))
             }

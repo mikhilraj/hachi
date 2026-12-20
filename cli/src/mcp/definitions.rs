@@ -1,7 +1,7 @@
 //! Combine host, catalog and workflow schemas for tools/list.
 use super::*;
 use crate::graph::{DEFAULT_BYTES, MAX_BYTES, MIN_BYTES};
-use mcp_presentation::tools::{ALLOWED_GATES, graph_fields};
+use mcp_presentation::tools::{ALLOWED_GATES, GATE_DESCRIPTION, graph_fields};
 
 impl McpServer {
     pub(super) fn list_tools(&self) -> Value {
@@ -67,9 +67,8 @@ pub fn tool_definitions(offline: bool) -> Value {
         "idempotentHint": true,
         "openWorldHint": !offline
     });
-    // A gate executes the resolved stack's script, and any consumer-repository checker that
-    // script invokes, with this server's permissions: the server can assure none of
-    // read-only, non-destructive, idempotent or closed-world behavior.
+    // The repository and pin are unknown at discovery time. A script-era pin
+    // can invoke a consumer checker, so advertise conservative hints even offline.
     let gate = json!({
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -273,7 +272,7 @@ pub fn tool_definitions(offline: bool) -> Value {
         },
         {
             "name": "hachi_run_gates",
-            "description": "Run a hachi mechanical gate against the consumer repository and return structured pass/fail diagnostics. Executes the resolved stack's gate script (and any consumer-repository checker it invokes) as a subprocess with this server's permissions. The JSON report includes gate, passed, exit_code, stdout, stderr, and timed_out only when true. A failed or timed-out gate returns the report with isError: true. Setup or precondition errors return plain text with isError: true.",
+            "description": GATE_DESCRIPTION,
             "annotations": gate,
             "inputSchema": {
                 "type": "object",

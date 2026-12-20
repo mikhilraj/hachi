@@ -4927,7 +4927,7 @@ fn tool_annotations_match_what_the_tools_can_do() {
         assert_eq!(tools.len(), 25);
         for (name, ann) in &tools {
             if name == "hachi_run_gates" {
-                // A gate runs stack and consumer scripts with the server's permissions.
+                // A historical pin can run stack and consumer scripts with server permissions.
                 assert_eq!(
                     *ann,
                     json!({

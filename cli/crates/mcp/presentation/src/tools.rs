@@ -1,3 +1,11 @@
+pub const GATE_DESCRIPTION: &str = concat!(
+    "Run a Hachi gate against the consumer repository with this server's permissions. ",
+    "Current stacks use native Rust checks. Older pins can execute scripts from the stack and the consumer repository. ",
+    "Only run gates on trusted inputs. ",
+    "The JSON report includes gate, passed, exit_code, stdout, stderr, and timed_out only when true. ",
+    "A failed or timed-out gate returns the report with isError: true. Setup or precondition errors return plain text with isError: true."
+);
+
 pub const ALLOWED_GATES: &[&str] = &[
     "check",
     "todo",

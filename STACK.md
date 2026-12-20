@@ -126,9 +126,8 @@ One line per folder under `stack/`:
 - `scripts/` — data used by the checker and regression tests. This includes
   `clean_targets.txt`, `declarations_allow.toml` and the boundary lexer corpus.
 - `repo-scripts/gates.toml` — selects the built-in Rust operations. See **Gate selection**.
-- `cli/` — the standalone Rust `hachi` CLI (`init`, `fetch`, `check`, `boundaries`, `module-files`,
-  `rename`, `upgrade`, `mcp`) and scoped stdio MCP server backed by the shared versioned cache
-  (S-67).
+- `cli/` — the standalone Rust CLI and scoped stdio MCP server backed by the shared versioned
+  cache (S-67). See `hachi --help` for commands and `tools/list` for the installed MCP schemas.
 - `skills/` — reusable coding-agent skill (`skills/hachi/SKILL.md`) and MCP registration guide
   (`skills/hachi/mcp-setup.md`) for supported MCP clients (S-67).
 - `_blueprints/` — the generation inputs and the stack decisions ledger. History, not generated
@@ -596,8 +595,9 @@ sha256 = "<optional 64-hex deterministic tree digest>"
   same cache from changing it.
 - **Local uncommitted stack development**: set `HACHI_LOCAL_PATH=/path/to/hachi` to test local
   stack changes against any consumer repo without pushing a tag or editing `hachi.toml`.
-- **Backward compatibility**: if `.code-generation-config/hachi.toml` is absent and
-  `.code-generation-config/stack/` exists, `hachi fetch`, the gate commands (`hachi check`,
+- **Backward compatibility**: Hachi selects `.hachi/` first and recognizes an existing
+  `.code-generation-config/` when `.hachi/` is absent. If the selected directory contains
+  `stack/` but no `hachi.toml`, `hachi fetch`, the gate commands (`hachi check`,
   `hachi boundaries`, `hachi module-files`, `hachi rename`) and `hachi mcp` automatically fall
   back to the legacy subtree. `hachi upgrade` needs a `hachi.toml`, and `hachi init` creates one.
   A `hachi.toml` entry that is not a regular file is an error, never a fallback.
@@ -624,7 +624,7 @@ reviews and releases it there, and the app pulls the new tag:
 git subtree push --prefix=.code-generation-config/stack <stack-repo-url> <branch>
 ```
 
-The prefix is always `.code-generation-config/stack`; the app's `config/` and `product/` stay
+Keep the same subtree prefix for each operation. The app's `config/` and `product/` stay
 outside the subtree and are never pushed to the stack.
 
 ## Upgrading
@@ -636,7 +636,7 @@ hachi upgrade <tag>
 ```
 
 `hachi upgrade` fetches and verifies the new version into the shared cache first, bumps
-`.code-generation-config/hachi.toml` (updating `sha256` when pinned), prints every `STACK.md`
+the selected `hachi.toml` (updating `sha256` when pinned), prints every `STACK.md`
 `## Upgrading from ...` section between the old and new versions, and runs `hachi check --todo`.
 A previous release tag of the exact form `vMAJOR.MINOR.PATCH` (for example, `v0.14.0`, without
 leading zeros) takes precedence over the cached `STACK.md` header. For a commit ID, hachi reads

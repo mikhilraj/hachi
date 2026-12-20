@@ -2,23 +2,28 @@
 
 ## 1. Install the `hachi` binary
 
-Install the standalone Rust binary once per developer machine or CI image:
+Use Git and Rust 1.89 or newer. Resolve a single revision for the CLI and the stack, then save the full hash with your build instructions.
 
 ```sh
-cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
+repo=https://github.com/mikhilraj/hachi.git
+revision=$(git ls-remote --exit-code "$repo" refs/heads/main | cut -f1)
+test -n "$revision" && cargo install --git "$repo" --rev "$revision" --locked hachi
 ```
 
-From a local checkout of this repository:
+For a local build, run these commands from a clean checkout of the same published revision.
 
 ```sh
+revision=$(git rev-parse HEAD)
 cargo install --path cli --locked
 ```
 
-Verify installation:
+Check the installed version.
 
 ```sh
 hachi --version
 ```
+
+For a new consumer, run `hachi init --version "$revision"` inside its Git repository. Until a native release is tagged, plain `hachi init` selects a script-era tag. Installing the CLI leaves existing pins in place.
 
 > **Gate prerequisites** — For a stack with the `hachi-native-v1` descriptor, the current CLI and Git run all four gates. No interpreter is needed. Released script-based pins such as `v1.4.6` can require Python 3.11+, Bash and target-specific tools. The CLI chooses the engine before launching a gate and never retries a failure with another engine. Only use a trusted stack. Reinstall the CLI and restart the MCP process when changing the server binary.
 
@@ -26,24 +31,24 @@ hachi --version
 
 ## 2. Register `hachi mcp` in your coding agent
 
-Register the single stdio MCP server globally once. Repository queries and gates accept an absolute repository path — `repo_path` for the six classic query tools and `hachi_run_gates`, or `repo_dir` for the four graph tools (`hachi_task_pack`, `hachi_check_file`, `hachi_review_diff`, `hachi_impact`) — and resolves that repository's own `.code-generation-config/hachi.toml` (or legacy `.code-generation-config/stack/`). Both `repo_path` and `repo_dir` must be absolute paths and are used exactly as given (no whitespace trimming); a relative path is rejected as invalid params rather than resolved against the server's working directory.
+Register the stdio server once per client. Pass an absolute repository path with the argument the tool advertises. Classic and graph queries reject relative repository paths and preserve whitespace. Hachi uses `.hachi/hachi.toml` by default. If `.hachi/` is absent, Hachi recognizes an existing `.code-generation-config/` directory. A vendored `stack/` in the selected directory supplies the legacy fallback when its pin is absent.
 
 The server speaks MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26` (including that revision's JSON-RPC batches, up to 100 messages each, whose responses are written one by one into the reply array) and `2024-11-05`. Call `initialize` once to negotiate the revision and discover the `tools`, `resources` and `prompts` capabilities. Before initialization only `ping` succeeds. Supported `tools/*`, `resources/*` and `prompts/*` requests return `-32002`. A second initialization is invalid. Omit `params` or send an object. Explicit null is invalid (`-32602`). The single-page `tools/list` and `prompts/list` reject cursors.
 
 ### Tool and prompt discovery
 
-The server exposes 13 tools.
+Call `tools/list` after initialization for the installed tool names, argument schemas and annotations. Use the following guide to choose the repository argument.
 
 | Arguments | Tools |
 |---|---|
-| `repo_path` | `hachi_project_context` for discovery, `hachi_list_rules` and `hachi_get_rule` for rules, `hachi_get_folder_structure` and `hachi_get_template` for layouts, `hachi_get_compliance_checklist` for checks and `hachi_run_gates` for scripts |
-| `repo_dir` | `hachi_task_pack` for ranked context, `hachi_check_file` for ownership, `hachi_review_diff` for changes and `hachi_impact` for dependencies |
+| `repo_path` | `hachi_project_context` for discovery, `hachi_list_rules` and `hachi_get_rule` for rules, `hachi_get_folder_structure` and `hachi_get_template` for layouts, `hachi_get_compliance_checklist` for checks and `hachi_run_gates` for supervised checks |
+| `repo_dir` | Graph queries such as `hachi_task_pack` and `hachi_expand_sections`, plus audits, trace, previews, plan application, export and commit checks. Supply the absolute root explicitly when the server runs elsewhere. |
 | `workflow`, `scope`, optional `repo_dir` | `hachi_workflow_start` creates a RAM-only session. The directory defaults to the server working directory. |
 | `token`, `event`, optional `inputs` | `hachi_workflow_step` handles `inspect`, `submit`, `verify`, `refresh` or `status`. Only `verify` can complete a session. |
 
-The first 11 tools accept `guide: true` for a suggested start or a session `token` for additive `guidance`. Omit both for the original response. Workflow tools use a local stack or cached pin and never run scripts or write files. A connection retains the 64 most recently used sessions. Tokens expire on eviction or disconnect.
+Every tool except `hachi_workflow_start` and `hachi_workflow_step` accepts `guide: true` for a suggested start or a session `token` for additive `guidance`. Omit both for the original response. Workflow tools use a local stack or cached pin and never run scripts or write files. A connection retains the 64 most recently used sessions. Tokens expire on eviction or disconnect.
 
-Parse the `hachi.agent/v1` JSON envelope from `content[0].text`. It carries the token, snapshot ID, contract fingerprint, workflow, scope, phase, status, facts with provenance, obligations, typed blanks, next step, error code and byte budget. Submit answers by blank ID. Use `refresh` on `STALE_CONTRACT` and recheck the obligations. To change the comparison for a diff workflow, supply the new `base_ref` on `refresh`. The four graph tools and both workflow tools support `max_bytes` from 1,024 to 65,536 (default 16,384). On `2025-06-18` and `2025-11-25` they also expose `outputSchema` and return matching `structuredContent`.
+For workflow calls, parse the `hachi.agent/v1` JSON envelope from `content[0].text`. It carries the token, snapshot ID, contract fingerprint, workflow, scope, phase, status, facts with provenance, obligations, typed blanks, next step, error code and byte budget. Submit answers by blank ID. Use `refresh` on `STALE_CONTRACT` and recheck the obligations. To change the comparison for a diff workflow, supply the new `base_ref` on `refresh`. Graph queries and workflow calls support `max_bytes` from 1,024 to 65,536 (default 16,384). On `2025-06-18` and `2025-11-25`, successful calls to tools advertising `outputSchema` also return matching `structuredContent`.
 
 Choose a name from `prompts/list` and call `prompts/get` with `name` and optional string-valued `arguments`. Every prompt accepts `repo_dir`. Use `hachi_model_product` for contracts (optional `goal`), `hachi_implement_feature` for scaffolding and a task pack (required `feature`, optional `target`), `hachi_add_module` for a module (required `module` and `target`) or `hachi_review_changes` for a diff (optional `base_ref`).
 
@@ -55,9 +60,9 @@ Workflow starts, steps and calls with a session token check live evidence. For a
 
 Diff checks follow changed submodules and untracked Git repositories up to eight levels deep, sharing both budgets across all paths. If a deeper checkout is encountered or nested Git inspection fails, the diff facts warn you and verification cannot complete. Resolve the issue, then refresh and verify again. Git commands have separate time and output limits.
 
-The classic queries read regular files under the stack and `.code-generation-config/` through directory handles. Each component must be a plain file name. Symlinks and Windows reparse points are refused. On Unix, the server checks the file type before opening and again on the open descriptor. If a device or FIFO replaces a regular file between checks, the server can open it without blocking and will skip reading it. Listings omit names that fail the component check. Diff workflows retain such names and available Git index entries and flag the skipped content in the diff facts.
+The classic queries read regular files under the stack and the selected configuration directory through directory handles. Each component must be a plain file name. Symlinks and Windows reparse points are refused. On Unix, the server checks the file type before opening and again on the open descriptor. If a device or FIFO replaces a regular file between checks, the server can open it without blocking and will skip reading it. Listings omit names that fail the component check. Diff workflows retain such names and available Git index entries and flag the skipped content in the diff facts.
 
-The ten query tools are annotated read-only. `hachi_run_gates` launches supervised checks with the server's permissions. On script-era pins this can include repository code. An MCP client may ask for approval before running it.
+Check `annotations.readOnlyHint` in `tools/list`. Preview changes before granting `approve: true` to `hachi_apply_plan` or `hachi_export_clean`. `hachi_run_gates` launches supervised checks with the server's permissions. On script-era pins this can include repository code. An MCP client may ask for approval before running it.
 
 ### Claude Code
 
@@ -137,7 +142,7 @@ Two rules hold in every mode:
   uses: actions/cache@v4
   with:
     path: ~/.cache/hachi
-    key: hachi-${{ hashFiles('.code-generation-config/hachi.toml') }}
+    key: hachi-${{ hashFiles('.hachi/hachi.toml', '.code-generation-config/hachi.toml') }}
 
 - name: Fetch pinned stack and run gates
   run: |

@@ -71,7 +71,14 @@ fn current_pins_need_only_git_and_keep_mcp_failures() {
         output
     };
     assert_eq!(call("boundaries")["exit_code"], 0);
-    write_file(&app.join("sdk/src/mod.rs"), "pub struct Illegal;\n");
+    let module = app.join("sdk/src/mod.rs");
+    let original = fs::read_to_string(&module).unwrap();
+    let clean = call("module-files");
+    assert_eq!(clean["exit_code"], 0);
+    // A second request reads tracked content again, even at the same length.
+    let invalid = "pub struct Wrong;\n";
+    assert_eq!(invalid.len(), original.len());
+    write_file(&module, invalid);
     let issue = call("module-files");
     assert_eq!(issue["exit_code"], 1, "{issue}");
     assert!(
@@ -86,6 +93,8 @@ fn current_pins_need_only_git_and_keep_mcp_failures() {
             .unwrap()
             .starts_with("check_module_files: 1 violation(s)")
     );
+    write_file(&module, &original);
+    assert_eq!(call("module-files"), clean);
     write_file(
         &app.join("ts-sdk/package.json"),
         r#"{"dependencies":{"p":"file:linked/pkg"}}"#,

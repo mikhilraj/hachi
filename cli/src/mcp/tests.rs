@@ -19,6 +19,11 @@ fn gate_description_distinguishes_reports_from_setup_errors() {
         .find(|tool| tool["name"] == "hachi_run_gates")
         .unwrap();
     let description = gate["description"].as_str().unwrap();
+    for text in [description, mcp_presentation::protocol::SERVER_INSTRUCTIONS] {
+        assert!(text.contains("native Rust"));
+        assert!(text.contains("Older pins") && text.contains("scripts"));
+        assert!(text.contains("permissions"));
+    }
     assert!(description.contains("timed_out only when true"));
     assert!(description.contains("plain text with isError: true"));
 }
