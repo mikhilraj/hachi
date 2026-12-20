@@ -36,8 +36,11 @@
 # one keeps the configuration of the enclosing call, as an invoked factory result does
 # (testImplementation((listOf("implementation")[0])(project(":sdk:testing-android"))) and
 # testImplementation(c(project(":sdk:testing-android"))) after val c = "implementation" both
-# pass); workers/**/*.py imports are not scanned; and bare web package specifiers,
-# package.json exports entries and tsconfig extends/references are not resolved, because
+# pass). The Python worker scan checks static imports in workers/P/src/P/ against
+# layer-dependencies.toml and the named owners in dependencies/external-dependencies.toml.
+# Dynamic imports, re-exports and product-specific SDK identification remain review-only.
+# The web scan does not resolve bare web package specifiers,
+# package.json exports entries or tsconfig extends/references, because
 # a lexical scan cannot follow node_modules or symlinks.
 #
 # C includes: every tracked .c, .h, .cc, .hpp, .cxx and .cpp file and .hh in C++ targets
@@ -12072,6 +12075,98 @@ while IFS= read -r file; do
     esac
   done < "$TMP/native_links"
 done < "$TMP/matches"
+
+# ------------------------------------------------------ Python worker imports ----
+# Use the same unlinked, tracked paths as the other scans. Only the production
+# package participates. Never import the worker or add its source to sys.path.
+matching_files '^workers/[^/]+/src/[^/]+/.*\.py$'
+while IFS= read -r file; do
+  package="${file#workers/}"
+  package="${package%%/*}"
+  [[ "$file" == "workers/$package/src/$package/"* ]] || continue
+  # Attribution already reports missing files. Never open a pipe or directory.
+  if [ -f "$file" ]; then
+    printf '%s\n' "$file" >> "$TMP/worker_files"
+  elif [ -e "$file" ]; then
+    violation "$file: expected a regular Python worker source file"
+  fi
+done < "$TMP/matches"
+if [ -s "$TMP/worker_files" ]; then
+  python3 -I -S -B - "$TMP/worker_files" > "$TMP/worker_edges" <<'PY'
+import ast
+import os
+import sys
+
+# python-worker/design-rules/_cross_cutting/layer-dependencies.toml
+forbidden = {
+    "application": {"api", "infrastructure"},
+    "infrastructure": {"api"},
+    "api": {"infrastructure"},
+    "constants": {"api"},
+    "observability": {"api"},
+}
+
+# dependencies/external-dependencies.toml [allowed] and [banned].
+# Trailing slashes denote directories. Empty tuples forbid production imports.
+owners = {
+    "httpx": ("infrastructure/http/http_client.py",),
+    "anyio": ("infrastructure/http/http_client.py",),
+    "idna": ("infrastructure/browser/playwright_renderer.py",),
+    "fastapi": ("main.py", "api/routes/", "api/dependencies.py"),
+    "starlette": ("api/dependencies.py",),
+    "pydantic": ("api/schemas/", "infrastructure/config/settings.py"),
+    "pydantic_settings": ("infrastructure/config/settings.py",),
+    "uvicorn": (), "httpcore": (), "requests": (),
+}
+
+
+def imports(node, parents):
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if not isinstance(node, ast.ImportFrom) or node.level > len(parents):
+        return []
+    # One dot denotes the containing package. Only a from-import at the
+    # worker root needs the imported names to identify its destination layer.
+    base = parents[:len(parents) + 1 - node.level] if node.level else []
+    if node.module:
+        base += node.module.split(".")
+    if base == parents[:1]:
+        return [base[0] + "." + alias.name for alias in node.names]
+    return [".".join(base)]
+
+
+with open(sys.argv[1], "rb") as paths:
+    for raw in paths:
+        path = os.fsdecode(raw[:-1])
+        parts = path.split("/")
+        package, layer = parts[3:5]
+        source = "/".join(parts[4:])
+        parents = parts[3:-1]
+        try:
+            with open(path, "rb") as stream:
+                tree = ast.parse(stream.read(), filename=path)
+        except (SyntaxError, ValueError, OSError, RecursionError) as error:
+            line = getattr(error, "lineno", None) or 1
+            print(f"{path}:{line}: cannot parse Python worker source ({type(error).__name__})")
+            continue
+        for node in ast.walk(tree):
+            for module in imports(node, parents):
+                root, _, tail = module.partition(".")
+                if root == package:
+                    target = tail.partition(".")[0]
+                    if target in forbidden.get(layer, ()):
+                        print(f"{path}:{node.lineno}: forbidden Python worker layer edge {layer} -> {target}")
+                elif root in owners and not any(
+                    source.startswith(owner) if owner.endswith("/") else source == owner
+                    for owner in owners[root]
+                ):
+                    allowed = ", ".join(owners[root]) or "no production owner"
+                    print(f"{path}:{node.lineno}: forbidden Python worker import {root} ({allowed})")
+PY
+  while IFS= read -r msg; do
+    violation "$msg"
+  done < "$TMP/worker_edges"
+fi
 
 # ------------------------------------ goose-backend / goose-sdk / goose-runtime (S-81..S-83) ----
 # Track the actual layer slot. A later directory called kernel or domain
