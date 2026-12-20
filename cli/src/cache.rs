@@ -9,10 +9,8 @@ pub use shared_stack_infrastructure::resolution::resolve_stack;
 
 pub(crate) use shared_stack_domain::pin::pinned_commit_id;
 #[cfg(not(unix))]
-pub(crate) use shared_stack_infrastructure::cache::OsLockGuard;
-pub(crate) use shared_stack_infrastructure::cache::{
-    cached_tag, lock_file_exclusive, working_tree_sha256,
-};
+pub(crate) use shared_stack_infrastructure::cache::{OsLockGuard, lock_file_exclusive};
+pub(crate) use shared_stack_infrastructure::cache::{cached_tag, working_tree_sha256};
 pub(crate) use shared_stack_infrastructure::resolution::{
     resolve_stack_read_only, resolved_from_cached,
 };

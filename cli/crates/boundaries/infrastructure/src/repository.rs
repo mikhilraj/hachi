@@ -143,7 +143,7 @@ pub fn run(root: &Path, stack: &Path) -> Result<Report> {
             )));
         }
     }
-    const LOCK: &str = "contracts.lock.json";
+    use shared_architecture_domain::paths::CONTRACTS_LOCK as LOCK;
     if !paths.contains(LOCK) && worktree.present(LOCK)? {
         paths.insert(LOCK.to_owned());
     }

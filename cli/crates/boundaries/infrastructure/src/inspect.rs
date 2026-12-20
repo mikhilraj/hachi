@@ -25,7 +25,7 @@ pub(super) fn artifact_mode(
     paths: &BTreeSet<String>,
     sources: &BTreeMap<String, String>,
 ) -> Result<bool, String> {
-    let lock = paths.contains("contracts.lock.json");
+    let lock = paths.contains(shared_architecture_domain::paths::CONTRACTS_LOCK);
     let Some((path, source)) = sources
         .get_key_value(CONTRACTS)
         .or_else(|| sources.get_key_value(LEGACY))

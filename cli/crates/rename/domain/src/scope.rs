@@ -10,7 +10,7 @@ pub fn excluded(path: &str) -> bool {
             | "NOTICE"
             | "CONTRIBUTING.md"
             | "SECURITY.md"
-            | "contracts.lock.json"
+            | shared_architecture_domain::paths::CONTRACTS_LOCK
     ) || path.starts_with("docs/assets/")
     {
         return true;

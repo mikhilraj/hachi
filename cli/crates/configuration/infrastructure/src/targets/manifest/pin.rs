@@ -127,7 +127,10 @@ pub(super) fn check(ctx: &Context<'_>, result: &mut Report) {
             );
         }
     }
-    if let Some(raw) = ctx.repo_files.get("contracts.lock.json") {
+    if let Some(raw) = ctx
+        .repo_files
+        .get(shared_architecture_domain::paths::CONTRACTS_LOCK)
+    {
         let lock = match serde_json::from_str::<Value>(raw) {
             Ok(lock) => lock,
             Err(e) => {

@@ -123,7 +123,7 @@ impl Inventory {
             .filter_map(|p| p.strip_prefix("repo-scripts/"))
             .filter(|n| !n.contains('/'))
             .filter_map(|n| Some((scripts.as_ref()?, n, format!("scripts/{n}"))));
-        let lock = "contracts.lock.json";
+        let lock = shared_architecture_domain::paths::CONTRACTS_LOCK;
         for (dir, name, path) in names.chain(std::iter::once((&repo, lock, lock.to_owned()))) {
             match dir.kind(name)? {
                 Some(EntryKind::Symlink) => {
