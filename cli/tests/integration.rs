@@ -16,6 +16,8 @@ use hachi::pin::{HachiPin, read_manifest, write_manifest};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[path = "gates/options_reports.rs"]
+mod configuration_options;
 #[cfg(unix)]
 #[path = "gates/native.rs"]
 mod native_gates;
