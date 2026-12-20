@@ -1237,6 +1237,39 @@ fn runtime_module_previews_use_real_layers_and_respect_artifact_consumers() {
     let independent = paths(&mut session);
     assert!(independent.iter().any(|p| p == "wasm/Cargo.toml"));
     assert!(!independent.iter().any(|p| p.starts_with("contracts/")));
+    let descriptor = repo.join(".hachi/contracts.toml");
+    let lock = repo.join("contracts.lock.json");
+    fs::remove_file(&descriptor).unwrap();
+    write_file(&lock, "{}");
+    assert!(
+        !paths(&mut session)
+            .iter()
+            .any(|p| p.starts_with("contracts/"))
+    );
+    for declared in ["mode='workspace'", ""] {
+        write_file(&descriptor, &format!("schema_version=1\n{declared}"));
+        let response = session.call("hachi_scaffold", args.clone());
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            tool_text(&response).contains("workspace mode conflicts"),
+            "{response}"
+        );
+    }
+    fs::remove_file(&lock).unwrap();
+    assert!(
+        paths(&mut session)
+            .iter()
+            .any(|p| p == "contracts/Cargo.toml")
+    );
+    for invalid in ["'unknown'", "42"] {
+        write_file(&descriptor, &format!("schema_version=1\nmode={invalid}"));
+        let response = session.call("hachi_scaffold", args.clone());
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            tool_text(&response).contains("unknown contracts mode"),
+            "{response}"
+        );
+    }
     session.finish();
 }
 

@@ -30,8 +30,9 @@ pub fn select(
     } = policy;
     let mut findings = Vec::new();
     let mut previous_lock_version = None;
+    let mode = ContractMode::resolve(pin_opt.as_ref().map(|p| p.mode), lock.is_some());
     let pin = match (pin_opt, lock) {
-        (Some(p), l) if p.mode == ContractMode::Artifact => {
+        (Some(p), l) if mode == Ok(ContractMode::Artifact) => {
             if let Some(l) = l {
                 if write_lock {
                     previous_lock_version = Some(l.contract.version);
@@ -58,13 +59,13 @@ pub fn select(
             generated_files: l.generated_files,
             upstream_artifacts: l.upstream_artifacts,
         },
-        (_, l) => {
-            if l.is_some() {
+        _ => {
+            if let Err(message) = mode {
                 findings.push(Finding {
                     severity: "error",
                     code: "lock_parity_mismatch",
                     direction: "pin",
-                    message: "workspace mode conflicts with artifact contracts.lock.json".into(),
+                    message: message.into(),
                 });
             }
 

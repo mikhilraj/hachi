@@ -206,6 +206,24 @@ fn contract_mode_applies_to_both_cargo_and_c_includes_and_malformed_modes_fail_c
             "{bad:?}"
         );
     }
+    for descriptor in [
+        ".hachi/contracts.toml",
+        ".code-generation-config/contracts.toml",
+    ] {
+        let bad = inspect(&[
+            (ROOT, ws),
+            (descriptor, "mode='workspace'"),
+            ("contracts.lock.json", "{}"),
+            ("c/tests/ct.c", "#include <../../../external/root.h>"),
+        ]);
+        for issue in [
+            "workspace mode conflicts",
+            "sibling contracts",
+            "outside the repository",
+        ] {
+            assert!(bad.iter().any(|s| s.contains(issue)), "{bad:?}");
+        }
+    }
     assert!(
         inspect(&[(
             "contracts/crates/shared/kernel/domain/Cargo.toml",

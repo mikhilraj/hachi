@@ -177,6 +177,37 @@ fn workspace_mode_default_when_no_pin_exists() {
 }
 
 #[test]
+fn contract_summary_and_verification_reject_workspace_pins_beside_a_lock() {
+    let repo = temp_dir("workspace-conflict");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".hachi")).unwrap();
+    let lock = serde_json::json!({"schema_version":1, "contract":{
+        "id":"demo","version":"1.0.0","git_commit":"a".repeat(40),
+        "bundle_url":"https://example.invalid/demo.tar.gz",
+        "bundle_sha256":format!("sha256:{}", "b".repeat(64)),
+        "manifest_sha256":format!("sha256:{}", "c".repeat(64))
+    }});
+    fs::write(repo.join("contracts.lock.json"), lock.to_string()).unwrap();
+    assert_eq!(
+        summarize_repo_contracts(&repo).unwrap().mode,
+        ContractMode::Artifact
+    );
+    for mode in ["", "mode='workspace'"] {
+        fs::write(
+            repo.join(".hachi/contracts.toml"),
+            format!("schema_version=1\n{mode}"),
+        )
+        .unwrap();
+        let error = summarize_repo_contracts(&repo).unwrap_err();
+        assert!(error.to_string().contains("workspace mode conflicts"));
+        let report = verify_contracts(&repo, true, false, None, false).unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.findings[0].code, "lock_parity_mismatch");
+    }
+    fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
 fn polyrepo_artifact_verify_sync_drift_and_fixtures_end_to_end() {
     let _guard = ENV_LOCK.lock().unwrap();
     let work = temp_dir("e2e-artifact");

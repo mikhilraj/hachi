@@ -2063,14 +2063,18 @@ impl Compiler {
             };
             if t == ARBITER {
                 // Artifact consumers own the pin, never the producer workspace.
-                let artifact_mode = match self.optional_metadata("contracts.toml")? {
-                    Some(pin) => field(&pin, "mode") == "artifact",
-                    None => self
-                        .repo
-                        .dir
-                        .is_file(shared_architecture_domain::paths::CONTRACTS_LOCK)?,
-                };
-                if artifact_mode {
+                use shared_architecture_domain::{contracts::ContractMode, paths::CONTRACTS_LOCK};
+                let pin = self.optional_metadata("contracts.toml")?;
+                let locked = self.repo.dir.is_file(CONTRACTS_LOCK)?;
+                let mode = pin
+                    .as_ref()
+                    .map(|pin| ContractMode::declared(pin.get("mode").map(Toml::as_str)))
+                    .transpose()
+                    .and_then(|mode| ContractMode::resolve(mode, locked))
+                    .map_err(|message| {
+                        HachiError::InvalidManifest(format!("contracts.toml: {message}"))
+                    })?;
+                if mode == ContractMode::Artifact {
                     continue;
                 }
                 let folder = "_cross_target/folder-structures/contracts/api_domain.toml";

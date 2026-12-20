@@ -5,6 +5,7 @@ use boundaries_application::audit::Report;
 use boundaries_domain::registry::{Registry, is_configuration};
 
 use crate::{abi, apple, cargo, goose, gradle, native, swift, web, worker};
+use shared_architecture_domain::{contracts::ContractMode, paths::CONTRACTS_LOCK};
 use shared_serialization_infrastructure::toml::Table;
 
 pub struct Snapshot<'a> {
@@ -25,21 +26,21 @@ pub(super) fn artifact_mode(
     paths: &BTreeSet<String>,
     sources: &BTreeMap<String, String>,
 ) -> Result<bool, String> {
-    let lock = paths.contains(shared_architecture_domain::paths::CONTRACTS_LOCK);
-    let Some((path, source)) = sources
+    let pin = sources
         .get_key_value(CONTRACTS)
-        .or_else(|| sources.get_key_value(LEGACY))
-    else {
-        return Ok(lock);
-    };
-    let table = source
-        .parse::<Table>()
-        .map_err(|e| format!("{path}: cannot parse contract mode: {e}"))?;
-    match table.get("mode").map(|mode| mode.as_str()) {
-        Some(Some("artifact")) => Ok(true),
-        Some(Some("workspace")) | None => Ok(lock),
-        _ => Err(format!("{path}: unknown contracts mode")),
-    }
+        .or_else(|| sources.get_key_value(LEGACY));
+    let mode = pin
+        .map(|(path, source)| {
+            let table = source
+                .parse::<Table>()
+                .map_err(|e| format!("{path}: cannot parse contract mode: {e}"))?;
+            ContractMode::declared(table.get("mode").map(|mode| mode.as_str()))
+                .map_err(|message| format!("{path}: {message}"))
+        })
+        .transpose()?;
+    ContractMode::resolve(mode, paths.contains(CONTRACTS_LOCK))
+        .map(|mode| mode == ContractMode::Artifact)
+        .map_err(String::from)
 }
 
 pub fn is_input(path: &str) -> bool {

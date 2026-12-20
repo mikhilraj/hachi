@@ -53,8 +53,10 @@ pub fn summarize_repo_contracts(repo_dir: &Path) -> Result<ContractSummary> {
 
     if let Some(pin_p) = pin_path {
         let pin = load_pin_file(&pin_p)?;
+        let mode = domain::ContractMode::resolve(Some(pin.mode.into()), lock_path.is_some())
+            .map_err(|message| HachiError::InvalidManifest(message.into()))?;
         return Ok(ContractSummary {
-            mode: pin.mode,
+            mode: mode.into(),
             pin_file: pin_rel,
             lock_file: lock_rel,
             contract_id: pin.contract.as_ref().map(|c| c.id.clone()),

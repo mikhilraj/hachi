@@ -1,11 +1,7 @@
 //! Typed contract inputs and decisions shared by the use cases.
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContractMode {
-    Workspace,
-    Artifact,
-}
+pub use shared_architecture_domain::contracts::ContractMode;
 
 #[derive(Debug, Clone)]
 pub struct ContractsPinManifest {

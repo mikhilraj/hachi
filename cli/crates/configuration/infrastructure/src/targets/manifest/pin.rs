@@ -2,6 +2,7 @@
 use crate::context::Context;
 use crate::data::{Data, doc};
 use configuration_domain::report::Report;
+use shared_architecture_domain::{contracts::ContractMode, paths::CONTRACTS_LOCK};
 use shared_serialization_infrastructure::{
     serde_json::{self, Value},
     toml_edit::Item,
@@ -84,17 +85,24 @@ pub(super) fn check(ctx: &Context<'_>, result: &mut Report) {
     if pin.field("schema_version").as_integer() != Some(1) {
         fail.push("contracts.toml: schema_version must be 1 (S-69)".into());
     }
-    let mode = pin.field("mode");
-    if mode.is_none() || mode.as_str() == Some("workspace") {
-        result.notes.push("contracts.toml: mode = workspace".into());
-        return;
-    }
-    if mode.as_str() != Some("artifact") {
+    let Ok(mode) = ContractMode::declared(pin.get("mode").map(Item::as_str)) else {
         fail.push(format!(
             "contracts.toml: mode {} must be 'workspace' or 'artifact' (S-69)",
-            mode.repr()
+            pin.field("mode").repr()
         ));
         return;
+    };
+    let lock = ctx.repo_files.get(CONTRACTS_LOCK);
+    match ContractMode::resolve(Some(mode), lock.is_some()) {
+        Err(message) => {
+            fail.push(format!("contracts.toml: {message} (S-69)"));
+            return;
+        }
+        Ok(ContractMode::Workspace) => {
+            result.notes.push("contracts.toml: mode = workspace".into());
+            return;
+        }
+        Ok(ContractMode::Artifact) => {}
     }
     let contract = pin.field("contract");
     if !contract.is_table_like() {
@@ -127,10 +135,7 @@ pub(super) fn check(ctx: &Context<'_>, result: &mut Report) {
             );
         }
     }
-    if let Some(raw) = ctx
-        .repo_files
-        .get(shared_architecture_domain::paths::CONTRACTS_LOCK)
-    {
+    if let Some(raw) = lock {
         let lock = match serde_json::from_str::<Value>(raw) {
             Ok(lock) => lock,
             Err(e) => {
@@ -162,4 +167,28 @@ pub(super) fn check(ctx: &Context<'_>, result: &mut Report) {
     result
         .notes
         .push(format!("contracts.toml: mode = artifact ({id}@{version})"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::Document;
+
+    #[test]
+    fn workspace_descriptor_does_not_override_an_artifact_lock() {
+        for mode in ["", "mode='workspace'"] {
+            let pin = Document::parse(format!("schema_version=1\n{mode}")).unwrap();
+            let mut ctx = Context::default();
+            ctx.toml.insert("contracts.toml", &pin);
+            let mut report = Report::default();
+            check(&ctx, &mut report);
+            assert!(report.passed());
+            assert_eq!(report.notes, ["contracts.toml: mode = workspace"]);
+            ctx.repo_files.insert(CONTRACTS_LOCK, "{}");
+            let mut report = Report::default();
+            check(&ctx, &mut report);
+            assert!(report.notes.is_empty());
+            assert!(report.failures[0].contains("workspace mode conflicts"));
+        }
+    }
 }
