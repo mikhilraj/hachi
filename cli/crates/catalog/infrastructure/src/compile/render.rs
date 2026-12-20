@@ -708,9 +708,10 @@ impl Argument {
                 syn::Lit::Char(c) => format!("{:?}", c.value()),
                 _ => return None,
             },
-            syn::Expr::Block(b)
-                if let [syn::Stmt::Expr(value, None)] = b.block.stmts.as_slice() =>
-            {
+            syn::Expr::Block(b) => {
+                let [syn::Stmt::Expr(value, None)] = b.block.stmts.as_slice() else {
+                    return None;
+                };
                 return Self::constant(value, generics);
             }
             _ => return None,

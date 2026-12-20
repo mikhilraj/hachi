@@ -53,13 +53,16 @@ fn android_text(text: &str) -> String {
             match chars.next() {
                 Some('t') => result.push('\t'),
                 Some('n') => result.push('\n'),
-                Some('u')
+                Some('u') => {
                     if let Some(hex) = chars.as_str().get(..4)
-                        && let Ok(value) = u32::from_str_radix(hex, 16) =>
-                {
-                    chars.nth(3);
-                    if let Some(ch) = char::from_u32(value) {
-                        result.push(ch);
+                        && let Ok(value) = u32::from_str_radix(hex, 16)
+                    {
+                        chars.nth(3);
+                        if let Some(ch) = char::from_u32(value) {
+                            result.push(ch);
+                        }
+                    } else {
+                        result.push('u');
                     }
                 }
                 Some(other) => result.push(other),
@@ -160,6 +163,12 @@ mod tests {
         assert_eq!(android_text(r#"Acme   Labs&#92;u0020"#), "Acme Labs ");
         assert_eq!(android_text(r#""Acme    Labs""#), "Acme    Labs");
         assert_eq!(android_text(r#"Acme\\u0041"#), r#"Acme\u0041"#);
+    }
+    #[test]
+    fn incomplete_unicode_escape_keeps_the_following_characters() {
+        assert_eq!(android_text(r"\u00"), "u00");
+        assert_eq!(android_text(r"\u00ZZ\u0041"), "u00ZZA");
+        assert_eq!(android_text(r"\u000é"), "u000é");
     }
     #[test]
     fn only_real_display_sites_are_hidden() {

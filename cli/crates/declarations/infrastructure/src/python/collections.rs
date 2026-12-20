@@ -125,7 +125,11 @@ impl Visitor<'_> {
                 self.collections[id].len = self.collections[id].len.saturating_add(1)
             }
             "discard" | "pop" | "popitem" | "remove" => self.collections[id].remove(args.first()),
-            "add" if let Some(key) = args.first() => self.collections[id].put(key),
+            "add" => {
+                if let Some(key) = args.first() {
+                    self.collections[id].put(key);
+                }
+            }
             "clear" => {
                 self.collections[id] = Collection {
                     list,
