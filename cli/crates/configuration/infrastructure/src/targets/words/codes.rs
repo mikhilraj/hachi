@@ -7,7 +7,7 @@ use shared_serialization_infrastructure::{
     serde_json::{self, Value},
     toml_edit::Item,
 };
-use shared_text_infrastructure::regex::{Regex, escape};
+use shared_text_infrastructure::regex::{Regex, RegexSet, escape};
 use std::{collections::BTreeSet, sync::LazyLock};
 
 const APP: &str = "product/contracts/error-codes.toml";
@@ -157,6 +157,10 @@ static FORMS: LazyLock<Vec<Form>> = LazyLock::new(|| {
     })
     .into()
 });
+// Most stack files contain none of these spellings. Search for all forms
+// together, then extract captures in the original declaration order.
+static PRESENT: LazyLock<RegexSet> =
+    LazyLock::new(|| RegexSet::new(FORMS.iter().map(|form| form.regex.as_str())).unwrap());
 static UPPER: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Z][A-Z0-9_]*$").unwrap());
 
 fn json_codes<'a>(value: &'a Value, prefix: &str, result: &mut Vec<(String, &'a str)>) {
@@ -203,7 +207,10 @@ fn literals(
         };
         fail.push(format!("{location}: \"{spelling}\" ({label}) is not a stack rule, worked-example or stack-local error code; name the code by role (S-59)"));
     };
+    let present = PRESENT.is_match(text);
     for index in [0, 1, 2, 9, 3, 4, 5, 6, 7, 8] {
+        // Decoded keys and values can contain escapes absent from the raw
+        // spelling. Always visit the structured data at its normal position.
         if index == 9 {
             let json;
             let mut values = Vec::new();
@@ -224,6 +231,9 @@ fn literals(
                     emit(code, &location, None);
                 }
             }
+        }
+        if !present {
+            continue;
         }
         let form = &FORMS[index];
         for cap in form.regex.captures_iter(text) {
@@ -360,4 +370,36 @@ pub(super) fn check(
             count(scanned, "stack file")
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_codes_and_declaration_order_survive_the_text_filter() {
+        let toml = r#""c\u006fde" = "\u0042OOK""#;
+        let tree = Document::parse(toml.to_owned()).unwrap();
+        let mut ctx = Context::default();
+        ctx.toml.insert("rule.toml", &tree);
+        for (path, text) in [
+            ("rule.toml", toml),
+            ("rule.json", r#"{"c\u006fde":"\u0042OOK"}"#),
+        ] {
+            let mut failures = Vec::new();
+            assert_eq!(
+                literals(&ctx, path, text, &BTreeSet::new(), "", &mut failures),
+                1
+            );
+            assert!(failures[0].contains("\"BOOK\" (code)"));
+        }
+        let text = r#""error.SEEN" "error.UNKNOWN" ERR_BAD code: "SEEN""#;
+        let mut failures = Vec::new();
+        assert_eq!(
+            literals(&ctx, "demo.rs", text, &BTreeSet::new(), "", &mut failures),
+            2
+        );
+        assert!(failures[0].contains("ERR_BAD"));
+        assert!(failures[1].contains("error.UNKNOWN"));
+    }
 }
