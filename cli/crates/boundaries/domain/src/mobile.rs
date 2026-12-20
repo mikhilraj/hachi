@@ -40,6 +40,21 @@ fn android_owner(project: &str) -> Option<(bool, Android)> {
     Some((wear, role))
 }
 
+/// The Wear feature plugin wires unit and screenshot fakes. Only the shell
+/// also declares the instrumented test dependency for TestSdkModule.
+pub(super) fn wear_surface_fakes(from: &str, cfg: &str) -> bool {
+    match android_owner(from) {
+        Some((true, Android::App)) => matches!(
+            cfg,
+            "testImplementation" | "screenshotTestImplementation" | "androidTestImplementation"
+        ),
+        Some((true, Android::Feature)) => {
+            matches!(cfg, "testImplementation" | "screenshotTestImplementation")
+        }
+        _ => false,
+    }
+}
+
 /// Check a resolved Gradle edge between colon-qualified project names.
 /// The SDK's own graph and the public/test SDK product checks run separately.
 pub fn android_violation(from: &str, to: &str, is_test: bool) -> Option<&'static str> {

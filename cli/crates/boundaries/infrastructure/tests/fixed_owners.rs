@@ -179,3 +179,47 @@ fn graphics_composition_roots_link_only_their_own_host_and_renderer() {
         }
     }
 }
+
+#[test]
+fn native_android_hosts_use_only_their_declared_test_support() {
+    const FAKES: &str = ":sdk:testing-android";
+    for (owner, cfg, dep) in [
+        ("core/common", "testImplementation", ":core:testing"),
+        ("core/testing", "testImplementation", FAKES),
+        ("baselineprofile", "testImplementation", FAKES),
+        ("wear/lint", "testImplementation", ":wear:core:testing"),
+        ("wear/lint", "testImplementation", FAKES),
+        ("wear/tile", "androidTestImplementation", FAKES),
+        ("wear/core/ui", "testImplementation", FAKES),
+        ("wear/core/data", "testImplementation", FAKES),
+        ("wear/core/preferences", "testImplementation", FAKES),
+        ("wear/core/designsystem", "testImplementation", FAKES),
+        ("wear/core/testing", "testImplementation", FAKES),
+        ("wear/feature/books", "androidTestImplementation", FAKES),
+        ("wear/feature/books/nested", "testImplementation", FAKES),
+        ("wear/app", "testFixturesApi", FAKES),
+        ("wear/app", "testApi", FAKES),
+    ] {
+        let path = format!("android/{owner}/build.gradle.kts");
+        let script = format!(r#"dependencies {{ {cfg}(project("{dep}")) }}"#);
+        let files = [(path.as_str(), script.as_str())];
+        let errors = inspect(&files);
+        assert_eq!(errors.len(), 1, "{owner} {script}: {errors:?}");
+        assert!(errors[0].contains(dep), "{errors:?}");
+        assert!(
+            inspect_with_policy(&files, false).is_empty(),
+            "{owner} {script}"
+        );
+    }
+    for (owner, dep) in [
+        ("core/preferences", ":core:testing"),
+        ("feature/books", ":core:testing"),
+        ("wear/core/data", ":wear:core:testing"),
+        ("wear/tile", ":wear:core:testing"),
+        ("sdk/books/api", FAKES),
+    ] {
+        let path = format!("android/{owner}/build.gradle.kts");
+        let script = format!(r#"dependencies {{ testImplementation(project("{dep}")) }}"#);
+        assert!(inspect(&[(&path, &script)]).is_empty(), "{owner}");
+    }
+}

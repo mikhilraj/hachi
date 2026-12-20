@@ -102,11 +102,11 @@ const SELF_TESTS: &str = include_str!("repository_parity/boundaries.cases");
 const REPOSITORIES: &str = include_str!("repository_parity/repositories.cases");
 
 #[test]
-fn historical_pin_replays_the_original_owners_and_wear_exception() {
+fn historical_pin_replays_the_original_owners_and_test_exceptions() {
     let check = policy_reader(false);
     matrix::layers(&check, false);
     for (cases, ids) in [
-        (read(SELF_TESTS, 745), &[239][..]),
+        (read(SELF_TESTS, 745), &[98, 176, 177, 239][..]),
         (read(REPOSITORIES, 88), &[38, 39][..]),
     ] {
         for id in ids {
@@ -118,19 +118,101 @@ fn historical_pin_replays_the_original_owners_and_wear_exception() {
     }
 }
 
+// The parser corpus used direct SDK fakes in successful client tests. Replay
+// each original on the legacy pin and its syntax on today's Wear shell, then
+// require an owner error at every original project reference on the new pin.
+fn client_fake_cases(cases: &mut [Case], expected: usize) {
+    let legacy = policy_reader(false);
+    let current = reader();
+    let mut checked = 0;
+    for case in cases {
+        if case.contains.is_some() || !case.findings.is_empty() {
+            continue;
+        }
+        let Some((path, script)) = case.files.iter().find(|(path, script)| {
+            path.starts_with("android/")
+                && !path.starts_with("android/sdk/")
+                && script.contains("testImplementation")
+                && script.contains(":sdk:testing-android")
+        }) else {
+            continue;
+        };
+        let (dir, file) = path.rsplit_once('/').unwrap();
+        let shell = Files::from([(
+            format!("android/wear/app/{file}"),
+            script.replace(":core:testing", ":wear:core:testing"),
+        )]);
+        let ok = Vec::<String>::new();
+        assert_eq!(legacy(&case.files), ok, "legacy {}", case.id);
+        assert_eq!(current(&shell), ok, "Wear shell {}", case.id);
+
+        let owner = dir.strip_prefix("android").unwrap().replace('/', ":");
+        for (i, line) in script
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(":sdk:testing-android"))
+        {
+            let cfg = if line.contains("androidTestImplementation") {
+                "androidTestImplementation"
+            } else {
+                "testImplementation"
+            };
+            let reason = if owner.starts_with(":wear") {
+                format!(
+                    "is outside the Wear app and feature test configurations: {owner} via {cfg}"
+                )
+            } else {
+                format!("may only be declared by :core:testing via api, not {owner} via {cfg}")
+            };
+            case.findings
+                .push(format!("{path}:{}: :sdk:testing-android {reason}", i + 1));
+        }
+        case.findings.sort();
+        checked += 1;
+    }
+    assert_eq!(checked, expected);
+}
+
 #[test]
 fn self_test_repositories() {
     let mut cases = read(SELF_TESTS, 745);
-    // Current Wear projects declare SDK fakes only in test configurations.
-    let wear = cases.iter_mut().find(|case| case.id == 239).unwrap();
-    wear.findings.push("android/wear/core/testing/build.gradle.kts:2: :sdk:testing-android is a test-only sdk project declared outside a test configuration".into());
+    client_fake_cases(&mut cases, 31);
+    for (id, finding) in [
+        (
+            98,
+            "android/core/common/build.gradle.kts:2: JVM project :core:common may not depend on Android library :core:testing",
+        ),
+        (
+            176,
+            "android/baselineprofile/build.gradle.kts:2: :baselineprofile may not depend on test support project :core:testing",
+        ),
+        (
+            177,
+            "android/baselineprofile/build.gradle.kts:2: :baselineprofile may not depend on test support project :sdk:testing",
+        ),
+        (
+            239,
+            "android/wear/core/testing/build.gradle.kts:2: :sdk:testing-android is a test-only sdk project declared outside a test configuration",
+        ),
+    ] {
+        cases
+            .iter_mut()
+            .find(|case| case.id == id)
+            .unwrap()
+            .findings
+            .push(finding.into());
+    }
+    // A direct test dependency and a production one on the same line.
+    cases.iter_mut().find(|c| c.id == 302).unwrap().count = Some(2);
     boundaries(cases);
 }
 
 #[test]
 fn shared_lexer_and_additional_expressions() {
     matrix::lexer(reader());
-    boundaries(read(include_str!("repository_parity/lexer.cases"), 22));
+    let mut cases = read(include_str!("repository_parity/lexer.cases"), 22);
+    client_fake_cases(&mut cases, 3);
+    boundaries(cases);
 }
 
 #[test]

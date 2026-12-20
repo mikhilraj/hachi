@@ -59,9 +59,19 @@ fn testing(from: &str, to: &str, cfg: &str, test: bool, policy: ModulePolicy) ->
     } else if is_sdk && to == ":sdk:testing-android" && test && sdk::jvm(from) {
         format!("JVM SDK project {from} may not depend on {to}")
     } else if to == ":sdk:testing" && matches!(target(from), Some("kotlin-app" | "wear-app")) {
-        format!(
-            "{to} is a test-only sdk project reserved for SDK tests, use :sdk:testing-android in {from} tests"
-        )
+        let reason = match (policy, from) {
+            (ModulePolicy::DddV1, ":core:common" | ":wear:core:common") => {
+                "JVM hosts cannot use :sdk:testing-android either"
+            }
+            (ModulePolicy::DddV1, _) if target(from) == Some("kotlin-app") => {
+                "phone tests use :sdk:testing-android through :core:testing"
+            }
+            (ModulePolicy::DddV1, _) if !crate::mobile::wear_surface_fakes(from, cfg) => {
+                "only Wear app and feature tests use :sdk:testing-android"
+            }
+            _ => &format!("use :sdk:testing-android in {from} tests"),
+        };
+        format!("{to} is a test-only sdk project reserved for SDK tests, {reason}")
     } else if test && (cfg.starts_with("test") || cfg.starts_with("androidTest"))
         || cfg == "screenshotTestImplementation"
             && (from == ":wear:app" || from.starts_with(":wear:feature:"))
@@ -112,7 +122,30 @@ pub fn violations_with_policy(
         ));
     }
     let test = config::test(cfg);
+    let current = policy == ModulePolicy::DddV1;
     let extra = match to {
+        ":sdk:testing" | ":sdk:testing-android" | ":core:testing" | ":wear:core:testing"
+            if current && matches!(from, ":baselineprofile" | ":wear:lint") =>
+        {
+            Some(format!(
+                "{from} may not depend on test support project {to}"
+            ))
+        }
+        ":core:testing" if current && test && from == ":core:common" => Some(format!(
+            "JVM project {from} may not depend on Android library {to}"
+        )),
+        // Phone tests reach the SDK fakes through :core:testing's main api
+        // edge. Wear declares them directly in the app and the feature plugin.
+        ":sdk:testing-android" if current && test && source == "kotlin-app" => Some(format!(
+            "{to} may only be declared by :core:testing via api, not {from} via {cfg}"
+        )),
+        ":sdk:testing-android" if current && test && source == "wear-app" => {
+            (!crate::mobile::wear_surface_fakes(from, cfg)).then(|| {
+                format!(
+                    "{to} is outside the Wear app and feature test configurations: {from} via {cfg}"
+                )
+            })
+        }
         ":sdk:testing" | ":sdk:testing-android" => testing(from, to, cfg, test, policy),
         ":core:testing" if source == "kotlin-app" && from != ":baselineprofile" && !test => {
             Some(format!("{to} is declared by a non-test configuration"))
