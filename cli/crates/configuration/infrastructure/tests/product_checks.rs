@@ -71,6 +71,30 @@ fn stack_citations_cannot_depend_on_product_and_fills_target_stack_rows() {
 }
 
 #[test]
+fn marker_report_only_names_the_script_on_legacy_stacks() {
+    use shared_architecture_domain::gates;
+
+    fixture(&[(gates::PATH, gates::FORMAT)], |ctx| {
+        let report = confirm_markers(ctx);
+        assert_eq!(
+            report.notes,
+            [
+                "not scanned: stack/_blueprints/, product/_blueprints/, STACK.md, templates/onboarding.toml and the two ledgers"
+            ]
+        );
+    });
+    fixture(&[("scripts/check_config.py", "")], |ctx| {
+        let report = confirm_markers(ctx);
+        assert_eq!(
+            report.notes,
+            [
+                "not scanned: stack/_blueprints/, product/_blueprints/, STACK.md, templates/onboarding.toml, stack/scripts/check_config.py and the two ledgers"
+            ]
+        );
+    });
+}
+
+#[test]
 fn markers_bind_visible_ids_once_and_do_not_borrow_from_previous_markers() {
     let marker = "confirm";
     let lines = format!(

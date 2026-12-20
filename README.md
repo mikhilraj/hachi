@@ -501,7 +501,11 @@ Omit `--dry-run` to write the tree. With `--git-init`, the export starts a new h
 <details>
 <summary><strong>Local Stack Validation (Contributors)</strong></summary>
 
-When working inside a clone of this repository:
+The full contributor suite uses `python3` to check repaired Python examples
+against the language's own parser. Installing Node.js also enables the structure
+explorer's JavaScript regression test. The native gates run without either tool.
+
+Run these commands inside a clone of this repository.
 
 ```sh
 # Build the binary being tested. Run these commands in the Hachi checkout.

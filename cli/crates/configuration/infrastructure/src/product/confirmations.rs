@@ -4,6 +4,7 @@ use configuration_domain::product::{
     confirmation::{cited, visible},
     example_app,
 };
+use shared_architecture_domain::gates;
 use std::collections::BTreeMap;
 
 fn statuses(ctx: &Context<'_>, path: &str) -> BTreeMap<String, String> {
@@ -114,6 +115,13 @@ pub fn confirm_markers(ctx: &Context<'_>) -> Report {
             ranked(&counts.iter().map(|(k, &n)| (k.as_str(), n)).collect(), 12)
         ));
     }
-    result.notes.push("not scanned: stack/_blueprints/, product/_blueprints/, STACK.md, templates/onboarding.toml, stack/scripts/check_config.py and the two ledgers".into());
+    let legacy_checker = if ctx.citation_files.contains_key(gates::PATH) {
+        ""
+    } else {
+        ", stack/scripts/check_config.py"
+    };
+    result.notes.push(format!(
+        "not scanned: stack/_blueprints/, product/_blueprints/, STACK.md, templates/onboarding.toml{legacy_checker} and the two ledgers"
+    ));
     result
 }

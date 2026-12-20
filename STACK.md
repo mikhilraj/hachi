@@ -296,7 +296,7 @@ and fenced samples and reports their physical file lines. It skips marked wrong 
 placeholders. Excerpts still get name and member checks, but skip conformance. Inline descriptions
 in example notes and detail lists are prose.
 
-The check compares names and declaration shapes. It uses Python's syntax tree for imports,
+The check compares names and declaration shapes. It uses RustPython's syntax tree for imports,
 scopes and calls when a sample parses on its own, and a lexical scan for fragments. For
 TypeScript it follows lexical bindings, explicit exports, simple aliases and declared object
 and static members. It matches an imported module to a template by file stem when possible.
