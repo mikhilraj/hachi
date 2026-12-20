@@ -1736,7 +1736,19 @@ impl Compiler {
         let mut missing = BTreeSet::new();
         let language =
             symbols::language(&output).unwrap_or_else(|| rel.split('/').next().unwrap_or(target));
-        let mut raw = template(&doc, mode, 0, &values)?;
+        // A native companion needs its own reviewed plan. A request for a
+        // .build file must never put Goose source into the linker sidecar.
+        let mut raw = if language == "goose" && output.ends_with(".build") {
+            let name = output.rsplit('/').next().unwrap_or_default();
+            doc.get("build_sidecar")
+                .filter(|sidecar| field(sidecar, "filename") == name)
+                .and_then(|sidecar| sidecar.get("content")?.as_str())
+                .filter(|content| !content.trim().is_empty())
+                .ok_or_else(|| invalid("template has no matching Goose build sidecar"))?
+                .to_owned()
+        } else {
+            template(&doc, mode, 0, &values)?
+        };
         if raw.contains("...") {
             raw = body_slots(&raw, language, mode)?;
         }

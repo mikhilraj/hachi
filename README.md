@@ -216,7 +216,7 @@ args = ["mcp"]
 | `hachi_inspect_artifacts` | Yes | Inspects source symbols, signatures, and comment-schema bindings across active targets |
 | `hachi_finalize_product` | Yes | Validates cross-target `product/contracts/*.toml` bindings & owners and previews TOML finalisation patches |
 | `hachi_scaffold` | Yes | Previews repository release files (`kind: "oss"`), layouts, modules, features, layers and artifacts |
-| `hachi_render_artifact` | Yes | Compiles `skeleton`, `stub`, or `complete` artifacts from typed template metadata |
+| `hachi_render_artifact` | Yes | Previews one `skeleton`, `stub`, or `complete` artifact. For native Goose targets, request the declared `main.build` or `sdk.build` from the same entry template in a separate preview. |
 | `hachi_docs` | Yes | Runs comment-schema lookup, rendering, signature-vs-doc drift audit, and repair-preview |
 | `hachi_audit` | Yes | Audits structural, contract, override, documentation, and stack-upgrade drift (`json` or `sarif`) |
 | `hachi_trace` | Yes | Bidirectional source-aware traceability across contracts, rules, modules, features, files, and symbols |

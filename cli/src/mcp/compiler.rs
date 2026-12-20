@@ -81,7 +81,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "hachi_render_artifact",
-        description: "Preview a code template with literal substitutions. Unfilled fields remain questions.",
+        description: "Preview one code template with literal substitutions. For a Goose build companion, request its declared .build filename as output_path in a separate preview. Unfilled fields remain questions.",
         keys: &[
             "repo_dir",
             "target",

@@ -1236,6 +1236,66 @@ fn runtime_templates_render_their_literal_code() {
 }
 
 #[test]
+fn goose_sidecars_are_separate_explicit_artifacts() {
+    let tmp = fixture();
+    let stack = tmp.path().join(".code-generation-config/stack");
+    let cases = [
+        ("goose-backend", "main", "main"),
+        ("goose-runtime", "main", "main"),
+        ("goose-sdk", "composition", "sdk"),
+    ];
+    for (target, template, _) in cases {
+        shipped(
+            &stack,
+            &format!("{target}/code-structures/goose/composition_root/{template}.toml"),
+        );
+    }
+    shipped(
+        &stack,
+        "goose-runtime/code-structures/goose/composition_root/wiring.toml",
+    );
+    let mut session = open(tmp.path());
+    for (target, template, stem) in cases {
+        let path = format!("goose/composition_root/{template}.toml");
+        let args = |name: &str| {
+            json!({
+                "target": target, "template_path": path, "mode": "complete",
+                "output_path": format!("{target}/{name}"),
+                "substitutions": {"module":"books","c_prefix":"demo"}
+            })
+        };
+        let plan =
+            tool_payload(&session.call("hachi_render_artifact", args(&format!("{stem}.build"))));
+        let doc = fs::read_to_string(stack.join(format!("{target}/code-structures/{path}")))
+            .unwrap()
+            .parse::<toml::Value>()
+            .unwrap();
+        assert_eq!(plan["operations"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            plan["operations"][0]["content"],
+            doc["build_sidecar"]["content"].as_str().unwrap()
+        );
+        assert_eq!(plan["next_questions"], json!([]));
+        let source =
+            tool_payload(&session.call("hachi_render_artifact", args(&format!("{stem}.goose"))));
+        assert_eq!(source["operations"].as_array().unwrap().len(), 1);
+        let content = source["operations"][0]["content"].as_str().unwrap();
+        assert!(content.contains("import ") && !content.contains("c_sources"));
+        let wrong = session.call("hachi_render_artifact", args("other.build"));
+        assert_eq!(wrong["result"]["isError"], true, "{wrong}");
+    }
+    let missing = session.call(
+        "hachi_render_artifact",
+        json!({
+            "target":"goose-runtime","template_path":"goose/composition_root/wiring.toml",
+            "mode":"complete", "output_path":"goose-runtime/wiring.build"
+        }),
+    );
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    session.finish();
+}
+
+#[test]
 fn goose_declaration_docs_preserve_the_module_header() {
     let schema = "goose-backend/comment-structures/composition_root/function.toml";
     let tmp = schema_repo("goose-backend", schema);
