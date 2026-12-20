@@ -100,7 +100,8 @@ pub fn placement(target: &str, path: &str) -> Option<String> {
 }
 
 /// Verify the owning crate from the source path even in an incomplete checkout.
-/// The first src/ is the crate root. Deeper names belong to the crate itself.
+/// Prefer a recognized package before falling back to an invalid slot for
+/// diagnostics. A feature called src can precede the source directory.
 fn cargo_slot(path: &str) -> Option<String> {
     use crate::cargo;
     if path.starts_with("contracts/src/") {
@@ -117,7 +118,8 @@ fn cargo_slot(path: &str) -> Option<String> {
     if matches!(root, "sdk" | SDK_HOST | "backend") && rest.starts_with("shared/kernel/") {
         return None;
     }
-    let (crate_path, _) = path.split_once("/src/")?;
+    let crate_path = cargo::source_package(path)
+        .or_else(|| path.split_once("/src/").map(|(parent, _)| parent))?;
     cargo::enclosure(crate_path, &cargo::Manifest::default())
         .or_else(|| cargo::workspace_placement(crate_path))
 }

@@ -21,6 +21,24 @@ fn member(dir: &str) -> Option<&str> {
     (base == SDK_HOST || workspace(base) == Some(base)).then_some(name)
 }
 
+/// Recognize production Rust sources even in a partial repository snapshot.
+pub fn source_package(path: &str) -> Option<&str> {
+    if !path.ends_with(".rs") {
+        return None;
+    }
+    let root = workspace(path)?;
+    // A module or capability may itself be named "src".
+    path.match_indices("/src/")
+        .map(|(i, _)| &path[..i])
+        .chain(path.strip_suffix("/build.rs"))
+        .find(|&dir| {
+            dir == root
+                || dir == SDK_HOST
+                || role(dir).is_some()
+                || member(dir).is_some() && Unit::path(dir).is_some()
+        })
+}
+
 /// A Cargo target compiles the file as part of its own package. Permission to
 /// depend on another crate never grants permission to adopt its source root.
 pub fn target_source_problem(dir: &str, raw: &str, resolved: Option<&str>) -> Option<String> {

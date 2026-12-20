@@ -58,6 +58,7 @@ pub(crate) fn selected(path: &str, current: bool) -> bool {
     }
     path.ends_with(".swift")
         || cargo::is_input(path)
+        || (current && boundaries_domain::cargo::source_package(path).is_some())
         || abi::is_input(path)
         || gradle::is_input(path)
         || web::is_input(path)

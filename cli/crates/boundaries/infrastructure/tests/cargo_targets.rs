@@ -249,7 +249,8 @@ fn resolve_aliases_before_dot_dot_and_reject_cycles() {
         include_str!("../../../../../_cross_target/design-rules/organization/monorepo-layout.toml"),
     )
     .unwrap();
-    let paths = BTreeSet::from([DOMAIN.to_owned()]);
+    let lib = "backend/crates/orders/domain/src/lib.rs";
+    let paths = BTreeSet::from([DOMAIN.to_owned(), lib.to_owned()]);
     let links = BTreeMap::from([
         (
             "backend/crates/orders/domain/local".into(),
@@ -261,11 +262,20 @@ fn resolve_aliases_before_dot_dot_and_reject_cycles() {
         ),
         ("backend/crates/orders/domain/cycle".into(), "cycle".into()),
     ]);
-    let sources = BTreeMap::from([(
-        DOMAIN.to_owned(),
-        "package.build='cycle'\nlib.path='local/../lib.rs'\n[[bin]]\npath='foreign/../src/lib.rs'"
-            .into(),
-    )]);
+    let sources = BTreeMap::from([
+        (
+            DOMAIN.to_owned(),
+            "package.build='cycle'\nlib.path='local/../lib.rs'\n[[bin]]\npath='foreign/../src/lib.rs'"
+                .into(),
+        ),
+        (
+            lib.into(),
+            r#"include!("../local/../helper.rs");
+               #[path="../foreign/../src/driver.rs"] mod driver;
+               include!("../cycle/helper.rs");"#
+                .into(),
+        ),
+    ]);
     let findings = check(
         &Snapshot {
             root: "/repo",
@@ -278,7 +288,19 @@ fn resolve_aliases_before_dot_dot_and_reject_cycles() {
         &rules,
     )
     .violations;
-    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert_eq!(findings.len(), 4, "{findings:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|s| s.contains(&format!("{lib}:2:")) && s.contains("infrastructure")),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|s| s.contains(&format!("{lib}:3:")) && s.contains("outside the repo")),
+        "{findings:?}"
+    );
     assert!(
         findings
             .iter()
@@ -291,4 +313,81 @@ fn resolve_aliases_before_dot_dot_and_reject_cycles() {
             .any(|s| s.contains(":4:") && s.contains("infrastructure")),
         "{findings:?}"
     );
+}
+
+#[test]
+fn rust_source_references_obey_the_same_package_boundary() {
+    let domain = "backend/crates/orders/domain/src/lib.rs";
+    for (file, source) in [
+        (
+            domain,
+            "#[path = \"../../infrastructure/src/helper.rs\"]\nmod helper;",
+        ),
+        (
+            domain,
+            "#[cfg_attr(all(), path = \"../../infrastructure/src/helper.rs\")] mod helper;",
+        ),
+        (
+            domain,
+            r#"#[r#cfg_attr(true, r#path="../../infrastructure/src/helper.rs")] mod helper;"#,
+        ),
+        (
+            domain,
+            r#"fn f() { #[path="../../infrastructure/src/helper.rs"] mod helper; }"#,
+        ),
+        (
+            domain,
+            r#"mod nested { #[path="../../../infrastructure/src/helper.rs"] mod helper; }"#,
+        ),
+        (
+            domain,
+            r#"#[path="nested/another"] mod nested { #[path="../../../../infrastructure/src/helper.rs"] mod helper; }"#,
+        ),
+        (
+            "backend/crates/src/domain/src/lib.rs",
+            r#"::std::r#include!("../../infrastructure/src/helper.rs");"#,
+        ),
+        (
+            domain,
+            "::core::include!(\"../../infrastructure/src/helper.rs\");",
+        ),
+        (
+            domain,
+            "std::include!(\"../../infrastructure/src/helper.rs\");",
+        ),
+        (
+            domain,
+            "include /* file */ !(r#\"../../../payments/domain/src/helper.rs\"#,);",
+        ),
+        (
+            "sdk/src/lib.rs",
+            "include!(\"../crates/orders/domain/src/helper.rs\");",
+        ),
+        (
+            "backend/crates/orders/domain/build.rs",
+            "#[path=\"../application/src/helper.rs\"] mod helper;",
+        ),
+    ] {
+        let files = [(file, source)];
+        assert!(inspect_with_policy(&files, false).is_empty());
+        let problems = inspect(&files);
+        assert_eq!(problems.len(), 1, "{file}: {source}: {problems:?}");
+        assert!(
+            problems[0].starts_with(&format!("{file}:1:")) && problems[0].contains("helper.rs"),
+            "{problems:?}"
+        );
+    }
+    let local = r##"
+        #[path = "../src/helper.rs"] mod helper;
+        #[cfg_attr(unix, path = "local.rs")] mod platform;
+        include!("local.rs");
+        mod nested { #[path="../../local.rs"] mod helper; }
+        #[path="nested/another"] mod with_base { #[path="../../../local.rs"] mod helper; }
+        other::include!("../../infrastructure/src/helper.rs");
+        include_str!("../../infrastructure/src/helper.rs");
+        include!(concat!(env!("OUT_DIR"), "/generated.rs"));
+        // include!("../../infrastructure/src/helper.rs");
+        const EXAMPLE: &str = r#"#[path = "../../infrastructure/src/helper.rs"] mod helper;"#;
+    "##;
+    assert!(inspect(&[(domain, local)]).is_empty());
 }

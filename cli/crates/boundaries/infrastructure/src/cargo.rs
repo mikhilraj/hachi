@@ -5,7 +5,7 @@ mod sanctions;
 use crate::inspect::Snapshot;
 use boundaries_domain::{
     Finding,
-    cargo::Sanctions,
+    cargo::{Sanctions, source_package, target_source_problem},
     registry::{ModulePolicy, Registry},
 };
 use shared_architecture_domain::paths::SDK_HOST;
@@ -16,6 +16,35 @@ pub fn is_input(path: &str) -> bool {
         && !path.starts_with("sdk/fuzz/")
         && !boundaries_domain::registry::is_configuration(path))
         || sanctions::is_input(path)
+}
+
+fn source_references(
+    snapshot: &Snapshot<'_>,
+    dir: &str,
+    path: &str,
+    source: &str,
+    mut report: impl FnMut(Finding),
+) {
+    let paths = match shared_syntax_infrastructure::rust::source_paths(path.as_ref(), source) {
+        Ok(paths) => paths,
+        Err(e) => {
+            report(Finding {
+                line: e.span().start().line,
+                message: format!("cannot parse Rust source references: {e}"),
+            });
+            return;
+        }
+    };
+    let base = path.rsplit_once('/').unwrap().0;
+    for (line, raw) in paths {
+        let dest = crate::paths::project(snapshot.root, base, &raw, snapshot.links);
+        if let Some(reason) = target_source_problem(dir, &raw, dest.as_deref()) {
+            report(Finding {
+                line,
+                message: format!("Rust source {reason}"),
+            });
+        }
+    }
 }
 
 pub fn check<'a>(
@@ -47,6 +76,12 @@ pub fn check<'a>(
     let mut manifests = BTreeMap::new();
     let mut sanctioned = Sanctions::new();
     for (path, source) in snapshot.sources {
+        if current && let Some(dir) = source_package(path) {
+            source_references(snapshot, dir, path, source, |issue| {
+                findings.push((path.as_str(), issue))
+            });
+            continue;
+        }
         if !is_input(path) {
             continue;
         }

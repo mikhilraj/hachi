@@ -6,7 +6,7 @@ mod wire;
 
 use crate::registry::{ModulePolicy, Registry};
 pub use layout::{Unit, enclosure, role};
-pub use owners::{Ownership, target_source_problem, workspace_placement};
+pub use owners::{Ownership, source_package, target_source_problem, workspace_placement};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

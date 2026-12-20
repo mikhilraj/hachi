@@ -1,4 +1,4 @@
-//! Guard Hachi's own direct dependencies, independently of consumer target rules.
+//! Guard Hachi's production source ownership and direct dependencies.
 //! Cargo expands workspace inheritance and reports the real package name even
 //! for renamed, optional and target-specific declarations. Inspect every row,
 //! including build and dev dependencies, without resolving a host feature set.
@@ -32,6 +32,8 @@ struct Package {
 #[derive(Deserialize)]
 #[serde(crate = "shared_serialization_infrastructure::serde")]
 struct Target {
+    #[serde(default)]
+    kind: Vec<String>,
     src_path: PathBuf,
 }
 
@@ -189,6 +191,37 @@ fn allowed(members: &Members, from: &str, dep: &Dependency) -> bool {
     }
 }
 
+type Owners<'a> = BTreeMap<PathBuf, &'a str>;
+
+fn source_owner<'a>(owners: &Owners<'a>, path: &Path) -> Option<&'a str> {
+    path.canonicalize()
+        .ok()?
+        .ancestors()
+        .find_map(|dir| owners.get(dir).copied())
+}
+
+fn check_source(
+    owners: &Owners<'_>,
+    package: &str,
+    path: &Path,
+    source: &str,
+    errors: &mut Vec<String>,
+) {
+    let paths = shared_syntax_infrastructure::rust::source_paths(path, source)
+        .unwrap_or_else(|e| panic!("cannot parse {}: {e}", path.display()));
+    for (line, raw) in paths {
+        let dest = path.parent().unwrap().join(&raw);
+        let owner = source_owner(owners, &dest);
+        if owner != Some(package) {
+            errors.push(format!(
+                "{package} {}:{line}: {raw} belongs to {}",
+                path.display(),
+                owner.unwrap_or("no resolved workspace member"),
+            ));
+        }
+    }
+}
+
 fn violations(workspace: Workspace) -> Vec<String> {
     let root = workspace.workspace_root.canonicalize().unwrap();
     assert_eq!(
@@ -222,12 +255,13 @@ fn violations(workspace: Workspace) -> Vec<String> {
     for pkg in &workspace.packages {
         // Cargo can redirect any target independently of its manifest. The
         // nearest physical member wins, including under the root CLI package.
+        let src = members[&pkg.name].0.join("src");
+        let mut production = Vec::new();
+        if src.is_dir() {
+            production.push(src.clone());
+        }
         for target in &pkg.targets {
-            let owner = target
-                .src_path
-                .canonicalize()
-                .ok()
-                .and_then(|source| source.ancestors().find_map(|dir| owners.get(dir).copied()));
+            let owner = source_owner(&owners, &target.src_path);
             if owner != Some(pkg.name.as_str()) {
                 errors.push(format!(
                     "{} target {} belongs to {}",
@@ -235,6 +269,37 @@ fn violations(workspace: Workspace) -> Vec<String> {
                     target.src_path.display(),
                     owner.unwrap_or("no resolved workspace member"),
                 ));
+            } else if target
+                .kind
+                .iter()
+                .any(|k| !matches!(k.as_str(), "test" | "example" | "bench"))
+                && !target.src_path.starts_with(&src)
+            {
+                production.push(target.src_path.clone());
+            }
+        }
+        // Cargo metadata does not enumerate #[path] modules or include! input.
+        while let Some(path) = production.pop() {
+            if path.is_symlink() && source_owner(&owners, &path) != Some(pkg.name.as_str()) {
+                errors.push(format!(
+                    "{} source link {} leaves its package",
+                    pkg.name,
+                    path.display()
+                ));
+            } else if path.is_dir() && !path.is_symlink() {
+                for entry in path.read_dir().unwrap() {
+                    let entry = entry.unwrap();
+                    let kind = entry.file_type().unwrap();
+                    if kind.is_dir()
+                        || kind.is_symlink() && entry.path().is_dir()
+                        || entry.path().extension().is_some_and(|s| s == "rs")
+                    {
+                        production.push(entry.path());
+                    }
+                }
+            } else if path.is_file() {
+                let source = std::fs::read_to_string(&path).unwrap();
+                check_source(&owners, &pkg.name, &path, &source, &mut errors);
             }
         }
         for dep in &pkg.dependencies {
@@ -423,4 +488,38 @@ fn target_entry_points_belong_to_the_innermost_member() {
             "{errors:?}"
         );
     }
+}
+
+#[test]
+fn source_modules_cannot_borrow_a_peer_or_inner_member() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    let gates = root.join("crates/gates/domain");
+    let workflow = root.join("crates/workflow/domain");
+    let owners = BTreeMap::from([
+        (root.clone(), "hachi"),
+        (gates, "gates-domain"),
+        (workflow.clone(), "workflow-domain"),
+    ]);
+    let mut errors = Vec::new();
+    check_source(
+        &owners,
+        "hachi",
+        &root.join("src/main.rs"),
+        r#"#[path = "../crates/gates/domain/src/lib.rs"] mod gates;"#,
+        &mut errors,
+    );
+    check_source(
+        &owners,
+        "workflow-domain",
+        &workflow.join("src/lib.rs"),
+        r#"include!("../../../gates/domain/src/lib.rs");"#,
+        &mut errors,
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors.iter().all(|e| e.ends_with("gates-domain")),
+        "{errors:?}"
+    );
 }

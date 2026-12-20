@@ -143,7 +143,15 @@ pub fn run_with_index(
     };
     worktree.visit(selected, |path, kind, file| {
         if let Some(f) = file {
-            sources.insert(path.to_owned(), source(f, path)?);
+            let text = source(f, path)?;
+            // Keep every tracked path. Only the ABI and Rust ownership
+            // readers need the contents of Rust source files.
+            if !path.ends_with(".rs")
+                || crate::abi::is_input(path)
+                || shared_syntax_infrastructure::rust::may_reference_source(&text)
+            {
+                sources.insert(path.to_owned(), text);
+            }
         } else if kind != Some(EntryKind::File) {
             if selected(path) && kind.is_some() {
                 return Err(HachiError::GateScope(format!(
