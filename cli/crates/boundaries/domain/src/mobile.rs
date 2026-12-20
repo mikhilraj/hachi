@@ -313,13 +313,45 @@ pub fn swift_product_problem(path: &str, module: &str) -> Option<&'static str> {
         return watch_entry_problem(path, module).or_else(|| app_entry_problem(path, module));
     };
     let (target, _) = source.split_once('/')?;
+    swift_target_problem(workspace, target, module, false)
+}
+
+pub(super) fn swift_target_problem(
+    workspace: &str,
+    target: &str,
+    module: &str,
+    manifest: bool,
+) -> Option<&'static str> {
     if module == target {
         return None;
     }
     let allowed = match workspace {
         "ios/swift-sdk" => {
+            // Every SDK manifest edge resolves to a package target. A source
+            // file alone can also import platform modules such as Foundation.
+            if let Some((project, _)) = target.split_once("SdkFFI")
+                && !project.is_empty()
+            {
+                let dep = module.strip_prefix(project);
+                if !manifest && !dep.is_some_and(|name| name.starts_with("Sdk")) {
+                    return None;
+                }
+                return (!dep.is_some_and(|name| {
+                    matches!(name, "Core" | "CoreFFI") || name.starts_with("SdkFFI")
+                }))
+                .then_some(
+                    "generated Swift bindings may depend only on Core, CoreFFI or sibling bindings",
+                );
+            }
+            if manifest
+                && let Some(project) = target.strip_suffix("CoreFFI")
+                && !project.is_empty()
+                && module.strip_prefix(project) != Some("Core")
+            {
+                return Some("the Swift SDK Clang bridge may depend only on its Core binary");
+            }
             let (project, role) = target.split_once("Sdk")?;
-            if project.is_empty() || role.starts_with("FFI") {
+            if project.is_empty() {
                 return None;
             }
             // SDK domains are Foundation-only. These platform modules are

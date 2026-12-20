@@ -245,6 +245,9 @@ fn grant(root: &str, dir: &str, name: &str, kind: Kind, cli: bool) -> Option<boo
         }
         _ => {
             let capability = match (root, name) {
+                ("desktop", "tokio") => "tauri",
+                ("desktop", "windows" | "zbus" | "keyring" | "zeroize" | "getrandom") => "platform",
+                ("desktop", "tracing" | "tracing-subscriber" | "tracing-appender") => "logging",
                 ("backend" | "sdk", "tokio" | "tokio-util") => "async",
                 ("backend" | "sdk", "uuid") => "id",
                 ("backend" | "sdk", "reqwest") => "http",

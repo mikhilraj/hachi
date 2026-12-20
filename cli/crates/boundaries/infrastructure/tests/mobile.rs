@@ -251,3 +251,62 @@ fn app_entry_points_link_the_shell_and_leave_sdk_access_to_it() {
         }
     }
 }
+
+#[test]
+fn swift_generated_namespaces_and_clang_stay_below_the_sdk_layers() {
+    const MANIFEST: &str = "ios/swift-sdk/Package.swift";
+    const CHECKER: &str = "ios/swift-sdk/Scripts/check_boundaries.py";
+    const BINDINGS: &str = "ios/swift-sdk/Sources/DemoSdkFFIBooks/Books.swift";
+    let package = r#"import PackageDescription
+let package = Package(name: "DemoSdk",
+    products: [.library(name: "DemoSdk", targets: ["DemoSdk"])],
+    targets: [
+        .target(name: "DemoSdk", dependencies: ["DemoSdkSharedCoreInfrastructure", "DemoSdkBooksDomain"]),
+        .target(name: "DemoSdkBooksDomain"),
+        .target(name: "DemoSdkSharedCoreInfrastructure", dependencies: ["DemoSdkSharedFFIInfrastructure"]),
+        .target(name: "DemoSdkSharedFFIInfrastructure", dependencies: ["DemoSdkFFIBooks", "DemoCoreFFI", "DemoCore"]),
+        .target(name: "DemoSdkFFIBooks", dependencies: ["DemoCoreFFI", "DemoCore", "DemoSdkFFICore"]),
+        .target(name: "DemoSdkFFICore", dependencies: ["DemoCoreFFI", "DemoCore"]),
+        .target(name: "DemoCoreFFI", dependencies: ["DemoCore"]),
+        .binaryTarget(name: "DemoCore", path: "Artifacts/DemoCore.xcframework")
+    ])"#;
+    let imports = "import Foundation\nimport DemoCoreFFI\nimport DemoSdkFFICore";
+    let valid = [
+        (MANIFEST, package),
+        (CHECKER, "# fixture"),
+        (BINDINGS, imports),
+    ];
+    for current in [true, false] {
+        assert_eq!(inspect_with_policy(&valid, current), Vec::<String>::new());
+    }
+    for (source, line) in [("DemoSdkFFIBooks", 9), ("DemoCoreFFI", 11)] {
+        let prefix = format!(r#".target(name: "{source}", dependencies: ["#);
+        let bad = package.replace(&prefix, &format!(r#"{prefix}"DemoSdkBooksDomain", "#));
+        let files = [(MANIFEST, bad.as_str()), (CHECKER, "# fixture")];
+        assert_eq!(inspect_with_policy(&files, false), Vec::<String>::new());
+        let errors = inspect(&files);
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert!(
+            errors[0].contains(&format!(
+                "{MANIFEST}:{line}: SwiftPM target edge {source} -> DemoSdkBooksDomain"
+            )),
+            "{errors:?}"
+        );
+    }
+    // Every declared SwiftPM dependency here is a local target. An extra
+    // target without the SDK prefix is still outside the generated bridge.
+    let helper = package.replace(
+        r#".target(name: "DemoSdkFFIBooks", dependencies: ["#,
+        r#".target(name: "Utility"), .target(name: "DemoSdkFFIBooks", dependencies: ["Utility", "#,
+    );
+    let files = [(MANIFEST, helper.as_str()), (CHECKER, "# fixture")];
+    assert!(inspect_with_policy(&files, false).is_empty());
+    let errors = inspect(&files);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("DemoSdkFFIBooks -> Utility"));
+    current_only(
+        BINDINGS,
+        "import Foundation\nimport DemoSdkBooksDomain",
+        ":2: import DemoSdkBooksDomain",
+    );
+}

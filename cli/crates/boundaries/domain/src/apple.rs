@@ -70,8 +70,7 @@ pub fn current_edge_problem(
         {
             return None;
         }
-        let path = format!("{workspace}/Sources/{src}/Package.swift");
-        if let Some(reason) = mobile::swift_product_problem(&path, dst) {
+        if let Some(reason) = mobile::swift_target_problem(workspace, src, dst, true) {
             return Some(reason);
         }
     }

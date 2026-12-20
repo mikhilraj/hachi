@@ -132,3 +132,37 @@ fn version_only_external_crate_cannot_hide_behind_a_local_package_of_the_same_na
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("external crate 'serde'"));
 }
+
+#[test]
+fn desktop_runtime_platform_and_logging_crates_have_fixed_owners() {
+    for (name, owner) in [
+        ("tokio", "tauri"),
+        ("windows", "platform"),
+        ("zbus", "platform"),
+        ("keyring", "platform"),
+        ("zeroize", "platform"),
+        ("getrandom", "platform"),
+        ("tracing", "logging"),
+        ("tracing-subscriber", "logging"),
+        ("tracing-appender", "logging"),
+    ] {
+        let root = format!("[workspace.dependencies]\nalias={{package='{name}',version='1'}}");
+        for capability in [owner, "json"] {
+            let path = format!("desktop/crates/shared/{capability}/infrastructure/Cargo.toml");
+            let files = [
+                ("desktop/Cargo.toml", root.as_str()),
+                (path.as_str(), "[dependencies]\nalias.workspace=true"),
+            ];
+            assert!(inspection::inspect_with_policy(&files, false).is_empty());
+            let findings = inspect(&files);
+            assert_eq!(
+                findings.is_empty(),
+                capability == owner,
+                "{name} {path}: {findings:?}"
+            );
+            if capability != owner {
+                assert!(findings[0].contains(&format!("external crate '{name}'")));
+            }
+        }
+    }
+}
