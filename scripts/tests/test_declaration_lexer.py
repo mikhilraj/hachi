@@ -675,6 +675,41 @@ extension Other { var item: Element? { nil } }"""
 
 
 class DeclarationVisibilityTests(unittest.TestCase):
+    def test_native_type_uses_report_unresolved_declarations(self):
+        for lang, code in (
+            ("cpp", "using Alias = MissingType;"),
+            ("cpp", "struct Item { std::optional<MissingType> value; };"),
+            ("cpp", "struct Item { std::vector<std::optional<models::MissingType>> values; };"),
+            ("cpp", "class Derived final : public detail::MissingType {};"),
+            ("cpp", "struct Client { MissingType load() const; };"),
+            ("cpp", "auto load() -> MissingType;"),
+            ("cpp", "MissingType* load();"),
+            ("cpp", "struct Client { const MissingType& load(); };"),
+            ("goose", "type Alias = MissingType;"),
+        ):
+            with self.subTest(lang=lang, code=code):
+                findings, _ = self.scan_targets(lang, lang + "-sdk", (), (code,), "", key="code")
+                self.assertEqual([(f["kind"], f["name"], f["line"]) for f in findings],
+                                 [("K1", "MissingType", 2)])
+
+    def test_cpp_template_parameters_and_non_type_text(self):
+        code = """#include <MissingHeader.h>
+template<typename Value>
+struct Wrapper {
+    std::optional<Value> get() const;
+    std::array<Value, MaxItems> values;
+};
+bool compare(int a, int b) { return a < MaxItems && b > 0; }
+// using Comment = MissingType;
+const char *text = "struct Fake : MissingBase {}";
+"""
+        findings, _ = self.scan_targets("cpp", "cpp-sdk", (), (code,), "", key="code")
+        self.assertEqual(findings, [])
+        for param in ("class", "typename"):
+            source = code.replace("typename", param) + "Value outside;"
+            findings, _ = self.scan_targets("cpp", "cpp-sdk", (), (source,), "", key="code")
+            self.assertEqual([f["name"] for f in findings], ["Value"])
+
     def test_missing_type_in_compound_annotations_fails_k1(self):
         for lang, code in (
             ("typescript", "function read(value: string | MissingType): void {}"),

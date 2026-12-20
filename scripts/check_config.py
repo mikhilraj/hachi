@@ -9040,6 +9040,9 @@ def _decl_parse(code, lang, *, file="", python=None, source=None):
             alias_decl.bases.add(match.group("leaf").strip("`"))
             found.append(alias_decl)
             decl_positions.append(match.start())
+    # C++ template<class Value> declares a local parameter, not a stack type.
+    cpp_params = (_decl_generic_types(cleaned, lang)[0]
+                  if lang == "cpp" and "template" in cleaned else {})
     for pattern in patterns:
         for match in re.finditer(pattern, cleaned):
             kind = match.groupdict().get("kind") or "type"
@@ -9054,6 +9057,8 @@ def _decl_parse(code, lang, *, file="", python=None, source=None):
             # Keep parameterized Kotlin owners until nested variants have
             # recorded their enclosing declarations. They bind no concrete name.
             if not name or ("Placeholder" in name and lang != "kotlin"):
+                continue
+            if kind == "class" and any(lo < match.start() < hi for lo, hi in cpp_params.get(name, ())):
                 continue
             declaration = _DeclType(name, kind, lang, "")
             if source is not None:
@@ -10069,7 +10074,7 @@ def _decl_generic_scope_end(text, start, lang, *, function_type=False, arrow_exp
                 continue
         if ch in ";})]" or (ts and ch == "," and not heritage):
             return i
-        if ch == "\n":
+        if ch == "\n" and lang != "cpp":
             before = text[start:i].rstrip()
             rest = text[i + 1:].lstrip()
             if not (before.endswith((":", ",", "=", "->", "=>", "where", "extends", "implements"))
@@ -10085,7 +10090,7 @@ def _decl_generic_scope_end(text, start, lang, *, function_type=False, arrow_exp
 def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=(), tokens=None):
     """Collect declared parameter names separately from uses in balanced type lists."""
     params, uses = {}, []
-    if lang not in ("swift", "kotlin", "rust", "typescript"):
+    if lang not in ("swift", "kotlin", "rust", "typescript", "cpp"):
         return params, uses
     identifier = _DECL_KOTLIN_SEGMENT if lang == "kotlin" else r"[A-Za-z_]\w*"
     ts = lang == "typescript"
@@ -10102,11 +10107,12 @@ def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=(), toke
         "kotlin": ("class|interface|object|typealias", "fun"),
         "swift": ("class|struct|enum|protocol|actor|func|typealias", "init"),
         "rust": ("struct|enum|trait|union|fn|type", "impl"),
+        "cpp": ("", "template"),
         "typescript": ("class|interface|function|type", "class|function"),
     }[lang]
     head = r"(?:" + named + r")\s+" + identifier
     if anonymous:
-        head += "|" + anonymous
+        head = head + "|" + anonymous if named else anonymous
     header = re.compile(boundary + r"(?:" + head + r")\s*<")
     declarations = {
         match.end() - 1: match for match in header.finditer(cleaned)
@@ -10117,6 +10123,8 @@ def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=(), toke
         for opened, ended, owner in _decl_swift_extensions(cleaned):
             extension_scopes.setdefault(owner, []).append((opened, ended))
     parameter = re.compile(r"\s*(?:(?:in|out|reified|const|each)\s+)*(" + identifier + r")")
+    if lang == "cpp":
+        parameter = re.compile(r"\s*(?:class|typename)\b\s*(?:\.\.\.\s*)?(" + identifier + r")")
     end = 0
     for opening in re.finditer(r"<(?!=)" if ts else r"<(?![<=])", cleaned):
         pos = opening.start()
@@ -10145,6 +10153,9 @@ def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=(), toke
                                        and tokens.continues_at(member.start())):
                         declaration = True
         if not declaration:
+            if lang == "cpp" and (re.search(r"(?m)^[ \t]*#[ \t]*include\s*\Z", prefix)
+                                  or re.search(r"&&\s*\w|\|\||[;{}]", cleaned[pos + 1:after - 1])):
+                continue
             if pos < end or not re.search(r"(?:" + token.pattern + r"|::)$", prefix):
                 continue
             # A spaced comparison such as 'a < value && b > limit' has no type list.
@@ -10176,9 +10187,17 @@ def _decl_generic_types(cleaned, lang, *, type_arrows=(), method_params=(), toke
         if pos < end:
             continue  # The enclosing list already collected these uses.
         end = after
-        for match in type_path.finditer(cleaned, pos + 1, end - 1):
+        # Fixed extents are expressions. A named array length is not a type.
+        if lang == "cpp" and re.search(r"\bstd::(?:array|span)$", prefix):
+            args = next(_decl_top_parts(cleaned[pos + 1:end - 1], ","), (0, ""))[1]
+            type_end = pos + 1 + len(args)
+        else:
+            type_end = end - 1
+        for match in type_path.finditer(cleaned, pos + 1, type_end):
             name = "".join(match.group().split()) if ts else match.group().strip("`")
             # Only the root starts a path. Nested type arguments start their own paths.
+            if lang == "cpp" and cleaned.startswith("::", _DECL_SPACE.match(cleaned, match.end()).end()):
+                continue
             if _decl_qualified(cleaned, match.start(), lang):
                 continue
             # `Iterator<Item = Element>` binds an associated type on the left.
@@ -12178,7 +12197,24 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
         for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\(", cleaned):
             if not skip_call(match.start(1)):
                 add(match.group(1), match.start(1), "call")
+        if lang == "cpp":
+            # A qualified type resolves through its leaf, never through the namespace.
+            typ = r"(?:(?:const|volatile|typename)\s+)*(?:::\s*)?(?:\w+\s*::\s*)*([A-Z]\w*)\b"
+            for match in re.finditer(r"\busing\s+\w+\s*=\s*" + typ, cleaned):
+                add(match.group(1), match.start(1), "alias")
+            for match in re.finditer(r"\b([A-Z]\w*)\b(?:\s+const\b)?(?:\s+|\s*[*&]+\s*)\w+\s*\(", cleaned):
+                add(match.group(1), match.start(1), "return")
+            for match in re.finditer(r"\)\s*(?:const\s*)?(?:noexcept\s*)?->\s*" + typ, cleaned):
+                add(match.group(1), match.start(1), "return")
+            for bases in re.finditer(r"\b(?:class|struct)\s+\w+(?:\s+\w+)*\s*:(?!:)([^{;]+)\{", cleaned):
+                # Template arguments are handled by the balanced type-list scan above.
+                for offset, part in _decl_top_parts(bases.group(1), ","):
+                    base = re.match(r"\s*(?:(?:public|private|protected|virtual)\s+)*" + typ, part)
+                    if base:
+                        add(base.group(1), bases.start(1) + offset + base.start(1), "base")
     elif lang == "goose":
+        for match in re.finditer(r"\btype\s+\w+\s*=\s*(?:const\s+)?(?:\w+::)*([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "alias")
         enum_ranges = []
         for enum_match in re.finditer(r"\benum\s+[A-Z]\w*[^{;\n]*\{", cleaned):
             _, opened, ended = _decl_brace_body(cleaned, enum_match.end() - 1)
