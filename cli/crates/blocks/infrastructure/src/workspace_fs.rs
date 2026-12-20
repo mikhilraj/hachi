@@ -16,9 +16,14 @@ use blocks_domain::model::{
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::Dir;
 use shared_serialization_infrastructure::{serde, toml, toml_edit};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+const MAX_GLOB_DEPTH: usize = 32;
+const MAX_GLOB_ENTRIES: usize = 16_384;
+const MAX_IMPLICIT_MEMBERS: usize = 4_096;
+const MAX_PATH_DEP_DEPTH: usize = 64;
 
 /// Read-only workspace adapter (never writes files directly; all writes flow through `hachi_apply_plan`).
 #[derive(Clone, Debug)]
@@ -46,6 +51,230 @@ impl FsWorkspaceStore {
             Some(t) => all.into_iter().filter(|(id, _)| *id == t).collect(),
             None => all.to_vec(),
         }
+    }
+    fn push_canonical_kernel_owner(&self, view: &mut WorkspaceLocalView) -> Result<()> {
+        // Check canonical cross-workspace contracts kernel crate with exact package name check.
+        if let Some(kernel_manifest) = self.inspect_canonical_kernel_manifest()?
+            && kernel_manifest.parse_error.is_none()
+            && kernel_manifest.package_name.as_deref() == Some("shared-kernel-domain")
+        {
+            view.has_shared_kernel_domain = true;
+            view.owners.push(LocalOwner {
+                target: "_cross_target".into(),
+                workspace_root: "contracts".into(),
+                slot: "kernel".into(),
+                layer: "domain".into(),
+                crate_path: "contracts/crates/shared/kernel/domain".into(),
+                package_name: "shared-kernel-domain".into(),
+                owns_external: vec![],
+                source: "kernel".into(),
+                is_kernel_port: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn scan_workspace_root(&self, target_id: &str, ws_root: &str, view: &mut WorkspaceLocalView) {
+        let ws_dir = self.repo_root.join(ws_root);
+        if !ws_dir.is_dir() {
+            return;
+        }
+        // Read workspace dependency aliases without blindly trusting a `shared-kernel-domain` key.
+        let ws_cargo_path = ws_dir.join("Cargo.toml");
+        let mut ws_aliases: BTreeMap<String, String> = BTreeMap::new();
+        if let Ok(raw) = fs::read_to_string(&ws_cargo_path)
+            && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
+            && let Some(deps) = doc
+                .get("workspace")
+                .and_then(|w| w.get("dependencies"))
+                .and_then(|d| d.as_table())
+        {
+            for (key, item) in deps.iter() {
+                if let Some(pkg) = item
+                    .as_table_like()
+                    .and_then(|t| t.get("package"))
+                    .and_then(|v| v.as_str())
+                {
+                    ws_aliases.insert(key.to_string(), pkg.to_string());
+                }
+            }
+        }
+
+        // Read declared owners strictly from `<ws_root>/dependency-owners.toml` if present
+        // (supporting both catalog `owns_external` and SDK rulebook `external` keys).
+        let mut recorded_external: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let owners_path = ws_dir.join("dependency-owners.toml");
+        if let Ok(raw) = fs::read_to_string(&owners_path)
+            && let Ok(table) = raw.parse::<toml::Table>()
+            && let Some(owners) = table.get("owners").and_then(toml::Value::as_table)
+        {
+            for (k, v) in owners {
+                if let Some(tbl) = v.as_table() {
+                    let cpath = tbl
+                        .get("crate_path")
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            // Support SDK rulebook key form `[owners.shared-<cap>-<layer>]`
+                            // when `crate_path` is omitted.
+                            k.strip_prefix("shared-")
+                                .and_then(|rest| rest.rsplit_once('-'))
+                                .map(|(cap, layer)| format!("crates/shared/{cap}/{layer}"))
+                                .unwrap_or_default()
+                        });
+                    let mut exts: BTreeSet<String> = BTreeSet::new();
+                    for field in ["owns_external", "external"] {
+                        if let Some(arr) = tbl.get(field).and_then(toml::Value::as_array) {
+                            for item in arr.iter().filter_map(toml::Value::as_str) {
+                                exts.insert(item.replace('_', "-"));
+                            }
+                        }
+                    }
+                    if !cpath.is_empty() {
+                        recorded_external.entry(cpath).or_default().extend(exts);
+                    }
+                }
+            }
+        }
+
+        // Scan physical `<ws_root>/crates/shared/<slot>/<layer>/Cargo.toml` crates.
+        let shared_root = ws_dir.join("crates/shared");
+        if !shared_root.is_dir() {
+            return;
+        }
+        let Ok(slot_entries) = fs::read_dir(&shared_root) else {
+            return;
+        };
+        let mut slot_dirs: Vec<PathBuf> = slot_entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        slot_dirs.sort();
+
+        for slot_dir in slot_dirs {
+            let Some(slot_name) = slot_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            for layer in ["domain", "application", "infrastructure", "presentation"] {
+                let layer_dir = slot_dir.join(layer);
+                let manifest_path = layer_dir.join("Cargo.toml");
+                if !manifest_path.is_file() {
+                    continue;
+                }
+                let rel_member = format!("crates/shared/{slot_name}/{layer}");
+                let repo_rel = format!("{ws_root}/{rel_member}");
+                let (pkg_name, crate_ext) = inspect_crate_manifest(&manifest_path, &ws_aliases);
+                let mut owns_external: BTreeSet<String> = crate_ext.into_iter().collect();
+                if let Some(reg) = recorded_external.get(&rel_member) {
+                    owns_external.extend(reg.iter().cloned());
+                }
+                view.owners.push(LocalOwner {
+                    target: target_id.into(),
+                    workspace_root: ws_root.into(),
+                    slot: slot_name.into(),
+                    layer: layer.into(),
+                    crate_path: repo_rel,
+                    package_name: pkg_name.unwrap_or_else(|| format!("shared-{slot_name}-{layer}")),
+                    owns_external: owns_external.into_iter().collect(),
+                    source: "crate".into(),
+                    is_kernel_port: false,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_local_path_dep_target(
+        &self,
+        workspace_root: &str,
+        norm_dir: &str,
+        next_depth: usize,
+        excludes: &[CargoGlob],
+        discovered_members: &mut BTreeSet<String>,
+        seen_repo_dirs: &mut BTreeSet<String>,
+        worklist: &mut VecDeque<(String, usize)>,
+        snap: &mut WorkspaceWiringSnapshot,
+        strict_missing_inside_ws: bool,
+    ) -> Result<()> {
+        if !seen_repo_dirs.insert(norm_dir.to_string()) {
+            return Ok(());
+        }
+        let crate_cargo_rel = if norm_dir.is_empty() {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{norm_dir}/Cargo.toml")
+        };
+
+        if let Some(rel_in_ws) = relative_to_workspace(workspace_root, norm_dir) {
+            if rel_in_ws == "." {
+                return Ok(());
+            }
+            let rel_segs: Vec<&str> = rel_in_ws.split('/').collect();
+            let excluded = is_excluded_path(&rel_segs, excludes);
+
+            match self.read_file(&crate_cargo_rel)? {
+                Some(raw) => match raw.parse::<toml::Table>() {
+                    Ok(table) => {
+                        let (package, edges) = parse_crate_package_and_edges(&table);
+                        if excluded || table.contains_key("workspace") {
+                            // Excluded path or independent nested workspace: retain for cycle check
+                            // without promoting into outer workspace membership.
+                            snap.path_dep_crates.insert(
+                                norm_dir.to_string(),
+                                LocalCrateObserved { package, edges },
+                            );
+                        } else {
+                            if discovered_members.len() >= MAX_IMPLICIT_MEMBERS {
+                                snap.malformed_manifests.push(format!(
+                                    "{workspace_root}/Cargo.toml: implicit workspace member discovery exceeded cap ({MAX_IMPLICIT_MEMBERS}) at '{rel_in_ws}'"
+                                ));
+                                return Ok(());
+                            }
+                            if package.name.is_some()
+                                || package.rust_version.is_some()
+                                || package.version_workspace
+                                || package.edition_workspace
+                                || package.rust_version_workspace
+                                || package.license_workspace
+                            {
+                                snap.crate_packages.insert(rel_in_ws.clone(), package);
+                            }
+                            snap.crate_dep_edges.insert(rel_in_ws.clone(), edges);
+                            discovered_members.insert(rel_in_ws.clone());
+                            worklist.push_back((rel_in_ws, next_depth));
+                        }
+                    }
+                    Err(err) => {
+                        snap.malformed_manifests
+                            .push(format!("{crate_cargo_rel}: {err}"));
+                    }
+                },
+                None => {
+                    if strict_missing_inside_ws && !excluded {
+                        snap.malformed_manifests.push(format!(
+                            "{crate_cargo_rel}: implicit local path-dependency member Cargo.toml not found"
+                        ));
+                    }
+                }
+            }
+        } else if let Some(raw) = self.read_file(&crate_cargo_rel)? {
+            // Path outside `workspace_root` (e.g. `../contracts/crates/shared/kernel/domain`):
+            // retain in `path_dep_crates` for cycle detection (missing external kernel manifests
+            // are classified specifically by `evaluate_kernel_port_for_block`).
+            match raw.parse::<toml::Table>() {
+                Ok(table) => {
+                    let (package, edges) = parse_crate_package_and_edges(&table);
+                    snap.path_dep_crates
+                        .insert(norm_dir.to_string(), LocalCrateObserved { package, edges });
+                }
+                Err(err) => {
+                    snap.malformed_manifests
+                        .push(format!("{crate_cargo_rel}: {err}"));
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -75,136 +304,21 @@ impl WorkspaceStore for FsWorkspaceStore {
 
     fn scan_local_owners(&self, target: Option<&str>) -> Result<WorkspaceLocalView> {
         let mut view = WorkspaceLocalView::default();
-
-        // Check canonical cross-workspace contracts kernel crate with exact package name check.
-        if let Some(kernel_manifest) = self.inspect_canonical_kernel_manifest()?
-            && kernel_manifest.parse_error.is_none()
-            && kernel_manifest.package_name.as_deref() == Some("shared-kernel-domain")
-        {
-            view.has_shared_kernel_domain = true;
-            view.owners.push(LocalOwner {
-                target: "_cross_target".into(),
-                workspace_root: "contracts".into(),
-                slot: "kernel".into(),
-                layer: "domain".into(),
-                crate_path: "contracts/crates/shared/kernel/domain".into(),
-                package_name: "shared-kernel-domain".into(),
-                owns_external: vec![],
-                source: "kernel".into(),
-                is_kernel_port: true,
-            });
-        }
-
+        self.push_canonical_kernel_owner(&mut view)?;
         for (target_id, ws_root) in Self::known_rust_workspaces(target) {
-            let ws_dir = self.repo_root.join(ws_root);
-            if !ws_dir.is_dir() {
-                continue;
-            }
-            // Read workspace dependency aliases without blindly trusting a `shared-kernel-domain` key.
-            let ws_cargo_path = ws_dir.join("Cargo.toml");
-            let mut ws_aliases: BTreeMap<String, String> = BTreeMap::new();
-            if let Ok(raw) = fs::read_to_string(&ws_cargo_path)
-                && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
-                && let Some(deps) = doc
-                    .get("workspace")
-                    .and_then(|w| w.get("dependencies"))
-                    .and_then(|d| d.as_table())
-            {
-                for (key, item) in deps.iter() {
-                    if let Some(pkg) = item
-                        .as_table_like()
-                        .and_then(|t| t.get("package"))
-                        .and_then(|v| v.as_str())
-                    {
-                        ws_aliases.insert(key.to_string(), pkg.to_string());
-                    }
-                }
-            }
-
-            // Read declared owners from `<ws>/dependency-owners.toml` if present
-            // (supporting both catalog `owns_external` and SDK rulebook `external` keys).
-            let mut recorded_external: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            let owners_path = ws_dir.join("dependency-owners.toml");
-            if let Ok(raw) = fs::read_to_string(&owners_path)
-                && let Ok(table) = raw.parse::<toml::Table>()
-                && let Some(owners) = table.get("owners").and_then(toml::Value::as_table)
-            {
-                for (k, v) in owners {
-                    if let Some(tbl) = v.as_table() {
-                        let cpath = tbl
-                            .get("crate_path")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| {
-                                // Support SDK rulebook key form `[owners.shared-<cap>-<layer>]`
-                                // when `crate_path` is omitted.
-                                k.strip_prefix("shared-")
-                                    .and_then(|rest| rest.rsplit_once('-'))
-                                    .map(|(cap, layer)| format!("crates/shared/{cap}/{layer}"))
-                                    .unwrap_or_default()
-                            });
-                        let mut exts: BTreeSet<String> = BTreeSet::new();
-                        for field in ["owns_external", "external"] {
-                            if let Some(arr) = tbl.get(field).and_then(toml::Value::as_array) {
-                                for item in arr.iter().filter_map(toml::Value::as_str) {
-                                    exts.insert(item.replace('_', "-"));
-                                }
-                            }
-                        }
-                        if !cpath.is_empty() {
-                            recorded_external.entry(cpath).or_default().extend(exts);
-                        }
-                    }
-                }
-            }
-
-            // Scan physical `<ws>/crates/shared/<slot>/<layer>/Cargo.toml` crates.
-            let shared_root = ws_dir.join("crates/shared");
-            if !shared_root.is_dir() {
-                continue;
-            }
-            let Ok(slot_entries) = fs::read_dir(&shared_root) else {
-                continue;
-            };
-            let mut slot_dirs: Vec<PathBuf> = slot_entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter(|p| p.is_dir())
-                .collect();
-            slot_dirs.sort();
-
-            for slot_dir in slot_dirs {
-                let Some(slot_name) = slot_dir.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                for layer in ["domain", "application", "infrastructure", "presentation"] {
-                    let layer_dir = slot_dir.join(layer);
-                    let manifest_path = layer_dir.join("Cargo.toml");
-                    if !manifest_path.is_file() {
-                        continue;
-                    }
-                    let rel_member = format!("crates/shared/{slot_name}/{layer}");
-                    let repo_rel = format!("{ws_root}/{rel_member}");
-                    let (pkg_name, crate_ext) = inspect_crate_manifest(&manifest_path, &ws_aliases);
-                    let mut owns_external: BTreeSet<String> = crate_ext.into_iter().collect();
-                    if let Some(reg) = recorded_external.get(&rel_member) {
-                        owns_external.extend(reg.iter().cloned());
-                    }
-                    view.owners.push(LocalOwner {
-                        target: target_id.into(),
-                        workspace_root: ws_root.into(),
-                        slot: slot_name.into(),
-                        layer: layer.into(),
-                        crate_path: repo_rel,
-                        package_name: pkg_name
-                            .unwrap_or_else(|| format!("shared-{slot_name}-{layer}")),
-                        owns_external: owns_external.into_iter().collect(),
-                        source: "crate".into(),
-                        is_kernel_port: false,
-                    });
-                }
-            }
+            self.scan_workspace_root(target_id, ws_root, &mut view);
         }
+        Ok(view)
+    }
 
+    fn scan_local_owners_in_workspace(
+        &self,
+        target: &str,
+        workspace_root: &str,
+    ) -> Result<WorkspaceLocalView> {
+        let mut view = WorkspaceLocalView::default();
+        self.push_canonical_kernel_owner(&mut view)?;
+        self.scan_workspace_root(target, workspace_root, &mut view);
         Ok(view)
     }
 
@@ -287,12 +401,24 @@ impl WorkspaceStore for FsWorkspaceStore {
                         inline.insert("version", toml_edit::Value::from(v.as_str()));
                         inline.remove("git");
                         inline.remove("rev");
+                        inline.remove("branch");
+                        inline.remove("tag");
+                        inline.remove("path");
+                        inline.remove("registry");
+                        inline.remove("registry-index");
+                        inline.remove("registry_index");
                     } else if let Some(g) = git {
                         inline.insert("git", toml_edit::Value::from(g.as_str()));
                         if let Some(r) = rev {
                             inline.insert("rev", toml_edit::Value::from(r.as_str()));
                         }
                         inline.remove("version");
+                        inline.remove("branch");
+                        inline.remove("tag");
+                        inline.remove("path");
+                        inline.remove("registry");
+                        inline.remove("registry-index");
+                        inline.remove("registry_index");
                     }
                     // Keep `default-features = false` unless user explicitly configured otherwise
                     // (and never turn features on workspace-wide).
@@ -459,102 +585,162 @@ impl WorkspaceStore for FsWorkspaceStore {
 
     fn inspect_workspace_wiring(&self, workspace_root: &str) -> Result<WorkspaceWiringSnapshot> {
         let mut snap = WorkspaceWiringSnapshot::default();
+        let mut raw_members: Vec<String> = Vec::new();
+        let mut raw_excludes: Vec<String> = Vec::new();
+        let mut has_root_package = false;
 
         let ws_cargo_rel = format!("{workspace_root}/Cargo.toml");
-        if let Some(raw) = self.read_file(&ws_cargo_rel)?
-            && let Ok(table) = raw.parse::<toml::Table>()
-        {
-            if let Some(ws) = table.get("workspace").and_then(toml::Value::as_table) {
-                if let Some(members) = ws.get("members").and_then(toml::Value::as_array) {
-                    snap.workspace_members = members
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect();
-                }
-                if let Some(pkg) = ws.get("package").and_then(toml::Value::as_table) {
-                    snap.workspace_package = WorkspacePackageFields {
-                        has_version: pkg.contains_key("version"),
-                        has_edition: pkg.contains_key("edition"),
-                        has_rust_version: pkg.contains_key("rust-version"),
-                        rust_version: pkg
-                            .get("rust-version")
-                            .and_then(toml::Value::as_str)
-                            .map(str::to_string),
-                        has_license: pkg.contains_key("license"),
-                    };
-                }
-                if let Some(deps) = ws.get("dependencies").and_then(toml::Value::as_table) {
-                    for (k, v) in deps {
-                        let obs = match v {
-                            toml::Value::String(ver) => WorkspaceDepObserved {
-                                version: Some(ver.clone()),
-                                ..Default::default()
-                            },
-                            toml::Value::Table(tbl) => WorkspaceDepObserved {
-                                version: tbl
-                                    .get("version")
+        if let Some(raw) = self.read_file(&ws_cargo_rel)? {
+            match raw.parse::<toml::Table>() {
+                Ok(table) => {
+                    if let Some(ws) = table.get("workspace").and_then(toml::Value::as_table) {
+                        if let Some(members_val) = ws.get("members") {
+                            match members_val.as_array() {
+                                Some(members) => {
+                                    for v in members {
+                                        if let Some(s) = v.as_str() {
+                                            raw_members.push(s.to_string());
+                                        } else {
+                                            snap.malformed_manifests.push(format!(
+                                                "{ws_cargo_rel}: [workspace].members contains non-string entry"
+                                            ));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    snap.malformed_manifests.push(format!(
+                                        "{ws_cargo_rel}: [workspace].members is not a TOML array"
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(exclude_val) = ws.get("exclude") {
+                            match exclude_val.as_array() {
+                                Some(excludes) => {
+                                    for v in excludes {
+                                        if let Some(s) = v.as_str() {
+                                            raw_excludes.push(s.to_string());
+                                        } else {
+                                            snap.malformed_manifests.push(format!(
+                                                "{ws_cargo_rel}: [workspace].exclude contains non-string entry"
+                                            ));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    snap.malformed_manifests.push(format!(
+                                        "{ws_cargo_rel}: [workspace].exclude is not a TOML array"
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(pkg) = ws.get("package").and_then(toml::Value::as_table) {
+                            snap.workspace_package = WorkspacePackageFields {
+                                has_version: pkg.contains_key("version"),
+                                has_edition: pkg.contains_key("edition"),
+                                has_rust_version: pkg.contains_key("rust-version"),
+                                rust_version: pkg
+                                    .get("rust-version")
                                     .and_then(toml::Value::as_str)
                                     .map(str::to_string),
-                                git: tbl
-                                    .get("git")
-                                    .and_then(toml::Value::as_str)
-                                    .map(str::to_string),
-                                rev: tbl
-                                    .get("rev")
-                                    .and_then(toml::Value::as_str)
-                                    .map(str::to_string),
-                                path: tbl
-                                    .get("path")
-                                    .and_then(toml::Value::as_str)
-                                    .map(str::to_string),
-                                package_alias: tbl
-                                    .get("package")
-                                    .and_then(toml::Value::as_str)
-                                    .map(str::to_string),
-                                default_features: tbl
-                                    .get("default-features")
-                                    .and_then(toml::Value::as_bool),
-                                features: tbl
-                                    .get("features")
-                                    .and_then(toml::Value::as_array)
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|x| x.as_str().map(str::to_string))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default(),
-                            },
-                            _ => WorkspaceDepObserved::default(),
-                        };
-                        snap.workspace_dep_keys.insert(k.clone(), obs);
+                                has_license: pkg.contains_key("license"),
+                            };
+                        }
+                        if let Some(deps) = ws.get("dependencies").and_then(toml::Value::as_table) {
+                            for (k, v) in deps {
+                                snap.workspace_dep_keys
+                                    .insert(k.clone(), parse_workspace_dep_observed(v));
+                            }
+                        }
+                    }
+                    if table.contains_key("package") {
+                        has_root_package = true;
+                        let (pkg, edges) = parse_crate_package_and_edges(&table);
+                        if pkg.name.is_some()
+                            || pkg.rust_version.is_some()
+                            || pkg.version_workspace
+                            || pkg.edition_workspace
+                            || pkg.rust_version_workspace
+                            || pkg.license_workspace
+                        {
+                            snap.crate_packages.insert(".".to_string(), pkg);
+                        }
+                        snap.crate_dep_edges.insert(".".to_string(), edges);
                     }
                 }
-            }
-            if table.contains_key("package") {
-                let (pkg, edges) = parse_crate_package_and_edges(&table);
-                if pkg.name.is_some()
-                    || pkg.rust_version.is_some()
-                    || pkg.version_workspace
-                    || pkg.edition_workspace
-                    || pkg.rust_version_workspace
-                    || pkg.license_workspace
-                {
-                    snap.crate_packages.insert(".".to_string(), pkg);
+                Err(err) => {
+                    snap.malformed_manifests
+                        .push(format!("{ws_cargo_rel}: {err}"));
                 }
-                snap.crate_dep_edges.insert(".".to_string(), edges);
             }
         }
 
-        // Inspect each workspace member's Cargo.toml `[package]` and ALL dependency sections
-        // (`dependencies`, `build-dependencies`, `dev-dependencies`, plus `[target.<cfg>.*]`).
+        // Parse & validate `[workspace].exclude` patterns (fail closed on malformed globs).
+        let mut exclude_patterns: Vec<CargoGlob> = Vec::new();
+        for pat in &raw_excludes {
+            match CargoGlob::parse(pat) {
+                Ok(parsed) => exclude_patterns.push(parsed),
+                Err(err) => snap.malformed_manifests.push(format!(
+                    "{ws_cargo_rel}: invalid [workspace].exclude pattern '{pat}': {err}"
+                )),
+            }
+        }
+
+        // Expand literal AND glob `[workspace].members` deterministically while respecting
+        // `[workspace].exclude` on glob matches (fail closed on malformed globs or missing members).
+        let mut discovered_members: BTreeSet<String> = BTreeSet::new();
+        let mut member_globs: Vec<CargoGlob> = Vec::new();
+        for entry in &raw_members {
+            if contains_glob_meta(entry) {
+                match CargoGlob::parse(entry) {
+                    Ok(parsed) => member_globs.push(parsed),
+                    Err(err) => snap.malformed_manifests.push(format!(
+                        "{ws_cargo_rel}: invalid [workspace].members glob '{entry}': {err}"
+                    )),
+                }
+            } else {
+                match normalize_workspace_member_literal(entry) {
+                    Ok(norm) => {
+                        if norm != "." {
+                            discovered_members.insert(norm);
+                        }
+                    }
+                    Err(err) => snap.malformed_manifests.push(format!(
+                        "{ws_cargo_rel}: invalid [workspace].members entry '{entry}': {err}"
+                    )),
+                }
+            }
+        }
+
+        if !member_globs.is_empty() {
+            let ws_dir = self.repo_root.join(workspace_root);
+            match expand_workspace_member_globs(&ws_dir, &member_globs, &exclude_patterns) {
+                Ok(matched) => discovered_members.extend(matched),
+                Err(err) => snap.malformed_manifests.push(format!(
+                    "{ws_cargo_rel}: failed to expand [workspace].members globs: {err}"
+                )),
+            }
+        }
+
+        // Parse every explicit and glob-expanded workspace member manifest and seed iterative
+        // implicit local path-dependency workspace member discovery.
         let mut seen_repo_dirs: BTreeSet<String> = BTreeSet::new();
-        for member in &snap.workspace_members {
-            if let Some(norm_dir) = normalize_rel_join(workspace_root, member) {
+        let mut worklist: VecDeque<(String, usize)> = VecDeque::new();
+        if let Some(root_norm) = normalize_rel_join("", workspace_root) {
+            seen_repo_dirs.insert(root_norm);
+        }
+        if has_root_package {
+            worklist.push_back((".".to_string(), 0));
+        }
+
+        let initial_members: Vec<String> = discovered_members.iter().cloned().collect();
+        for member in initial_members {
+            if let Some(norm_dir) = normalize_rel_join(workspace_root, &member) {
                 seen_repo_dirs.insert(norm_dir);
             }
             let crate_cargo_rel = format!("{workspace_root}/{member}/Cargo.toml");
-            if let Some(raw) = self.read_file(&crate_cargo_rel)? {
-                match raw.parse::<toml::Table>() {
+            match self.read_file(&crate_cargo_rel)? {
+                Some(raw) => match raw.parse::<toml::Table>() {
                     Ok(table) => {
                         let (pkg, edges) = parse_crate_package_and_edges(&table);
                         if pkg.name.is_some()
@@ -567,85 +753,152 @@ impl WorkspaceStore for FsWorkspaceStore {
                             snap.crate_packages.insert(member.clone(), pkg);
                         }
                         snap.crate_dep_edges.insert(member.clone(), edges);
+                        worklist.push_back((member, 0));
                     }
                     Err(err) => {
                         snap.malformed_manifests
                             .push(format!("{crate_cargo_rel}: {err}"));
                     }
+                },
+                None => {
+                    snap.malformed_manifests.push(format!(
+                        "{crate_cargo_rel}: workspace member Cargo.toml not found"
+                    ));
                 }
             }
         }
 
-        // Also inspect any local path crate referenced via `[workspace.dependencies]` outside
-        // `[workspace].members` (e.g. `../contracts/crates/shared/kernel/domain`) so build/normal
-        // dependency cycles across reused kernel crates cannot hide from verification.
-        let mut extra_local_dirs: BTreeSet<String> = BTreeSet::new();
-        for obs in snap.workspace_dep_keys.values() {
-            if let Some(rel) = obs.path.as_deref()
-                && let Some(norm_dir) = normalize_rel_join(workspace_root, rel)
-                && !seen_repo_dirs.contains(&norm_dir)
-            {
-                extra_local_dirs.insert(norm_dir);
-            }
+        // Seed local path dependencies declared in `[workspace.dependencies]`:
+        // - Paths inside `workspace_root` (not excluded and not independent `[workspace]`s) are
+        //   inspected as implicit workspace members.
+        // - Paths outside `workspace_root` (e.g. `../contracts/crates/shared/kernel/domain`) are
+        //   recorded in `snap.path_dep_crates` for cycle checking.
+        let ws_dep_paths: Vec<String> = snap
+            .workspace_dep_keys
+            .values()
+            .filter_map(|obs| obs.path.clone())
+            .collect();
+        for rel in ws_dep_paths {
+            let Some(norm_dir) = normalize_rel_join(workspace_root, &rel) else {
+                continue;
+            };
+            self.visit_local_path_dep_target(
+                workspace_root,
+                &norm_dir,
+                1,
+                &exclude_patterns,
+                &mut discovered_members,
+                &mut seen_repo_dirs,
+                &mut worklist,
+                &mut snap,
+                false,
+            )?;
         }
-        for norm_dir in extra_local_dirs {
-            let crate_cargo_rel = format!("{norm_dir}/Cargo.toml");
-            if let Some(raw) = self.read_file(&crate_cargo_rel)? {
-                match raw.parse::<toml::Table>() {
-                    Ok(table) => {
-                        let (package, edges) = parse_crate_package_and_edges(&table);
-                        snap.path_dep_crates
-                            .insert(norm_dir, LocalCrateObserved { package, edges });
-                    }
-                    Err(err) => {
-                        snap.malformed_manifests
-                            .push(format!("{crate_cargo_rel}: {err}"));
+
+        // Transitively follow local `path = "..."` dependencies across `[dependencies]`,
+        // `[dev-dependencies]`, `[build-dependencies]`, and `[target.<cfg>.*]` of all discovered
+        // workspace members using a bounded iterative queue so implicit Cargo workspace members
+        // cannot hide from preview or verify.
+        while let Some((member, depth)) = worklist.pop_front() {
+            if depth >= MAX_PATH_DEP_DEPTH {
+                snap.malformed_manifests.push(format!(
+                    "{ws_cargo_rel}: local path-dependency member discovery exceeded depth limit ({MAX_PATH_DEP_DEPTH}) at '{member}'"
+                ));
+                break;
+            }
+            let member_base = if member == "." {
+                workspace_root.to_string()
+            } else {
+                format!("{workspace_root}/{member}")
+            };
+            let mut candidate_dirs: Vec<String> = Vec::new();
+            if let Some(edges) = snap.crate_dep_edges.get(&member) {
+                for edge in edges {
+                    if let Some(rel) = edge.path.as_deref() {
+                        if let Some(norm_dir) = normalize_rel_join(&member_base, rel) {
+                            candidate_dirs.push(norm_dir);
+                        }
+                    } else if edge.workspace
+                        && let Some(ws_dep) = snap.workspace_dep_keys.get(&edge.key)
+                        && let Some(rel) = ws_dep.path.as_deref()
+                        && let Some(norm_dir) = normalize_rel_join(workspace_root, rel)
+                    {
+                        candidate_dirs.push(norm_dir);
                     }
                 }
             }
+            for norm_dir in candidate_dirs {
+                self.visit_local_path_dep_target(
+                    workspace_root,
+                    &norm_dir,
+                    depth + 1,
+                    &exclude_patterns,
+                    &mut discovered_members,
+                    &mut seen_repo_dirs,
+                    &mut worklist,
+                    &mut snap,
+                    true,
+                )?;
+            }
         }
 
+        snap.workspace_members = discovered_members.into_iter().collect();
+
+        // Parse `<workspace_root>/dependency-owners.toml` strictly relative to `workspace_root`,
+        // separating managed `owns_external` from legacy `external` and failing closed on parse errors.
         let owners_rel = format!("{workspace_root}/dependency-owners.toml");
-        if let Some(raw) = self.read_file(&owners_rel)?
-            && let Ok(table) = raw.parse::<toml::Table>()
-            && let Some(owners) = table.get("owners").and_then(toml::Value::as_table)
-        {
-            for (k, v) in owners {
-                if let Some(tbl) = v.as_table() {
-                    snap.owner_entries.insert(
-                        k.clone(),
-                        OwnerEntryObserved {
-                            crate_path: tbl
-                                .get("crate_path")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            package: tbl
-                                .get("package")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            block_id: tbl
-                                .get("block_id")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            mode: tbl
-                                .get("mode")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            owns_external: {
-                                let mut exts = Vec::new();
-                                for field in ["owns_external", "external"] {
-                                    if let Some(arr) =
-                                        tbl.get(field).and_then(toml::Value::as_array)
-                                    {
-                                        for item in arr.iter().filter_map(toml::Value::as_str) {
-                                            exts.push(item.to_string());
-                                        }
-                                    }
-                                }
-                                exts
-                            },
-                        },
-                    );
+        if let Some(raw) = self.read_file(&owners_rel)? {
+            match raw.parse::<toml::Table>() {
+                Ok(table) => {
+                    if let Some(owners) = table.get("owners").and_then(toml::Value::as_table) {
+                        for (k, v) in owners {
+                            if let Some(tbl) = v.as_table() {
+                                let owns_external = parse_string_list_field(
+                                    tbl,
+                                    "owns_external",
+                                    &owners_rel,
+                                    k,
+                                    &mut snap.malformed_manifests,
+                                );
+                                let has_legacy_external_key = tbl.contains_key("external");
+                                let legacy_external = parse_string_list_field(
+                                    tbl,
+                                    "external",
+                                    &owners_rel,
+                                    k,
+                                    &mut snap.malformed_manifests,
+                                );
+                                snap.owner_entries.insert(
+                                    k.clone(),
+                                    OwnerEntryObserved {
+                                        crate_path: tbl
+                                            .get("crate_path")
+                                            .and_then(toml::Value::as_str)
+                                            .map(str::to_string),
+                                        package: tbl
+                                            .get("package")
+                                            .and_then(toml::Value::as_str)
+                                            .map(str::to_string),
+                                        block_id: tbl
+                                            .get("block_id")
+                                            .and_then(toml::Value::as_str)
+                                            .map(str::to_string),
+                                        mode: tbl
+                                            .get("mode")
+                                            .and_then(toml::Value::as_str)
+                                            .map(str::to_string),
+                                        owns_external,
+                                        legacy_external,
+                                        has_legacy_external_key,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    snap.malformed_manifests
+                        .push(format!("{owners_rel}: {err}"));
                 }
             }
         }
@@ -766,6 +1019,481 @@ fn normalize_rel_join(base: &str, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+fn relative_to_workspace(workspace_root: &str, norm_dir: &str) -> Option<String> {
+    let norm_ws = normalize_rel_join("", workspace_root)?;
+    if norm_ws.is_empty() {
+        return if norm_dir.is_empty() {
+            Some(".".to_string())
+        } else {
+            Some(norm_dir.to_string())
+        };
+    }
+    if norm_dir == norm_ws {
+        Some(".".to_string())
+    } else {
+        norm_dir
+            .strip_prefix(&format!("{norm_ws}/"))
+            .map(str::to_string)
+    }
+}
+
+fn opt_str_field(tbl: &toml::Table, key: &str, invalid: &mut Vec<String>) -> Option<String> {
+    match tbl.get(key) {
+        None => None,
+        Some(toml::Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            invalid.push(key.to_string());
+            None
+        }
+    }
+}
+
+fn opt_str_alias_field(
+    tbl: &toml::Table,
+    primary: &str,
+    alias: &str,
+    invalid: &mut Vec<String>,
+) -> Option<String> {
+    let a = opt_str_field(tbl, primary, invalid);
+    let b = opt_str_field(tbl, alias, invalid);
+    if a.is_some() && b.is_some() {
+        invalid.push(alias.to_string());
+    }
+    a.or(b)
+}
+
+fn opt_bool_alias_field(
+    tbl: &toml::Table,
+    primary: &str,
+    alias: &str,
+    invalid: &mut Vec<String>,
+) -> Option<bool> {
+    let parse_one = |k: &str, inv: &mut Vec<String>| match tbl.get(k) {
+        None => None,
+        Some(toml::Value::Boolean(b)) => Some(*b),
+        Some(_) => {
+            inv.push(k.to_string());
+            None
+        }
+    };
+    let a = parse_one(primary, invalid);
+    let b = parse_one(alias, invalid);
+    if a.is_some() && b.is_some() {
+        invalid.push(alias.to_string());
+    }
+    a.or(b)
+}
+
+fn opt_str_array_field(tbl: &toml::Table, key: &str, invalid: &mut Vec<String>) -> Vec<String> {
+    match tbl.get(key) {
+        None => Vec::new(),
+        Some(toml::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_string());
+                } else {
+                    invalid.push(key.to_string());
+                }
+            }
+            out
+        }
+        Some(_) => {
+            invalid.push(key.to_string());
+            Vec::new()
+        }
+    }
+}
+
+fn parse_workspace_dep_observed(v: &toml::Value) -> WorkspaceDepObserved {
+    match v {
+        toml::Value::String(ver) => WorkspaceDepObserved {
+            version: Some(ver.clone()),
+            ..Default::default()
+        },
+        toml::Value::Table(tbl) => {
+            let mut invalid_keys = Vec::new();
+            let version = opt_str_field(tbl, "version", &mut invalid_keys);
+            let git = opt_str_field(tbl, "git", &mut invalid_keys);
+            let rev = opt_str_field(tbl, "rev", &mut invalid_keys);
+            let branch = opt_str_field(tbl, "branch", &mut invalid_keys);
+            let tag = opt_str_field(tbl, "tag", &mut invalid_keys);
+            let path = opt_str_field(tbl, "path", &mut invalid_keys);
+            let registry = opt_str_field(tbl, "registry", &mut invalid_keys);
+            let registry_index =
+                opt_str_alias_field(tbl, "registry-index", "registry_index", &mut invalid_keys);
+            let package_alias = opt_str_field(tbl, "package", &mut invalid_keys);
+            let default_features = opt_bool_alias_field(
+                tbl,
+                "default-features",
+                "default_features",
+                &mut invalid_keys,
+            );
+            let features = opt_str_array_field(tbl, "features", &mut invalid_keys);
+            WorkspaceDepObserved {
+                version,
+                git,
+                rev,
+                branch,
+                tag,
+                path,
+                registry,
+                registry_index,
+                package_alias,
+                default_features,
+                features,
+                invalid_keys,
+            }
+        }
+        _ => WorkspaceDepObserved {
+            invalid_keys: vec!["<non-table-dependency>".to_string()],
+            ..Default::default()
+        },
+    }
+}
+
+fn parse_string_list_field(
+    tbl: &toml::Table,
+    field: &str,
+    owners_rel: &str,
+    owner_key: &str,
+    malformed: &mut Vec<String>,
+) -> Vec<String> {
+    match tbl.get(field) {
+        None => Vec::new(),
+        Some(toml::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_string());
+                } else {
+                    malformed.push(format!(
+                        "{owners_rel}: [owners.{owner_key}].{field} contains non-string entry"
+                    ));
+                }
+            }
+            out
+        }
+        Some(_) => {
+            malformed.push(format!(
+                "{owners_rel}: [owners.{owner_key}].{field} must be a TOML array of strings"
+            ));
+            Vec::new()
+        }
+    }
+}
+
+fn contains_glob_meta(pattern: &str) -> bool {
+    pattern
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
+}
+
+fn normalize_workspace_member_literal(raw: &str) -> std::result::Result<String, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err("empty, NUL, or backslash path".into());
+    }
+    if raw.starts_with('/') {
+        return Err("absolute path is not allowed".into());
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return Err("parent '..' traversal is not allowed".into()),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Ok(".".to_string())
+    } else {
+        Ok(parts.join("/"))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SegToken {
+    Star,
+    AnyChar,
+    Literal(char),
+    CharClass {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum PathSegPattern {
+    DoubleStar,
+    Literal(String),
+    Pattern(Vec<SegToken>),
+}
+
+impl PathSegPattern {
+    fn parse(seg: &str) -> std::result::Result<Self, String> {
+        if seg == "**" {
+            return Ok(Self::DoubleStar);
+        }
+        if !contains_glob_meta(seg) {
+            return Ok(Self::Literal(seg.to_string()));
+        }
+        let chars: Vec<char> = seg.chars().collect();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            match chars[i] {
+                '{' | '}' => {
+                    return Err("unsupported brace glob syntax '{...}'".into());
+                }
+                ']' => {
+                    return Err("unmatched closing ']' in glob pattern".into());
+                }
+                '*' => {
+                    if !matches!(tokens.last(), Some(SegToken::Star)) {
+                        tokens.push(SegToken::Star);
+                    }
+                    i += 1;
+                }
+                '?' => {
+                    tokens.push(SegToken::AnyChar);
+                    i += 1;
+                }
+                '[' => {
+                    i += 1;
+                    if i >= chars.len() {
+                        return Err("unclosed '[' character class".into());
+                    }
+                    let negated = if matches!(chars[i], '!' | '^') {
+                        i += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let mut ranges = Vec::new();
+                    let mut closed = false;
+                    while i < chars.len() {
+                        if chars[i] == ']' && !ranges.is_empty() {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        let start = chars[i];
+                        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+                            let end = chars[i + 2];
+                            if start > end {
+                                return Err(format!("invalid character range '{start}-{end}'"));
+                            }
+                            ranges.push((start, end));
+                            i += 3;
+                        } else {
+                            ranges.push((start, start));
+                            i += 1;
+                        }
+                    }
+                    if !closed || ranges.is_empty() {
+                        return Err("unclosed or empty '[...]' character class".into());
+                    }
+                    tokens.push(SegToken::CharClass { negated, ranges });
+                }
+                ch => {
+                    tokens.push(SegToken::Literal(ch));
+                    i += 1;
+                }
+            }
+        }
+        Ok(Self::Pattern(tokens))
+    }
+
+    fn matches(&self, seg: &str) -> bool {
+        match self {
+            Self::DoubleStar => true,
+            Self::Literal(lit) => lit == seg,
+            Self::Pattern(tokens) => {
+                let chars: Vec<char> = seg.chars().collect();
+                match_segment_tokens(tokens, &chars)
+            }
+        }
+    }
+}
+
+fn match_segment_tokens(tokens: &[SegToken], text: &[char]) -> bool {
+    let (mut ti, mut si) = (0usize, 0usize);
+    let mut star_ti: Option<usize> = None;
+    let mut star_si: usize = 0;
+
+    while si < text.len() {
+        if ti < tokens.len() && matches!(tokens[ti], SegToken::Star) {
+            star_ti = Some(ti);
+            star_si = si;
+            ti += 1;
+        } else if ti < tokens.len() && token_matches_char(&tokens[ti], text[si]) {
+            ti += 1;
+            si += 1;
+        } else if let Some(st) = star_ti {
+            star_si += 1;
+            si = star_si;
+            ti = st + 1;
+        } else {
+            return false;
+        }
+    }
+    while ti < tokens.len() && matches!(tokens[ti], SegToken::Star) {
+        ti += 1;
+    }
+    ti == tokens.len()
+}
+
+fn token_matches_char(tok: &SegToken, ch: char) -> bool {
+    match tok {
+        SegToken::Star => true,
+        SegToken::AnyChar => true,
+        SegToken::Literal(c) => *c == ch,
+        SegToken::CharClass { negated, ranges } => {
+            let in_class = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+            if *negated { !in_class } else { in_class }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CargoGlob {
+    segments: Vec<PathSegPattern>,
+}
+
+impl CargoGlob {
+    fn parse(raw: &str) -> std::result::Result<Self, String> {
+        if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+            return Err("empty, NUL, or backslash pattern".into());
+        }
+        if raw.starts_with('/') {
+            return Err("absolute glob path is not allowed".into());
+        }
+        let mut segments = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => return Err("parent '..' traversal is not allowed in glob".into()),
+                other => segments.push(PathSegPattern::parse(other)?),
+            }
+        }
+        if segments.is_empty() {
+            return Err("empty glob pattern".into());
+        }
+        Ok(Self { segments })
+    }
+
+    fn matches_segments(&self, path: &[&str]) -> bool {
+        let pat = &self.segments;
+        let (mut pi, mut si) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_si: usize = 0;
+
+        while si < path.len() {
+            if pi < pat.len() && matches!(pat[pi], PathSegPattern::DoubleStar) {
+                star_pi = Some(pi);
+                star_si = si;
+                pi += 1;
+            } else if pi < pat.len() && pat[pi].matches(path[si]) {
+                pi += 1;
+                si += 1;
+            } else if let Some(sp) = star_pi {
+                star_si += 1;
+                si = star_si;
+                pi = sp + 1;
+            } else {
+                return false;
+            }
+        }
+        while pi < pat.len() && matches!(pat[pi], PathSegPattern::DoubleStar) {
+            pi += 1;
+        }
+        pi == pat.len()
+    }
+}
+
+fn is_excluded_path(rel_segments: &[&str], excludes: &[CargoGlob]) -> bool {
+    for pat in excludes {
+        // Match exact excluded path OR any excluded ancestor directory prefix.
+        for end in 1..=rel_segments.len() {
+            if pat.matches_segments(&rel_segments[..end]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deterministically expands Cargo workspace member globs using a bounded iterative directory
+/// walk (skipping `.git`, `target`, and symlinks; honoring `[workspace].exclude`).
+fn expand_workspace_member_globs(
+    ws_dir: &Path,
+    member_globs: &[CargoGlob],
+    excludes: &[CargoGlob],
+) -> std::result::Result<Vec<String>, String> {
+    if !ws_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut matched = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, Vec<String>, usize)> = vec![(ws_dir.to_path_buf(), Vec::new(), 0)];
+    let mut visited_entries = 0usize;
+
+    while let Some((dir_path, rel_segs, depth)) = stack.pop() {
+        if depth > MAX_GLOB_DEPTH {
+            return Err(format!(
+                "workspace glob traversal exceeded maximum depth ({MAX_GLOB_DEPTH})"
+            ));
+        }
+        let read_dir = fs::read_dir(&dir_path)
+            .map_err(|e| format!("unable to read directory '{}': {e}", dir_path.display()))?;
+        let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+        for entry_res in read_dir {
+            visited_entries += 1;
+            if visited_entries > MAX_GLOB_ENTRIES {
+                return Err(format!(
+                    "workspace glob traversal exceeded maximum visited entries ({MAX_GLOB_ENTRIES})"
+                ));
+            }
+            let entry = entry_res
+                .map_err(|e| format!("failed reading entry under '{}': {e}", dir_path.display()))?;
+            let file_type = entry.file_type().map_err(|e| {
+                format!(
+                    "failed inspecting file type for '{}': {e}",
+                    entry.path().display()
+                )
+            })?;
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            entries.push((name, entry.path(), file_type));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Push in reverse sorted order so LIFO pops in deterministic ascending order.
+        for (name, child_path, _) in entries.into_iter().rev() {
+            let mut child_segs = rel_segs.clone();
+            child_segs.push(name);
+            let seg_refs: Vec<&str> = child_segs.iter().map(String::as_str).collect();
+            if is_excluded_path(&seg_refs, excludes) {
+                continue;
+            }
+            if child_path.join("Cargo.toml").is_file()
+                && member_globs.iter().any(|g| g.matches_segments(&seg_refs))
+            {
+                matched.insert(child_segs.join("/"));
+            }
+            stack.push((child_path, child_segs, depth + 1));
+        }
+    }
+
+    Ok(matched.into_iter().collect())
+}
+
 fn parse_crate_package_and_edges(
     table: &toml::Table,
 ) -> (CratePackageObserved, Vec<CrateDepObserved>) {
@@ -841,44 +1569,52 @@ fn collect_observed_crate_edges(
                 target_cfg: target_cfg.clone(),
                 ..Default::default()
             },
-            toml::Value::Table(tbl) => CrateDepObserved {
-                key: k.clone(),
-                kind,
-                workspace: tbl
-                    .get("workspace")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false),
-                version: tbl
-                    .get("version")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string),
-                git: tbl
-                    .get("git")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string),
-                rev: tbl
-                    .get("rev")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string),
-                path: tbl
-                    .get("path")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string),
-                package_alias: tbl
-                    .get("package")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string),
-                features: tbl
-                    .get("features")
-                    .and_then(toml::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                target_cfg: target_cfg.clone(),
-            },
+            toml::Value::Table(tbl) => {
+                let mut invalid_keys = Vec::new();
+                let workspace = match tbl.get("workspace") {
+                    None => false,
+                    Some(toml::Value::Boolean(b)) => *b,
+                    Some(_) => {
+                        invalid_keys.push("workspace".to_string());
+                        false
+                    }
+                };
+                let version = opt_str_field(tbl, "version", &mut invalid_keys);
+                let git = opt_str_field(tbl, "git", &mut invalid_keys);
+                let rev = opt_str_field(tbl, "rev", &mut invalid_keys);
+                let branch = opt_str_field(tbl, "branch", &mut invalid_keys);
+                let tag = opt_str_field(tbl, "tag", &mut invalid_keys);
+                let path = opt_str_field(tbl, "path", &mut invalid_keys);
+                let registry = opt_str_field(tbl, "registry", &mut invalid_keys);
+                let registry_index =
+                    opt_str_alias_field(tbl, "registry-index", "registry_index", &mut invalid_keys);
+                let package_alias = opt_str_field(tbl, "package", &mut invalid_keys);
+                let default_features = opt_bool_alias_field(
+                    tbl,
+                    "default-features",
+                    "default_features",
+                    &mut invalid_keys,
+                );
+                let features = opt_str_array_field(tbl, "features", &mut invalid_keys);
+                CrateDepObserved {
+                    key: k.clone(),
+                    kind,
+                    workspace,
+                    version,
+                    git,
+                    rev,
+                    branch,
+                    tag,
+                    path,
+                    registry,
+                    registry_index,
+                    package_alias,
+                    default_features,
+                    features,
+                    target_cfg: target_cfg.clone(),
+                    invalid_keys,
+                }
+            }
             _ => continue,
         };
         out.push(obs);
@@ -934,12 +1670,17 @@ fn inspect_crate_manifest(
     let mut externals = Vec::new();
     let mut collect_deps = |deps: &toml::Table| {
         for (k, v) in deps {
+            let uses_workspace = v
+                .as_table()
+                .and_then(|t| t.get("workspace"))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
             let resolved = v
                 .as_table()
                 .and_then(|t| t.get("package"))
                 .and_then(toml::Value::as_str)
                 .map(str::to_string)
-                .or_else(|| ws_aliases.get(k).cloned())
+                .or_else(|| uses_workspace.then(|| ws_aliases.get(k).cloned()).flatten())
                 .unwrap_or_else(|| k.clone())
                 .replace('_', "-");
             let is_local_shared = resolved.starts_with("shared-")
@@ -1223,5 +1964,99 @@ mod tests {
         assert_eq!(over, BoundedSourceRead::TooLarge((exact_cap + 1) as u64));
 
         let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn cargo_glob_matches_star_question_char_class_and_doublestar_and_rejects_malformed() {
+        let g1 = CargoGlob::parse("crates/*/application").unwrap();
+        assert!(g1.matches_segments(&["crates", "demo", "application"]));
+        assert!(!g1.matches_segments(&["crates", "a", "b", "application"]));
+
+        let g2 = CargoGlob::parse("crates/**/app?_[a-c][!0-9]").unwrap();
+        assert!(g2.matches_segments(&["crates", "app1_bx"]));
+        assert!(g2.matches_segments(&["crates", "x", "y", "appz_ca"]));
+        assert!(!g2.matches_segments(&["crates", "app1_b5"]));
+        assert!(!g2.matches_segments(&["crates", "app1_dx"]));
+
+        assert!(CargoGlob::parse("crates/[unclosed").is_err());
+        assert!(CargoGlob::parse("crates/{a,b}").is_err());
+        assert!(CargoGlob::parse("../outside/*").is_err());
+        assert!(CargoGlob::parse("/abs/path").is_err());
+    }
+
+    #[test]
+    fn inspect_crate_manifest_only_applies_workspace_alias_when_workspace_true() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_path = std::env::temp_dir().join(format!(
+            "hachi-ws-alias-unit-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let manifest = dir_path.join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"shared-log-infrastructure\"\nversion = \"0.1.0\"\n\n[dependencies]\nlog = \"0.4\"\nws_log = { workspace = true }\n",
+        )
+        .unwrap();
+
+        let mut ws_aliases = BTreeMap::new();
+        ws_aliases.insert("log".to_string(), "tracing".to_string());
+        ws_aliases.insert("ws_log".to_string(), "tracing".to_string());
+
+        let (_, externals) = inspect_crate_manifest(&manifest, &ws_aliases);
+        assert!(
+            externals.iter().any(|e| e == "log"),
+            "direct `log = \"0.4\"` MUST resolve to `log`, not workspace alias `tracing`: {externals:?}"
+        );
+        assert!(
+            externals.iter().any(|e| e == "tracing"),
+            "`ws_log = {{ workspace = true }}` MUST resolve via workspace alias to `tracing`: {externals:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn scan_local_owners_in_workspace_isolates_custom_workspace_root_from_default_sdk() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!(
+            "hachi-custom-ws-root-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(repo.join("sdk/crates/shared/logging/infrastructure")).unwrap();
+        std::fs::write(
+            repo.join("sdk/dependency-owners.toml"),
+            "[owners.shared-logging-infrastructure]\nexternal = [\"tracing\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("sdk/crates/shared/logging/infrastructure/Cargo.toml"),
+            "[package]\nname = \"shared-logging-infrastructure\"\nversion = \"0.1.0\"\n\n[dependencies]\ntracing = \"0.1\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join("custom_sdk")).unwrap();
+        std::fs::write(
+            repo.join("custom_sdk/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n",
+        )
+        .unwrap();
+
+        let store = FsWorkspaceStore::new(&repo);
+        let view = store
+            .scan_local_owners_in_workspace("rust-sdk", "custom_sdk")
+            .unwrap();
+        assert!(
+            view.owners.is_empty(),
+            "custom_sdk scan MUST NOT read unrelated sdk/ owners: {:?}",
+            view.owners
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

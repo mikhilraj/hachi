@@ -269,10 +269,17 @@ pub struct CrateDepObserved {
     pub version: Option<String>,
     pub git: Option<String>,
     pub rev: Option<String>,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
     pub path: Option<String>,
+    pub registry: Option<String>,
+    pub registry_index: Option<String>,
     pub package_alias: Option<String>,
+    pub default_features: Option<bool>,
     pub features: Vec<String>,
     pub target_cfg: Option<String>,
+    /// Source/alias/feature keys whose TOML value type was malformed (fail-closed).
+    pub invalid_keys: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -280,10 +287,16 @@ pub struct WorkspaceDepObserved {
     pub version: Option<String>,
     pub git: Option<String>,
     pub rev: Option<String>,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
     pub path: Option<String>,
+    pub registry: Option<String>,
+    pub registry_index: Option<String>,
     pub package_alias: Option<String>,
     pub default_features: Option<bool>,
     pub features: Vec<String>,
+    /// Source/alias/feature keys whose TOML value type was malformed (fail-closed).
+    pub invalid_keys: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -292,7 +305,12 @@ pub struct OwnerEntryObserved {
     pub package: Option<String>,
     pub block_id: Option<String>,
     pub mode: Option<String>,
+    /// Crates declared via catalog-managed `owns_external = [...]`.
     pub owns_external: Vec<String>,
+    /// Crates declared via legacy/SDK `external = [...]`.
+    pub legacy_external: Vec<String>,
+    /// True whenever the raw `external` key is present on `[owners.<key>]`.
+    pub has_legacy_external_key: bool,
 }
 
 /// Read-only access to the immutable catalog index, on-demand manifests, and verified sources.
@@ -313,6 +331,13 @@ pub trait WorkspaceStore {
     fn read_lock(&self) -> Result<BlocksLock>;
     fn render_lock(&self, lock: &BlocksLock) -> Result<String>;
     fn scan_local_owners(&self, target: Option<&str>) -> Result<WorkspaceLocalView>;
+    /// Scan local owners strictly inside the caller's effective `workspace_root`
+    /// (never falling back to default sibling target directories like `sdk/` or `backend/`).
+    fn scan_local_owners_in_workspace(
+        &self,
+        target: &str,
+        workspace_root: &str,
+    ) -> Result<WorkspaceLocalView>;
     fn patch_cargo_workspace_non_destructive(
         &self,
         cargo_toml: &str,

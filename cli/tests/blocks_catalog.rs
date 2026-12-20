@@ -11068,6 +11068,7 @@ Fields:
 - max_span_depth (usize): cap on active nested spans per OS thread.
 - max_correlation_id_bytes (usize): cap on correlation ID length in bytes.
 - max_recorded_events (usize): FIFO ring-buffer cap for recording adapters.
+- max_recorded_bytes (usize): aggregate occupied-record byte budget for recording adapters.
 - max_filter_bytes (usize): cap on subscriber EnvFilter directive length in bytes.
 
 Methods:
@@ -11099,6 +11100,7 @@ pub struct TelemetryLimits {
     max_span_depth: usize,
     max_correlation_id_bytes: usize,
     max_recorded_events: usize,
+    max_recorded_bytes: usize,
     max_filter_bytes: usize,
 }
 
@@ -11235,6 +11237,7 @@ impl TelemetryLimits {
             max_span_depth: 32,
             max_correlation_id_bytes: 128,
             max_recorded_events: 1024,
+            max_recorded_bytes: 2 * 1024 * 1024,
             max_filter_bytes: 512,
         }
     }
@@ -11793,7 +11796,139 @@ impl TelemetryLimits {
     */
     #[must_use]
     pub const fn max_recorded_bytes(&self) -> usize {
-        2 * 1024 * 1024
+        self.max_recorded_bytes
+    }
+
+    /*
+    Purpose: Updates the maximum aggregate occupied-record byte budget retained across queued
+    events and span names inside bounded RecordingTelemetry adapters, rejecting zero or values
+    above 16 MiB fail-closed with ObservabilityError::InvalidLimitConfig across backend, SDK,
+    and runtime test and diagnostic harnesses.
+    This pure zero-dependency setter keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Checks 1 <= value <= 16 MiB and returns updated Copy TelemetryLimits.
+
+    Validation Steps:
+    1. Reject zero or values exceeding 16 * 1024 * 1024 with InvalidLimitConfig.
+
+    Business Rules Applied:
+    - Enforces strictly positive bounded aggregate recording memory limits.
+
+    Business Impact:
+    Allows tests and callers to tighten aggregate recording byte limits deterministically.
+
+    Domain Errors:
+    Returns ObservabilityError::InvalidLimitConfig when value is zero or exceeds 16 MiB.
+
+    Parameters:
+    - value: Candidate maximum retained occupied-record byte budget.
+
+    Returns:
+    Result<Self, ObservabilityError> carrying the updated validated TelemetryLimits.
+
+    Side Effects:
+    Pure value update with zero heap allocations or global state mutations.
+
+    Pre/Post Conditions:
+    - Pre: Caller supplies candidate positive usize budget.
+    - Post: On Ok, returned max_recorded_bytes() equals value.
+
+    Performance:
+    O(1) const check with zero allocations.
+
+    Thread Safety:
+    Pure Copy value builder safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - consumes and returns owned Copy Self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    pub const fn with_max_recorded_bytes(
+        mut self,
+        value: usize,
+    ) -> Result<Self, ObservabilityError> {
+        if value == 0 || value > 16 * 1024 * 1024 {
+            return Err(ObservabilityError::InvalidLimitConfig);
+        }
+        self.max_recorded_bytes = value;
+        Ok(self)
+    }
+
+    /*
+    Purpose: Updates the maximum per-thread nested span depth enforced by live and recording
+    TelemetryPort adapters, rejecting zero or values above 256 fail-closed with
+    ObservabilityError::InvalidLimitConfig across backend, SDK, and runtime workspaces.
+    This pure zero-dependency setter keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Checks 1 <= value <= 256 and returns updated Copy TelemetryLimits.
+
+    Validation Steps:
+    1. Reject zero or values exceeding 256 with InvalidLimitConfig.
+
+    Business Rules Applied:
+    - Enforces strictly positive bounded span nesting depth caps.
+
+    Business Impact:
+    Allows callers and tests to tighten span nesting ceilings deterministically.
+
+    Domain Errors:
+    Returns ObservabilityError::InvalidLimitConfig when value is zero or exceeds 256.
+
+    Parameters:
+    - value: Candidate maximum per-thread span nesting depth.
+
+    Returns:
+    Result<Self, ObservabilityError> carrying the updated validated TelemetryLimits.
+
+    Side Effects:
+    Pure value update with zero heap allocations or global state mutations.
+
+    Pre/Post Conditions:
+    - Pre: Caller supplies candidate positive usize depth cap.
+    - Post: On Ok, returned max_span_depth() equals value.
+
+    Performance:
+    O(1) const check with zero allocations.
+
+    Thread Safety:
+    Pure Copy value builder safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - consumes and returns owned Copy Self.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    pub const fn with_max_span_depth(mut self, value: usize) -> Result<Self, ObservabilityError> {
+        if value == 0 || value > 256 {
+            return Err(ObservabilityError::InvalidLimitConfig);
+        }
+        self.max_span_depth = value;
+        Ok(self)
     }
 
     /*
@@ -12799,7 +12934,8 @@ impl TelemetryEvent {
     pub fn estimated_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>()
             .saturating_add(self.target.len())
-            .saturating_add(self.message.len());
+            .saturating_add(self.message.len())
+            .saturating_add(std::mem::size_of_val(self.attributes.as_slice()));
         if let Some(corr) = &self.correlation_id {
             total = total.saturating_add(corr.as_str().len());
         }
@@ -14544,15 +14680,102 @@ fn facade_zero_alloc_filter_and_skipped_span_and_exact_1025_drops() {
     assert_eq!(ran, 1);
     assert_eq!(tel.dropped_spans_count(), 1);
 
-    // 4. RecordingTelemetry aggregate byte budget + zero-clone take_events().
+    // 4. RecordingTelemetry shared event + span_names byte budget, cross-queue eviction,
+    //    oversized span depth guard, zero-clone take_events(), and clear().
     let ev = TelemetryEvent::new(TelemetryLevel::Info, "svc", "msg").unwrap();
+    let sp = SpanContext::new(TelemetryLevel::Info, "span.alpha").unwrap();
+    let expected_span_bytes = std::mem::size_of::<String>() + "span.alpha".len();
     let rec = RecordingTelemetry::new(TelemetryLevel::Info);
     rec.emit(&ev);
-    assert!(rec.retained_bytes() > 0);
+    let mut sp_ran = false;
+    rec.with_span(&sp, &mut || sp_ran = true);
+    assert!(sp_ran);
+    assert_eq!(rec.retained_bytes(), ev.estimated_bytes() + expected_span_bytes);
+
+    // take_events() resets ONLY retained_event_bytes, preserving retained_span_bytes!
     let taken = rec.take_events();
     assert_eq!(taken.len(), 1);
-    assert_eq!(rec.retained_bytes(), 0);
     assert!(rec.events_snapshot().is_empty());
+    assert_eq!(rec.span_names_snapshot(), vec!["span.alpha".to_string()]);
+    assert_eq!(rec.retained_bytes(), expected_span_bytes);
+    rec.clear();
+    assert_eq!(rec.retained_bytes(), 0);
+    assert!(rec.span_names_snapshot().is_empty());
+
+    // Bounded shared max_recorded_bytes:
+    // (a) Oversized single span drops with evicted_spans += 1 AND still runs action() inside depth guard!
+    let tiny_span_cap = TelemetryLimits::default_limits()
+        .with_max_recorded_bytes(std::mem::size_of::<String>() + 4)
+        .unwrap()
+        .with_max_span_depth(1)
+        .unwrap();
+    let tiny_rec = RecordingTelemetry::with_limits(TelemetryLevel::Info, tiny_span_cap);
+    let big_span = SpanContext::new(TelemetryLevel::Info, "oversized.span.name").unwrap();
+    let small_inner = SpanContext::new(TelemetryLevel::Info, "ok").unwrap();
+    let mut outer_ran = false;
+    let mut inner_ran = false;
+    tiny_rec.with_span(&big_span, &mut || {
+        outer_ran = true;
+        // Depth guard MUST be active even when big_span was evicted as oversized!
+        tiny_rec.with_span(&small_inner, &mut || {
+            inner_ran = true;
+        });
+    });
+    assert!(outer_ran && inner_ran);
+    assert_eq!(tiny_rec.evicted_spans_count(), 1);
+    assert_eq!(tiny_rec.dropped_spans_count(), 1);
+    assert!(tiny_rec.span_names_snapshot().is_empty());
+    assert_eq!(tiny_rec.retained_bytes(), 0);
+
+    // (b) Cross-queue eviction: emit evicts oldest events first then oldest spans;
+    //     with_span evicts oldest spans first then oldest events; retained_bytes <= max_bytes always!
+    let ev_sz = ev.estimated_bytes();
+    let sp_name_1 = "s1".repeat(4);
+    let sp_name_2 = "s2".repeat(4);
+    let sp1 = SpanContext::new(TelemetryLevel::Info, &sp_name_1).unwrap();
+    let sp2 = SpanContext::new(TelemetryLevel::Info, &sp_name_2).unwrap();
+    let sp_sz = std::mem::size_of::<String>() + sp_name_1.len();
+    let tight_budget = ev_sz + sp_sz;
+    let cross_limits = TelemetryLimits::default_limits()
+        .with_max_recorded_bytes(tight_budget)
+        .unwrap();
+    let cross_rec = RecordingTelemetry::with_limits(TelemetryLevel::Info, cross_limits);
+    cross_rec.emit(&ev);
+    cross_rec.with_span(&sp1, &mut || {});
+    assert_eq!(cross_rec.retained_bytes(), ev_sz + sp_sz);
+    // Adding a second span must evict oldest span first (leaving event intact since ev_sz + sp_sz fits).
+    cross_rec.with_span(&sp2, &mut || {});
+    assert_eq!(cross_rec.span_names_snapshot(), vec![sp_name_2.clone()]);
+    assert_eq!(cross_rec.events_snapshot().len(), 1);
+    assert_eq!(cross_rec.evicted_spans_count(), 1);
+    assert_eq!(cross_rec.evicted_events_count(), 0);
+    assert!(cross_rec.retained_bytes() <= tight_budget);
+
+    // Now test budget that holds ONLY 1 event OR 1 span (ev_sz > sp_sz):
+    // emit evicts oldest span when events queue is empty; with_span evicts oldest event when span queue is empty!
+    let single_ev_limits = TelemetryLimits::default_limits()
+        .with_max_recorded_bytes(ev_sz)
+        .unwrap();
+    let single_rec = RecordingTelemetry::with_limits(TelemetryLevel::Info, single_ev_limits);
+    single_rec.with_span(&sp1, &mut || {});
+    assert_eq!(single_rec.span_names_snapshot().len(), 1);
+    single_rec.emit(&ev);
+    assert!(single_rec.span_names_snapshot().is_empty());
+    assert_eq!(single_rec.events_snapshot().len(), 1);
+    assert_eq!(single_rec.evicted_spans_count(), 1);
+    assert!(single_rec.retained_bytes() <= ev_sz);
+    single_rec.with_span(&sp2, &mut || {});
+    assert!(single_rec.events_snapshot().is_empty());
+    assert_eq!(single_rec.span_names_snapshot(), vec![sp_name_2]);
+    assert_eq!(single_rec.evicted_events_count(), 1);
+    assert!(single_rec.retained_bytes() <= ev_sz);
+
+    // Oversized single event drops with evicted_events += 1 and does not evict existing records.
+    let big_ev = TelemetryEvent::new(TelemetryLevel::Info, "svc", &"x".repeat(256)).unwrap();
+    let before_bytes = single_rec.retained_bytes();
+    single_rec.emit(&big_ev);
+    assert_eq!(single_rec.evicted_events_count(), 2);
+    assert_eq!(single_rec.retained_bytes(), before_bytes);
 }
 "#,
     );
@@ -14829,4 +15052,827 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+#[test]
+fn laika_round2_source_selectors_glob_implicit_members_owners_msrv_alias_and_custom_ws_root() {
+    let tmp = TempDir::new("laika-r2-gates");
+    let dist_repo = tmp.path().join("dist-hachi-observability");
+    let ext_cat = tmp.path().join("ext-cat-observability");
+    let rev = build_observability_dist_and_catalog(&dist_repo, &ext_cat);
+    let git_url = format!("file://{}", dist_repo.display());
+    let ext_cat_str = ext_cat.display().to_string();
+    let dist_str = dist_repo.display().to_string();
+
+    // =========================================================================
+    // Item 2: Pre-existing `[workspace.dependencies]` source selector conflicts
+    // (`tag`, `branch`, `registry`, `registry-index`, `version`, missing `default-features = false`)
+    // MUST fail BOTH `preview` (zero disk mutations) AND `verify`!
+    // =========================================================================
+    for (label, dep_entry) in [
+        (
+            "tag-selector",
+            format!(
+                "hachi-observability = {{ git = \"{git_url}\", tag = \"v0.1.0\", default-features = false }}"
+            ),
+        ),
+        (
+            "branch-selector",
+            format!(
+                "hachi-observability = {{ git = \"{git_url}\", branch = \"main\", default-features = false }}"
+            ),
+        ),
+        (
+            "registry-selector",
+            format!(
+                "hachi-observability = {{ git = \"{git_url}\", rev = \"{rev}\", registry = \"corp\", default-features = false }}"
+            ),
+        ),
+        (
+            "registry-index-selector",
+            format!(
+                "hachi-observability = {{ git = \"{git_url}\", rev = \"{rev}\", registry-index = \"https://example.invalid/index\", default-features = false }}"
+            ),
+        ),
+        (
+            "missing-default-features-false",
+            format!("hachi-observability = {{ git = \"{git_url}\", rev = \"{rev}\" }}"),
+        ),
+        (
+            "version-under-git-mode",
+            "hachi-observability = { version = \"=0.1.0\", default-features = false }".to_string(),
+        ),
+    ] {
+        let repo = tmp.path().join(format!("item2-preview-{label}"));
+        init_consumer_repo(&repo, &["rust-runtime"]);
+        write_file(
+            &repo.join("runtime/Cargo.toml"),
+            &format!(
+                "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n\n[workspace.dependencies]\n{dep_entry}\n"
+            ),
+        );
+        let before = snapshot_tree_digests(&repo);
+        let (ok_prev, out_prev, err_prev) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                "reference",
+                "--extra-catalog",
+                &ext_cat_str,
+                "--cache-dir",
+                &dist_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_prev,
+            "Item 2 ({label}) MUST fail preview:\n{out_prev}\n{err_prev}"
+        );
+        let pj: Value = serde_json::from_str(&out_prev).unwrap();
+        assert_eq!(
+            pj["conflicts"][0]["code"], "workspace_dep_conflict",
+            "Item 2 ({label}) conflict JSON: {pj}"
+        );
+        assert_eq!(
+            snapshot_tree_digests(&repo),
+            before,
+            "Item 2 ({label}) preview MUST make zero disk mutations"
+        );
+    }
+
+    // Also verify post-install tampering with `tag = "v0.1.0"` or `branch = "main"` alongside
+    // `git` + `rev` fails `verify`!
+    let verify_sel_repo = tmp.path().join("item2-verify-selectors");
+    init_consumer_repo(&verify_sel_repo, &["rust-runtime"]);
+    write_file(
+        &verify_sel_repo.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    let (ok_clean, out_clean, err_clean) = run_hachi(
+        &verify_sel_repo,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_clean, "clean install failed:\n{out_clean}\n{err_clean}");
+    let clean_ws = fs::read_to_string(verify_sel_repo.join("runtime/Cargo.toml")).unwrap();
+    for (label, extra_kv) in [
+        ("tag", "tag = \"v0.1.0\""),
+        ("branch", "branch = \"main\""),
+        ("registry", "registry = \"corp\""),
+    ] {
+        let tampered = clean_ws.replace(
+            "default-features = false",
+            &format!("default-features = false, {extra_kv}"),
+        );
+        assert_ne!(tampered, clean_ws);
+        write_file(&verify_sel_repo.join("runtime/Cargo.toml"), &tampered);
+        let (ok_v, out_v, _) = run_hachi(
+            &verify_sel_repo,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat_str,
+                "--cache-dir",
+                &dist_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_v,
+            "Item 2 verify MUST reject post-install {label}:\n{out_v}"
+        );
+        assert!(
+            out_v.contains(label),
+            "expected {label} diagnostic: {out_v}"
+        );
+    }
+    write_file(&verify_sel_repo.join("runtime/Cargo.toml"), &clean_ws);
+
+    // =========================================================================
+    // Item 3: Shared reference-edge validation across `preview` AND `verify`
+    // (3a) explicit non-owner dev-dep, (3b) glob members + exclude, (3c) implicit path-dep member,
+    // (3d) malformed glob fails closed!
+    // =========================================================================
+
+    // 3a. Pre-existing non-owner `crates/demo/application` dev-dep fails `preview` BEFORE writing AND fails `verify`!
+    let r3a = tmp.path().join("item3a-preexisting-dev-dep");
+    init_consumer_repo(&r3a, &["rust-runtime"]);
+    write_file(
+        &r3a.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/demo/application\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r3a.join("runtime/crates/demo/application/Cargo.toml"),
+        "[package]\nname = \"demo-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dev-dependencies]\nhachi-observability = { workspace = true, features = [\"json\"] }\n",
+    );
+    write_file(&r3a.join("runtime/crates/demo/application/src/lib.rs"), "");
+    let before_3a = snapshot_tree_digests(&r3a);
+    let (ok_3a_prev, out_3a_prev, _) = run_hachi(
+        &r3a,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_3a_prev,
+        "Item 3a pre-existing non-owner dev-dep MUST fail preview:\n{out_3a_prev}"
+    );
+    let v3a: Value = serde_json::from_str(&out_3a_prev).unwrap();
+    assert_eq!(
+        v3a["conflicts"][0]["code"], "reference_edge_conflict",
+        "{v3a}"
+    );
+    assert_eq!(snapshot_tree_digests(&r3a), before_3a);
+
+    // 3b. `members = ["crates/*/application"]` glob workspace catches non-owner dev-dep in BOTH `preview` AND `verify`
+    //     while honoring `exclude = ["crates/excluded/application"]`!
+    let r3b = tmp.path().join("item3b-glob-members");
+    init_consumer_repo(&r3b, &["rust-runtime"]);
+    write_file(
+        &r3b.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*/application\"]\nexclude = [\"crates/excluded/application\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    // Excluded crate with hachi-observability dev-dep MUST be ignored when it's in `workspace.exclude`.
+    write_file(
+        &r3b.join("runtime/crates/excluded/application/Cargo.toml"),
+        "[package]\nname = \"excluded-application\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\nhachi-observability = { workspace = true, features = [\"json\"] }\n",
+    );
+    write_file(
+        &r3b.join("runtime/crates/excluded/application/src/lib.rs"),
+        "",
+    );
+    write_file(
+        &r3b.join("runtime/crates/demo/application/Cargo.toml"),
+        "[package]\nname = \"demo-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dev-dependencies]\nhachi-observability = { workspace = true, features = [\"json\"] }\n",
+    );
+    write_file(&r3b.join("runtime/crates/demo/application/src/lib.rs"), "");
+    let before_3b = snapshot_tree_digests(&r3b);
+    let (ok_3b_prev, out_3b_prev, _) = run_hachi(
+        &r3b,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_3b_prev,
+        "Item 3b glob member non-owner dev-dep MUST fail preview:\n{out_3b_prev}"
+    );
+    let v3b: Value = serde_json::from_str(&out_3b_prev).unwrap();
+    assert_eq!(
+        v3b["conflicts"][0]["code"], "reference_edge_conflict",
+        "{v3b}"
+    );
+    assert_eq!(snapshot_tree_digests(&r3b), before_3b);
+
+    // Remove the dev-dep from `demo/application` -> install succeeds cleanly (even though `excluded/application` has one)!
+    write_file(
+        &r3b.join("runtime/crates/demo/application/Cargo.toml"),
+        "[package]\nname = \"demo-application\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    let (ok_3b_inst, out_3b_inst, err_3b_inst) = run_hachi(
+        &r3b,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_3b_inst,
+        "Item 3b clean glob workspace install failed:\n{out_3b_inst}\n{err_3b_inst}"
+    );
+    let (ok_3b_ver_clean, out_3b_ver_clean, _) = run_hachi(
+        &r3b,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_3b_ver_clean,
+        "Item 3b clean verify failed:\n{out_3b_ver_clean}"
+    );
+    // Re-add dev-dep to glob-matched `crates/demo/application` -> `verify` MUST catch it!
+    write_file(
+        &r3b.join("runtime/crates/demo/application/Cargo.toml"),
+        "[package]\nname = \"demo-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dev-dependencies]\nhachi-observability = { workspace = true, features = [\"json\"] }\n",
+    );
+    let (ok_3b_ver_fail, out_3b_ver_fail, _) = run_hachi(
+        &r3b,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_3b_ver_fail,
+        "Item 3b glob member dev-dep MUST fail verify:\n{out_3b_ver_fail}"
+    );
+    assert!(
+        out_3b_ver_fail.contains("non-owner crate")
+            && out_3b_ver_fail.contains("crates/demo/application/Cargo.toml"),
+        "{out_3b_ver_fail}"
+    );
+
+    // 3c. Implicit workspace member reachable ONLY via a listed member's local `path = "..."` dep
+    //     MUST be discovered and fail BOTH `preview` AND `verify`!
+    let r3c = tmp.path().join("item3c-implicit-path-member");
+    init_consumer_repo(&r3c, &["rust-runtime"]);
+    write_file(
+        &r3c.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/listed/application\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r3c.join("runtime/crates/listed/application/Cargo.toml"),
+        "[package]\nname = \"listed-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nimplicit-helper = { path = \"../../implicit/helper\" }\n",
+    );
+    write_file(
+        &r3c.join("runtime/crates/listed/application/src/lib.rs"),
+        "",
+    );
+    write_file(
+        &r3c.join("runtime/crates/implicit/helper/Cargo.toml"),
+        "[package]\nname = \"implicit-helper\"\nversion.workspace = true\nedition.workspace = true\n\n[dev-dependencies]\nhachi-observability = { workspace = true, features = [\"json\"] }\n",
+    );
+    write_file(&r3c.join("runtime/crates/implicit/helper/src/lib.rs"), "");
+    let before_3c = snapshot_tree_digests(&r3c);
+    let (ok_3c_prev, out_3c_prev, _) = run_hachi(
+        &r3c,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_3c_prev,
+        "Item 3c implicit path-dep member dev-dep MUST fail preview:\n{out_3c_prev}"
+    );
+    let v3c: Value = serde_json::from_str(&out_3c_prev).unwrap();
+    assert_eq!(
+        v3c["conflicts"][0]["code"], "reference_edge_conflict",
+        "{v3c}"
+    );
+    assert_eq!(snapshot_tree_digests(&r3c), before_3c);
+
+    // Clean implicit helper -> install succeeds; re-adding dev-dep to implicit helper MUST fail `verify`!
+    write_file(
+        &r3c.join("runtime/crates/implicit/helper/Cargo.toml"),
+        "[package]\nname = \"implicit-helper\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    let (ok_3c_inst, out_3c_inst, err_3c_inst) = run_hachi(
+        &r3c,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_3c_inst,
+        "Item 3c clean install failed:\n{out_3c_inst}\n{err_3c_inst}"
+    );
+    write_file(
+        &r3c.join("runtime/crates/implicit/helper/Cargo.toml"),
+        "[package]\nname = \"implicit-helper\"\nversion.workspace = true\nedition.workspace = true\n\n[dev-dependencies]\nhachi-observability = { workspace = true, features = [\"json\"] }\n",
+    );
+    let (ok_3c_ver, out_3c_ver, _) = run_hachi(
+        &r3c,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_3c_ver,
+        "Item 3c implicit path-dep member dev-dep MUST fail verify:\n{out_3c_ver}"
+    );
+    assert!(
+        out_3c_ver.contains("non-owner crate")
+            && out_3c_ver.contains("crates/implicit/helper/Cargo.toml"),
+        "{out_3c_ver}"
+    );
+
+    // 3d. Malformed member glob MUST fail closed in `preview`!
+    let r3d = tmp.path().join("item3d-malformed-glob");
+    init_consumer_repo(&r3d, &["rust-runtime"]);
+    write_file(
+        &r3d.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/[unclosed\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    let (ok_3d, out_3d, _) = run_hachi(
+        &r3d,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(!ok_3d, "malformed glob MUST fail closed:\n{out_3d}");
+    let v3d: Value = serde_json::from_str(&out_3d).unwrap();
+    assert_eq!(v3d["conflicts"][0]["code"], "malformed_manifest", "{v3d}");
+
+    // =========================================================================
+    // Item 4.1: `[owners.observability-infrastructure] external = ["tracing"]`
+    // MUST fail `preview` (zero disk writes) AND fail `verify` if added post-install!
+    // =========================================================================
+    let r4_1 = tmp.path().join("item4-1-legacy-external");
+    init_consumer_repo(&r4_1, &["rust-runtime"]);
+    write_file(
+        &r4_1.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r4_1.join("runtime/dependency-owners.toml"),
+        "[owners.observability-infrastructure]\nexternal = [\"tracing\"]\n",
+    );
+    let before_4_1 = snapshot_tree_digests(&r4_1);
+    let (ok_4_1_prev, out_4_1_prev, _) = run_hachi(
+        &r4_1,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_4_1_prev,
+        "Item 4.1 legacy external on target owner MUST fail preview:\n{out_4_1_prev}"
+    );
+    let v4_1: Value = serde_json::from_str(&out_4_1_prev).unwrap();
+    assert_eq!(
+        v4_1["conflicts"][0]["code"], "owner_registry_conflict",
+        "{v4_1}"
+    );
+    assert_eq!(snapshot_tree_digests(&r4_1), before_4_1);
+
+    // Clean install, then inject legacy `external = ["tracing"]` post-install -> `verify` MUST fail!
+    fs::remove_file(r4_1.join("runtime/dependency-owners.toml")).unwrap();
+    let (ok_4_1_inst, out_4_1_inst, err_4_1_inst) = run_hachi(
+        &r4_1,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_4_1_inst,
+        "Item 4.1 clean install failed:\n{out_4_1_inst}\n{err_4_1_inst}"
+    );
+    let owners_4_1 = fs::read_to_string(r4_1.join("runtime/dependency-owners.toml")).unwrap();
+    write_file(
+        &r4_1.join("runtime/dependency-owners.toml"),
+        &format!("{owners_4_1}external = [\"tracing\"]\n"),
+    );
+    let (ok_4_1_ver, out_4_1_ver, _) = run_hachi(
+        &r4_1,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_4_1_ver,
+        "Item 4.1 post-install legacy external MUST fail verify:\n{out_4_1_ver}"
+    );
+    assert!(out_4_1_ver.contains("legacy 'external'"), "{out_4_1_ver}");
+
+    // =========================================================================
+    // Item 4.2: Root `[package] rust-version = "1.85"` under `[workspace.package] rust-version = "1.89"`
+    // MUST fail BOTH `preview` AND `verify` (while `rust-version.workspace = true` passes both)!
+    // =========================================================================
+    let r4_2 = tmp.path().join("item4-2-root-pkg-msrv");
+    init_consumer_repo(&r4_2, &["rust-runtime"]);
+    write_file(
+        &r4_2.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n\n[package]\nname = \"root-app\"\nversion.workspace = true\nedition.workspace = true\nrust-version = \"1.85\"\n",
+    );
+    write_file(&r4_2.join("runtime/src/lib.rs"), "");
+    let (ok_4_2_prev, out_4_2_prev, err_4_2_prev) = run_hachi(
+        &r4_2,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+        ],
+    );
+    assert!(
+        !ok_4_2_prev,
+        "Item 4.2 root [package] rust-version 1.85 MUST fail preview:\n{out_4_2_prev}\n{err_4_2_prev}"
+    );
+    assert!(
+        err_4_2_prev.contains("1.85") && err_4_2_prev.contains("1.89"),
+        "{err_4_2_prev}"
+    );
+
+    // Inheriting `rust-version.workspace = true` passes install AND verify!
+    write_file(
+        &r4_2.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n\n[package]\nname = \"root-app\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\n",
+    );
+    let (ok_4_2_inst, out_4_2_inst, err_4_2_inst) = run_hachi(
+        &r4_2,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_4_2_inst,
+        "Item 4.2 inherited workspace MSRV install failed:\n{out_4_2_inst}\n{err_4_2_inst}"
+    );
+    let (ok_4_2_v_ok, out_4_2_v_ok, _) = run_hachi(
+        &r4_2,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_4_2_v_ok, "Item 4.2 clean verify failed:\n{out_4_2_v_ok}");
+
+    // Downgrade ONLY root `[package] rust-version = "1.85"` while `[workspace.package]` stays "1.89" -> `verify` MUST fail!
+    let ws_4_2 = fs::read_to_string(r4_2.join("runtime/Cargo.toml")).unwrap();
+    write_file(
+        &r4_2.join("runtime/Cargo.toml"),
+        &ws_4_2.replace("rust-version.workspace = true", "rust-version = \"1.85\""),
+    );
+    let (ok_4_2_v_fail, out_4_2_v_fail, _) = run_hachi(
+        &r4_2,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_4_2_v_fail,
+        "Item 4.2 root [package] rust-version 1.85 MUST fail verify:\n{out_4_2_v_fail}"
+    );
+    assert!(
+        out_4_2_v_fail.contains("[package].rust-version '1.85'"),
+        "{out_4_2_v_fail}"
+    );
+
+    // =========================================================================
+    // Item 4.3: `[workspace.dependencies] log = { package = "tracing", version = "0.1" }`
+    // MUST NOT make a shared crate's direct `log = "0.4"` (NO `workspace = true`) resolve as `tracing`!
+    // =========================================================================
+    let r4_3 = tmp.path().join("item4-3-direct-vs-ws-alias");
+    init_consumer_repo(&r4_3, &["rust-runtime"]);
+    write_file(
+        &r4_3.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/shared/audit/infrastructure\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n\n[workspace.dependencies]\nlog = { package = \"tracing\", version = \"0.1\" }\n",
+    );
+    write_file(
+        &r4_3.join("runtime/crates/shared/audit/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-audit-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nlog = \"0.4\"\n",
+    );
+    write_file(
+        &r4_3.join("runtime/crates/shared/audit/infrastructure/src/lib.rs"),
+        "",
+    );
+    let (ok_4_3_inst, out_4_3_inst, err_4_3_inst) = run_hachi(
+        &r4_3,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_4_3_inst,
+        "Item 4.3 direct `log = \"0.4\"` MUST NOT falsely resolve as workspace alias `tracing`:\n{out_4_3_inst}\n{err_4_3_inst}"
+    );
+    let (ok_4_3_ver, out_4_3_ver, _) = run_hachi(
+        &r4_3,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_4_3_ver,
+        "Item 4.3 verify with direct `log = \"0.4\"` MUST pass:\n{out_4_3_ver}"
+    );
+    // Changing to `log = { workspace = true }` DOES inherit the alias -> MUST fail verify!
+    write_file(
+        &r4_3.join("runtime/crates/shared/audit/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-audit-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nlog = { workspace = true }\n",
+    );
+    let (ok_4_3_ver_alias, out_4_3_ver_alias, _) = run_hachi(
+        &r4_3,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_4_3_ver_alias,
+        "Item 4.3 `log = {{ workspace = true }}` inheriting tracing alias MUST fail verify:\n{out_4_3_ver_alias}"
+    );
+
+    // =========================================================================
+    // Item 4.4: `--workspace-root custom_sdk` MUST read/write ONLY `custom_sdk/dependency-owners.toml`
+    // and NEVER touch or conflict with an unrelated `sdk/dependency-owners.toml`!
+    // =========================================================================
+    let r4_4 = tmp.path().join("item4-4-custom-ws-root");
+    init_consumer_repo(&r4_4, &["rust-sdk"]);
+    // Populate unrelated conflicting `sdk/` sibling with tracing owner & legacy external.
+    let unrelated_sdk_owners = "[owners.shared-logging-infrastructure]\nexternal = [\"tracing\"]\n";
+    write_file(
+        &r4_4.join("sdk/dependency-owners.toml"),
+        unrelated_sdk_owners,
+    );
+    write_file(
+        &r4_4.join("sdk/crates/shared/logging/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-logging-infrastructure\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntracing = \"0.1\"\n",
+    );
+    write_file(
+        &r4_4.join("sdk/crates/shared/logging/infrastructure/src/lib.rs"),
+        "",
+    );
+    // Clean `custom_sdk/` workspace root.
+    write_file(
+        &r4_4.join("custom_sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    let (ok_4_4_inst, out_4_4_inst, err_4_4_inst) = run_hachi(
+        &r4_4,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--workspace-root",
+            "custom_sdk",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_4_4_inst,
+        "Item 4.4 `--workspace-root custom_sdk` MUST succeed despite unrelated `sdk/` conflicts:\n{out_4_4_inst}\n{err_4_4_inst}"
+    );
+    assert_eq!(
+        fs::read_to_string(r4_4.join("sdk/dependency-owners.toml")).unwrap(),
+        unrelated_sdk_owners,
+        "unrelated sdk/dependency-owners.toml must remain untouched"
+    );
+    assert!(
+        r4_4.join("custom_sdk/dependency-owners.toml").is_file(),
+        "custom_sdk/dependency-owners.toml must be written"
+    );
+    let (ok_4_4_ver, out_4_4_ver, _) = run_hachi(
+        &r4_4,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_4_4_ver,
+        "Item 4.4 verify for custom_sdk MUST pass despite unrelated sdk/ conflicts:\n{out_4_4_ver}"
+    );
 }

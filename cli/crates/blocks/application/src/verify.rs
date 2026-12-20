@@ -14,8 +14,12 @@ use crate::ports::{
     CatalogStore, CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, DigestPort,
     WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
+use crate::validation::{
+    ExpectedReferencePin, format_dep_edge, validate_effective_workspace_msrv,
+    validate_incompatible_external_owners, validate_owner_registry_conflicts,
+    validate_reference_crate_edges, validate_reference_workspace_dep,
+};
 use blocks_domain::model::{BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock};
-use blocks_domain::semver::msrv_compatible;
 use shared_kernel_domain::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -817,10 +821,15 @@ fn verify_live_workspace_wiring(
                 }
                 if obs.git.is_some()
                     || obs.rev.is_some()
+                    || obs.branch.is_some()
+                    || obs.tag.is_some()
                     || obs.version.is_some()
+                    || obs.registry.is_some()
+                    || obs.registry_index.is_some()
                     || obs.package_alias.is_some()
                     || !obs.features.is_empty()
                     || obs.default_features.is_some()
+                    || !obs.invalid_keys.is_empty()
                 {
                     wiring_issues.push(format!(
                         "{ws_root}/Cargo.toml [workspace.dependencies].{pkg_name} has unexpected source/alias/feature override ({obs:?})"
@@ -857,26 +866,6 @@ fn verify_live_workspace_wiring(
                     wiring_issues.push(format!(
                         "{ws_root}/{member}/Cargo.toml inherits rust-version.workspace=true but {ws_root}/Cargo.toml [workspace.package] lacks rust-version"
                     ));
-                }
-                let required_msrv = manifest_opt
-                    .map(|m| m.msrv.as_str())
-                    .unwrap_or(locked.msrv.as_str());
-                let effective_member_msrv = if pkg.rust_version_workspace {
-                    wiring.workspace_package.rust_version.as_deref()
-                } else {
-                    pkg.rust_version.as_deref()
-                };
-                if let Some(effective_msrv) = effective_member_msrv {
-                    match msrv_compatible(required_msrv, effective_msrv) {
-                        Ok(true) => {}
-                        Ok(false) => wiring_issues.push(format!(
-                            "{ws_root}/{member}/Cargo.toml effective rust-version '{effective_msrv}' is lower than block '{}' required MSRV '{required_msrv}'",
-                            locked.id
-                        )),
-                        Err(err) => wiring_issues.push(format!(
-                            "{ws_root}/{member}/Cargo.toml effective rust-version '{effective_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
-                        )),
-                    }
                 }
                 if pkg.license_workspace && !wiring.workspace_package.has_license {
                     wiring_issues.push(format!(
@@ -939,9 +928,14 @@ fn verify_live_workspace_wiring(
                 }
                 if obs.git.is_some()
                     || obs.rev.is_some()
+                    || obs.branch.is_some()
+                    || obs.tag.is_some()
                     || obs.version.is_some()
+                    || obs.registry.is_some()
+                    || obs.registry_index.is_some()
                     || obs.package_alias.is_some()
                     || !obs.features.is_empty()
+                    || !obs.invalid_keys.is_empty()
                 {
                     wiring_issues.push(format!(
                         "{ws_root}/Cargo.toml [workspace.dependencies].{CANONICAL_KERNEL_PKG} has unexpected source/alias/feature override ({obs:?})"
@@ -1028,9 +1022,14 @@ fn verify_live_workspace_wiring(
                 || e.version.is_some()
                 || e.git.is_some()
                 || e.rev.is_some()
+                || e.branch.is_some()
+                || e.tag.is_some()
                 || e.path.is_some()
+                || e.registry.is_some()
+                || e.registry_index.is_some()
                 || e.package_alias.is_some()
                 || !e.features.is_empty()
+                || !e.invalid_keys.is_empty()
             {
                 wiring_issues.push(format!(
                     "{ws_root}/{owner_path}/Cargo.toml port dependency '{port_pkg}' must inherit cleanly via `workspace = true` without overrides"
@@ -1054,35 +1053,13 @@ fn verify_live_workspace_wiring(
                     ));
                 }
                 Some(obs) => {
-                    if obs.package_alias.is_some() {
-                        wiring_issues.push(format!(
-                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} has unexpected package alias '{:?}'",
-                            obs.package_alias
-                        ));
-                    }
-                    if obs.path.is_some() {
-                        wiring_issues.push(format!(
-                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} must not override pinned source with local path '{:?}'",
-                            obs.path
-                        ));
-                    }
-                    if !obs.features.is_empty() {
-                        wiring_issues.push(format!(
-                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} must not enable features workspace-wide ({:?})",
-                            obs.features
-                        ));
-                    }
                     let expect_default_false = manifest_opt
                         .and_then(|m| m.reference.as_ref().map(|r| !r.default_features))
                         .unwrap_or(locked.reference_default_features == Some(false));
-                    if expect_default_false && obs.default_features != Some(false) {
-                        wiring_issues.push(format!(
-                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} must explicitly set default-features = false"
-                        ));
-                    }
-                    match locked.reference_source_kind.as_deref() {
+                    let expected_ver_owned: Option<String>;
+                    let expected_pin = match locked.reference_source_kind.as_deref() {
                         Some("version") => {
-                            let expected_ver = manifest_opt
+                            expected_ver_owned = manifest_opt
                                 .and_then(|m| {
                                     m.reference
                                         .as_ref()
@@ -1091,16 +1068,8 @@ fn verify_live_workspace_wiring(
                                 .or_else(|| {
                                     locked.reference_version.as_deref().map(|v| format!("={v}"))
                                 });
-                            if obs.version != expected_ver {
-                                wiring_issues.push(format!(
-                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} version '{:?}' != expected '{:?}'",
-                                    obs.version, expected_ver
-                                ));
-                            }
-                            if obs.git.is_some() || obs.rev.is_some() {
-                                wiring_issues.push(format!(
-                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} declares git/rev while locked as version pin"
-                                ));
+                            ExpectedReferencePin::Version {
+                                version: expected_ver_owned.as_deref().unwrap_or(""),
                             }
                         }
                         _ => {
@@ -1112,120 +1081,50 @@ fn verify_live_workspace_wiring(
                             let expected_rev = manifest_opt
                                 .map(|m| m.provenance.rev.as_str())
                                 .unwrap_or(locked.rev.as_str());
-                            if obs.git.as_deref() != Some(expected_git) {
-                                wiring_issues.push(format!(
-                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} git '{:?}' != locked '{expected_git}'",
-                                    obs.git
-                                ));
-                            }
-                            if obs.rev.as_deref() != Some(expected_rev) {
-                                wiring_issues.push(format!(
-                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} rev '{:?}' != expected '{expected_rev}'",
-                                    obs.rev
-                                ));
-                            }
-                            if obs.version.is_some() {
-                                wiring_issues.push(format!(
-                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} declares version '{:?}' while locked as git-rev pin",
-                                    obs.version
-                                ));
+                            ExpectedReferencePin::GitRev {
+                                git: expected_git,
+                                rev: expected_rev,
                             }
                         }
-                    }
+                    };
+                    wiring_issues.extend(validate_reference_workspace_dep(
+                        ws_root,
+                        ref_pkg,
+                        &locked.id,
+                        expected_pin,
+                        None,
+                        expect_default_false,
+                        obs,
+                    ));
                 }
             }
 
-            let matching_edges: Vec<_> = owner_edges
+            let expected_normal: BTreeSet<String> = locked
+                .reference_features
                 .iter()
-                .filter(|e| e.kind == CrateDepKind::Normal && e.key == *ref_pkg)
+                .filter(|f| !locked.target_gated_features.contains_key(*f))
+                .cloned()
                 .collect();
-            if matching_edges.is_empty() {
-                wiring_issues.push(format!(
-                    "{ws_root}/{owner_path}/Cargo.toml is missing dependency edge on '{ref_pkg}'"
-                ));
-            } else {
-                for edge in &matching_edges {
-                    if !edge.workspace
-                        || edge.version.is_some()
-                        || edge.git.is_some()
-                        || edge.rev.is_some()
-                        || edge.path.is_some()
-                        || edge.package_alias.is_some()
-                    {
-                        wiring_issues.push(format!(
-                            "{ws_root}/{owner_path}/Cargo.toml edge '{ref_pkg}' must inherit strictly via `workspace = true` without direct source/alias overrides"
-                        ));
-                    }
-                }
-
-                let expected_normal: BTreeSet<String> = locked
-                    .reference_features
-                    .iter()
-                    .filter(|f| !locked.target_gated_features.contains_key(*f))
-                    .cloned()
-                    .collect();
-                let observed_normal: BTreeSet<String> = matching_edges
-                    .iter()
-                    .filter(|e| e.target_cfg.is_none())
-                    .flat_map(|e| e.features.iter().cloned())
-                    .collect();
-                if observed_normal != expected_normal {
-                    wiring_issues.push(format!(
-                        "{ws_root}/{owner_path}/Cargo.toml normal features for '{ref_pkg}' ({observed_normal:?}) != locked ({expected_normal:?})"
-                    ));
-                }
-
-                let mut expected_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                for (feat, cfg) in &locked.target_gated_features {
-                    expected_by_cfg
-                        .entry(cfg.clone())
-                        .or_default()
-                        .insert(feat.clone());
-                }
-                let mut observed_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                for edge in matching_edges.iter().filter(|e| e.target_cfg.is_some()) {
-                    let cfg = edge.target_cfg.clone().unwrap();
-                    observed_by_cfg
-                        .entry(cfg)
-                        .or_default()
-                        .extend(edge.features.iter().cloned());
-                }
-                if observed_by_cfg != expected_by_cfg {
-                    wiring_issues.push(format!(
-                        "{ws_root}/{owner_path}/Cargo.toml target-gated features for '{ref_pkg}' ({observed_by_cfg:?}) != locked ({expected_by_cfg:?})"
-                    ));
-                }
+            let mut expected_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (feat, cfg) in &locked.target_gated_features {
+                expected_by_cfg
+                    .entry(cfg.clone())
+                    .or_default()
+                    .insert(feat.clone());
             }
 
-            // Reject non-owner normal/build/dev edges AND owner build/dev edges on `ref_pkg`
-            // (a dev-dependency anywhere in the workspace can unify optional Cargo features during
-            // `cargo test --workspace` and breaches single-owner isolation).
-            let ref_pkg_norm = ref_pkg.replace('_', "-");
-            for (member, edges) in &wiring.crate_dep_edges {
-                let member_manifest = if member == "." {
-                    format!("{ws_root}/Cargo.toml")
-                } else {
-                    format!("{ws_root}/{member}/Cargo.toml")
-                };
-                for edge in edges {
-                    let resolved = resolve_verify_edge_crate_name(edge, wiring);
-                    if resolved != ref_pkg_norm {
-                        continue;
-                    }
-                    if member == &owner_path {
-                        if edge.kind != CrateDepKind::Normal {
-                            wiring_issues.push(format!(
-                                "{member_manifest} must not declare {} edge on pinned reference crate '{ref_pkg}' (only normal single-owner edges are permitted)",
-                                format_dep_edge(edge)
-                            ));
-                        }
-                    } else {
-                        wiring_issues.push(format!(
-                            "non-owner crate {member_manifest} must not depend on single-owner reference crate '{ref_pkg}' via '{}'",
-                            format_dep_edge(edge)
-                        ));
-                    }
-                }
+            // Shared single-owner reference-edge validation across ALL effective workspace members
+            // (explicit, glob-expanded, and implicit local path-dep members).
+            for (_, message) in validate_reference_crate_edges(
+                ws_root,
+                &owner_path,
+                ref_pkg,
+                &expected_normal,
+                &expected_by_cfg,
+                true,
+                wiring,
+            ) {
+                wiring_issues.push(message);
             }
         }
     } else if locked.mode == InstallMode::Copy
@@ -1254,148 +1153,98 @@ fn verify_live_workspace_wiring(
     //    workspace members and referenced local path crates (including `shared-kernel-domain`).
     verify_workspace_dependency_cycles(ws_root, wiring, wiring_issues);
 
-    // 6. Verify exact `[owners.<owner_key>]` entry in `<ws>/dependency-owners.toml` with
-    //    exact normalized managed `owns_external` (preserving all unrelated `[owners.*]` entries!).
-    match wiring.owner_entries.get(&owner_key) {
-        None => {
+    // 6. Verify exact `[owners.<owner_key>]` entry in `<ws_root>/dependency-owners.toml` with
+    //    exact normalized managed `owns_external`, no conflicting legacy `external` key, and
+    //    no conflicting ownership in other `[owners.*]` entries.
+    let mut expected_owns: BTreeSet<String> = manifest_opt
+        .map(|m| m.wraps_external.iter().cloned().collect())
+        .unwrap_or_default();
+    if locked.mode == InstallMode::Reference
+        && let Some(ref_pkg) = &manifest_ref_pkg
+    {
+        expected_owns.insert(ref_pkg.clone());
+    }
+    if let Some(owner) = wiring.owner_entries.get(&owner_key) {
+        if owner.crate_path.as_deref() != Some(owner_path.as_str()) {
             wiring_issues.push(format!(
-                "{ws_root}/dependency-owners.toml is missing [owners.{owner_key}]"
+                "{ws_root}/dependency-owners.toml [owners.{owner_key}].crate_path '{:?}' != expected '{owner_path}'",
+                owner.crate_path
             ));
         }
-        Some(owner) => {
-            if owner.crate_path.as_deref() != Some(owner_path.as_str()) {
-                wiring_issues.push(format!(
-                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].crate_path '{:?}' != expected '{owner_path}'",
-                    owner.crate_path
-                ));
-            }
-            if owner.package.as_deref() != Some(owner_pkg.as_str()) {
-                wiring_issues.push(format!(
-                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].package '{:?}' != expected '{owner_pkg}'",
-                    owner.package
-                ));
-            }
-            if owner.block_id.as_deref() != Some(locked.id.as_str()) {
-                wiring_issues.push(format!(
-                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].block_id '{:?}' != expected '{}'",
-                    owner.block_id, locked.id
-                ));
-            }
-            if owner.mode.as_deref() != Some(locked.mode.as_str()) {
-                wiring_issues.push(format!(
-                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].mode '{:?}' != expected '{}'",
-                    owner.mode,
-                    locked.mode.as_str()
-                ));
-            }
-
-            let mut expected_owns: BTreeSet<String> = manifest_opt
-                .map(|m| m.wraps_external.iter().cloned().collect())
-                .unwrap_or_default();
-            if locked.mode == InstallMode::Reference
-                && let Some(ref_pkg) = &manifest_ref_pkg
-            {
-                expected_owns.insert(ref_pkg.clone());
-            }
-            let observed_owns: BTreeSet<String> = owner.owns_external.iter().cloned().collect();
-            if owner.owns_external.len() != observed_owns.len() || observed_owns != expected_owns {
-                wiring_issues.push(format!(
-                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].owns_external ({:?}) != expected managed set ({:?})",
-                    owner.owns_external, expected_owns
-                ));
-            }
+        if owner.package.as_deref() != Some(owner_pkg.as_str()) {
+            wiring_issues.push(format!(
+                "{ws_root}/dependency-owners.toml [owners.{owner_key}].package '{:?}' != expected '{owner_pkg}'",
+                owner.package
+            ));
+        }
+        if owner.block_id.as_deref() != Some(locked.id.as_str()) {
+            wiring_issues.push(format!(
+                "{ws_root}/dependency-owners.toml [owners.{owner_key}].block_id '{:?}' != expected '{}'",
+                owner.block_id, locked.id
+            ));
+        }
+        if owner.mode.as_deref() != Some(locked.mode.as_str()) {
+            wiring_issues.push(format!(
+                "{ws_root}/dependency-owners.toml [owners.{owner_key}].mode '{:?}' != expected '{}'",
+                owner.mode,
+                locked.mode.as_str()
+            ));
         }
     }
+    let incompatible_slice: &[String] = manifest_opt
+        .map(|m| m.incompatible_external_owners.as_slice())
+        .unwrap_or(&[]);
+    let owner_ref_pkg = if locked.mode == InstallMode::Reference {
+        manifest_ref_pkg.as_deref()
+    } else {
+        None
+    };
+    for (_, _, message) in validate_owner_registry_conflicts(
+        ws_root,
+        &locked.id,
+        &owner_key,
+        &expected_owns,
+        incompatible_slice,
+        owner_ref_pkg,
+        wiring,
+        true,
+    ) {
+        wiring_issues.push(message);
+    }
 
-    // 7. Verify workspace-level effective MSRV compatibility (even when generated crates do not
-    //    inherit rust-version.workspace = true) and reuse normalized incompatible_external_owners
-    //    detection across both physical shared owners and all workspace member edges!
+    // 7. Shared effective workspace MSRV compatibility (covering `[workspace.package]`, root
+    //    `[package]`, and EVERY effective workspace member) AND incompatible external owners
+    //    strictly scoped to `locked.workspace_root`!
     let required_msrv = manifest_opt
         .map(|m| m.msrv.as_str())
         .unwrap_or(locked.msrv.as_str());
-    if let Some(ws_msrv) = wiring.workspace_package.rust_version.as_deref() {
-        match msrv_compatible(required_msrv, ws_msrv) {
-            Ok(true) => {}
-            Ok(false) => wiring_issues.push(format!(
-                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' is lower than block '{}' required MSRV '{required_msrv}'",
-                locked.id
-            )),
-            Err(err) => wiring_issues.push(format!(
-                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
-            )),
-        }
-    }
+    wiring_issues.extend(validate_effective_workspace_msrv(
+        ws_root,
+        &locked.id,
+        required_msrv,
+        wiring,
+    ));
+
     if let Some(manifest) = manifest_opt
         && !manifest.incompatible_external_owners.is_empty()
     {
-        let local_view = workspace.scan_local_owners(Some(&locked.target))?;
-        let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
-        for forbidden in &manifest.incompatible_external_owners {
-            let forbidden_norm = forbidden.replace('_', "-");
-            for existing in &local_view.owners {
-                if existing.target == locked.target
-                    && existing.slot != locked.slot
-                    && existing
-                        .owns_external
-                        .iter()
-                        .any(|e| e.replace('_', "-") == forbidden_norm)
-                    && reported.insert((forbidden_norm.clone(), existing.crate_path.clone()))
-                {
-                    wiring_issues.push(format!(
-                        "incompatible external owner: crate '{forbidden}' is owned by '{}' ({}) alongside installed block '{}'",
-                        existing.crate_path, existing.package_name, locked.id
-                    ));
-                }
-            }
-            for (member, edges) in &wiring.crate_dep_edges {
-                if member == &owner_path {
-                    continue;
-                }
-                let member_dir = if member == "." {
-                    ws_root.to_string()
-                } else {
-                    format!("{ws_root}/{member}")
-                };
-                for edge in edges {
-                    let resolved = resolve_verify_edge_crate_name(edge, wiring);
-                    if resolved == forbidden_norm
-                        && reported.insert((forbidden_norm.clone(), member_dir.clone()))
-                    {
-                        wiring_issues.push(format!(
-                            "incompatible external owner: '{member_dir}/Cargo.toml' depends on '{forbidden}' via '{}' alongside installed block '{}'",
-                            format_dep_edge(edge),
-                            locked.id
-                        ));
-                    }
-                }
-            }
+        let local_view =
+            workspace.scan_local_owners_in_workspace(&locked.target, &locked.workspace_root)?;
+        for (_, message) in validate_incompatible_external_owners(
+            ws_root,
+            &locked.target,
+            &locked.slot,
+            &owner_path,
+            &locked.id,
+            &manifest.incompatible_external_owners,
+            &local_view.owners,
+            wiring,
+        ) {
+            wiring_issues.push(message);
         }
     }
 
     Ok(())
-}
-
-fn resolve_verify_edge_crate_name(
-    edge: &CrateDepObserved,
-    wiring: &WorkspaceWiringSnapshot,
-) -> String {
-    if let Some(alias) = edge.package_alias.as_deref() {
-        return alias.replace('_', "-");
-    }
-    if edge.workspace
-        && let Some(ws_dep) = wiring.workspace_dep_keys.get(&edge.key)
-        && let Some(alias) = ws_dep.package_alias.as_deref()
-    {
-        return alias.replace('_', "-");
-    }
-    edge.key.replace('_', "-")
-}
-
-fn format_dep_edge(edge: &CrateDepObserved) -> String {
-    match &edge.target_cfg {
-        Some(cfg) => format!("target.'{cfg}'.{}:{}", edge.kind.as_str(), edge.key),
-        None => format!("{}:{}", edge.kind.as_str(), edge.key),
-    }
 }
 
 /// Checks the workspace + referenced local path crate graph for any directed cycle across
@@ -1466,68 +1315,382 @@ fn verify_workspace_dependency_cycles(
         }
     }
 
-    // 3-color DFS (0 = unvisited, 1 = on stack, 2 = visited) for deterministic cycle reporting.
-    let mut state: BTreeMap<String, u8> = BTreeMap::new();
-    let mut stack: Vec<(String, Option<String>)> = Vec::new();
-    let mut reported: BTreeSet<String> = BTreeSet::new();
+    detect_dependency_cycles(&adj, wiring_issues);
+}
 
-    fn dfs(
-        node: &str,
-        adj: &BTreeMap<String, Vec<(String, String)>>,
-        state: &mut BTreeMap<String, u8>,
-        stack: &mut Vec<(String, Option<String>)>,
-        reported: &mut BTreeSet<String>,
-        issues: &mut Vec<String>,
-    ) {
-        state.insert(node.to_string(), 1);
-        if let Some(neighbors) = adj.get(node) {
-            for (next, edge_label) in neighbors {
+const MAX_REPORTED_CYCLES: usize = 64;
+const MAX_CYCLE_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+const MAX_OVERSIZED_CYCLE_PREVIEW_NODES: usize = 4;
+
+struct DfsFrame<'a> {
+    node: &'a str,
+    incoming: Option<&'a str>,
+    neighbors: &'a [(String, String)],
+    next_idx: usize,
+}
+
+/// Iterative 3-color DFS (0 = unvisited, 1 = on stack, 2 = visited) over borrowed `&'a str`
+/// frames with zero per-edge string clones, preserving exact ordered cycle diagnostics while
+/// bounding total emitted cycle count and diagnostic bytes against pathological dense graphs.
+fn detect_dependency_cycles<'a>(
+    adj: &'a BTreeMap<String, Vec<(String, String)>>,
+    issues: &mut Vec<String>,
+) {
+    let mut state: BTreeMap<&'a str, u8> = BTreeMap::new();
+    let mut stack: Vec<DfsFrame<'a>> = Vec::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_cycles = 0usize;
+    let mut emitted_bytes = 0usize;
+    let mut truncated_cycles = 0usize;
+
+    for (start_node, start_neighbors) in adj {
+        if state.get(start_node.as_str()).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        state.insert(start_node.as_str(), 1);
+        stack.push(DfsFrame {
+            node: start_node.as_str(),
+            incoming: None,
+            neighbors: start_neighbors.as_slice(),
+            next_idx: 0,
+        });
+
+        while !stack.is_empty() {
+            let top = stack.len() - 1;
+            if stack[top].next_idx < stack[top].neighbors.len() {
+                let edge_idx = stack[top].next_idx;
+                stack[top].next_idx += 1;
+                let (next_str, edge_label_str) = &stack[top].neighbors[edge_idx];
+                let next = next_str.as_str();
+                let edge_label = edge_label_str.as_str();
+
                 match state.get(next).copied().unwrap_or(0) {
                     1 => {
-                        if let Some(pos) = stack.iter().position(|(n, _)| n == next) {
-                            let mut parts: Vec<String> = Vec::new();
-                            for (idx, (pkg, incoming)) in stack[pos..].iter().enumerate() {
-                                if idx > 0
-                                    && let Some(lbl) = incoming
-                                {
-                                    parts.push(format!("--[{lbl}]-->"));
-                                }
-                                parts.push(pkg.clone());
+                        if let Some(pos) = stack.iter().position(|f| f.node == next) {
+                            if emitted_cycles >= MAX_REPORTED_CYCLES
+                                || emitted_bytes >= MAX_CYCLE_DIAGNOSTIC_BYTES
+                            {
+                                truncated_cycles = truncated_cycles.saturating_add(1);
+                                continue;
                             }
-                            parts.push(format!("--[{edge_label}]-->"));
-                            parts.push(next.clone());
-                            let cycle_desc = parts.join(" ");
-                            if reported.insert(cycle_desc.clone()) {
-                                issues.push(format!(
-                                    "Cargo workspace dependency cycle detected: {cycle_desc}"
-                                ));
+
+                            let cycle_slice = &stack[pos..];
+                            let est_len = estimate_cycle_message_len(cycle_slice, edge_label, next);
+                            if emitted_bytes.saturating_add(est_len) <= MAX_CYCLE_DIAGNOSTIC_BYTES {
+                                let cycle_desc = format_cycle_desc(cycle_slice, edge_label, next);
+                                if reported.insert(cycle_desc.clone()) {
+                                    let msg = format!(
+                                        "Cargo workspace dependency cycle detected: {cycle_desc}"
+                                    );
+                                    emitted_bytes = emitted_bytes.saturating_add(msg.len());
+                                    emitted_cycles += 1;
+                                    issues.push(msg);
+                                }
+                            } else if emitted_cycles == 0 {
+                                // Even a single very long cycle (e.g. 16,384 nodes) must emit a
+                                // bounded diagnostic summary without allocating megabytes.
+                                let summary =
+                                    format_bounded_long_cycle(cycle_slice, edge_label, next);
+                                let msg =
+                                    format!("Cargo workspace dependency cycle detected: {summary}");
+                                emitted_bytes = MAX_CYCLE_DIAGNOSTIC_BYTES;
+                                emitted_cycles = 1;
+                                issues.push(msg);
+                            } else {
+                                truncated_cycles = truncated_cycles.saturating_add(1);
+                                emitted_bytes = MAX_CYCLE_DIAGNOSTIC_BYTES;
                             }
                         }
                     }
                     0 => {
-                        stack.push((next.clone(), Some(edge_label.clone())));
-                        dfs(next, adj, state, stack, reported, issues);
-                        stack.pop();
+                        let next_neighbors = adj.get(next).map(Vec::as_slice).unwrap_or(&[]);
+                        state.insert(next, 1);
+                        stack.push(DfsFrame {
+                            node: next,
+                            incoming: Some(edge_label),
+                            neighbors: next_neighbors,
+                            next_idx: 0,
+                        });
                     }
                     _ => {}
                 }
+            } else {
+                let finished = stack.pop().unwrap();
+                state.insert(finished.node, 2);
             }
         }
-        state.insert(node.to_string(), 2);
     }
 
-    for node in adj.keys() {
-        if state.get(node).copied().unwrap_or(0) == 0 {
-            stack.push((node.clone(), None));
-            dfs(
-                node,
-                &adj,
-                &mut state,
-                &mut stack,
-                &mut reported,
-                wiring_issues,
-            );
-            stack.pop();
+    if truncated_cycles > 0 {
+        issues.push(format!(
+            "Cargo workspace dependency cycle diagnostics truncated after {emitted_cycles} cycle(s) ({truncated_cycles} additional cycle edge(s) omitted; byte budget {MAX_CYCLE_DIAGNOSTIC_BYTES})"
+        ));
+    }
+}
+
+fn estimate_cycle_message_len(cycle_slice: &[DfsFrame<'_>], edge_label: &str, next: &str) -> usize {
+    let mut len = "Cargo workspace dependency cycle detected: ".len();
+    for (idx, frame) in cycle_slice.iter().enumerate() {
+        if idx > 0 {
+            len = len.saturating_add(1);
+            if let Some(lbl) = frame.incoming {
+                len = len.saturating_add(8).saturating_add(lbl.len());
+            }
         }
+        len = len.saturating_add(frame.node.len());
+    }
+    len.saturating_add(9)
+        .saturating_add(edge_label.len())
+        .saturating_add(next.len())
+}
+
+fn format_cycle_desc(cycle_slice: &[DfsFrame<'_>], edge_label: &str, next: &str) -> String {
+    let mut out = String::new();
+    for (idx, frame) in cycle_slice.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+            if let Some(lbl) = frame.incoming {
+                out.push_str("--[");
+                out.push_str(lbl);
+                out.push_str("]--> ");
+            }
+        }
+        out.push_str(frame.node);
+    }
+    out.push_str(" --[");
+    out.push_str(edge_label);
+    out.push_str("]--> ");
+    out.push_str(next);
+    out
+}
+
+fn format_bounded_long_cycle(cycle_slice: &[DfsFrame<'_>], edge_label: &str, next: &str) -> String {
+    let total_nodes = cycle_slice.len();
+    let head_count = total_nodes.min(MAX_OVERSIZED_CYCLE_PREVIEW_NODES);
+    let mut out = String::new();
+    for (idx, frame) in cycle_slice[..head_count].iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+            if let Some(lbl) = frame.incoming {
+                out.push_str("--[");
+                out.push_str(lbl);
+                out.push_str("]--> ");
+            }
+        }
+        out.push_str(frame.node);
+    }
+    if total_nodes > head_count {
+        let omitted = total_nodes - head_count;
+        let last = &cycle_slice[total_nodes - 1];
+        out.push_str(&format!(" ... ({omitted} nodes omitted) ... "));
+        out.push_str(last.node);
+    }
+    out.push_str(" --[");
+    out.push_str(edge_label);
+    out.push_str("]--> ");
+    out.push_str(next);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference recursive 3-color DFS matching the original verify implementation, used strictly
+    /// in unit tests to prove exact diagnostic parity across all 512 directed 3-node graphs.
+    fn reference_recursive_cycles(
+        adj: &BTreeMap<String, Vec<(String, String)>>,
+        issues: &mut Vec<String>,
+    ) {
+        let mut state: BTreeMap<String, u8> = BTreeMap::new();
+        let mut stack: Vec<(String, Option<String>)> = Vec::new();
+        let mut reported: BTreeSet<String> = BTreeSet::new();
+
+        fn dfs(
+            node: &str,
+            adj: &BTreeMap<String, Vec<(String, String)>>,
+            state: &mut BTreeMap<String, u8>,
+            stack: &mut Vec<(String, Option<String>)>,
+            reported: &mut BTreeSet<String>,
+            issues: &mut Vec<String>,
+        ) {
+            state.insert(node.to_string(), 1);
+            if let Some(neighbors) = adj.get(node) {
+                for (next, edge_label) in neighbors {
+                    match state.get(next).copied().unwrap_or(0) {
+                        1 => {
+                            if let Some(pos) = stack.iter().position(|(n, _)| n == next) {
+                                let mut parts: Vec<String> = Vec::new();
+                                for (idx, (pkg, incoming)) in stack[pos..].iter().enumerate() {
+                                    if idx > 0
+                                        && let Some(lbl) = incoming
+                                    {
+                                        parts.push(format!("--[{lbl}]-->"));
+                                    }
+                                    parts.push(pkg.clone());
+                                }
+                                parts.push(format!("--[{edge_label}]-->"));
+                                parts.push(next.clone());
+                                let cycle_desc = parts.join(" ");
+                                if reported.insert(cycle_desc.clone()) {
+                                    issues.push(format!(
+                                        "Cargo workspace dependency cycle detected: {cycle_desc}"
+                                    ));
+                                }
+                            }
+                        }
+                        0 => {
+                            stack.push((next.clone(), Some(edge_label.clone())));
+                            dfs(next, adj, state, stack, reported, issues);
+                            stack.pop();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            state.insert(node.to_string(), 2);
+        }
+
+        for node in adj.keys() {
+            if state.get(node).copied().unwrap_or(0) == 0 {
+                stack.push((node.clone(), None));
+                dfs(node, adj, &mut state, &mut stack, &mut reported, issues);
+                stack.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn iterative_cycle_dfs_matches_recursive_reference_across_all_512_three_node_graphs() {
+        let nodes = ["a", "b", "c"];
+        for mask in 0u16..512 {
+            let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+            for &n in &nodes {
+                adj.insert(n.to_string(), Vec::new());
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    let bit = i * 3 + j;
+                    if (mask & (1u16 << bit)) != 0 {
+                        adj.get_mut(nodes[i])
+                            .unwrap()
+                            .push((nodes[j].to_string(), format!("dependencies:{}", nodes[j])));
+                    }
+                }
+            }
+
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            reference_recursive_cycles(&adj, &mut expected);
+            detect_dependency_cycles(&adj, &mut actual);
+            assert_eq!(
+                actual, expected,
+                "mismatch for 3-node directed graph mask={mask:#05x}"
+            );
+        }
+    }
+
+    #[test]
+    fn iterative_cycle_dfs_matches_reference_on_mixed_chains_and_disconnected_cycles() {
+        let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        adj.insert("c0".into(), vec![("c1".into(), "dependencies:c1".into())]);
+        adj.insert(
+            "c1".into(),
+            vec![
+                ("c2".into(), "build-dependencies:c2".into()),
+                ("leaf".into(), "dependencies:leaf".into()),
+            ],
+        );
+        adj.insert("c2".into(), vec![("c0".into(), "dependencies:c0".into())]);
+        adj.insert("m0".into(), vec![("m1".into(), "dependencies:m1".into())]);
+        adj.insert("m1".into(), vec![("m0".into(), "dependencies:m0".into())]);
+        // Note: "leaf" intentionally omitted from adj keys to verify sink handling parity.
+
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        reference_recursive_cycles(&adj, &mut expected);
+        detect_dependency_cycles(&adj, &mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 2);
+    }
+
+    #[test]
+    fn iterative_cycle_dfs_handles_16384_node_chain_and_cycle_on_128kib_stack() {
+        let handle = std::thread::Builder::new()
+            .name("verify-dfs-small-stack".into())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                const N: usize = 16_384;
+                let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+                for i in 0..N {
+                    let node = format!("n{i:05}");
+                    let mut edges = Vec::new();
+                    if i + 1 < N {
+                        let next = format!("n{:05}", i + 1);
+                        edges.push((next.clone(), format!("dependencies:{next}")));
+                    }
+                    adj.insert(node, edges);
+                }
+
+                // 1. 16,384-node acyclic chain -> 0 issues, no stack overflow!
+                let mut chain_issues = Vec::new();
+                detect_dependency_cycles(&adj, &mut chain_issues);
+                assert!(chain_issues.is_empty(), "{chain_issues:?}");
+
+                // 2. Close into a 16,384-node cycle -> detected with bounded diagnostic size!
+                adj.get_mut(&format!("n{:05}", N - 1))
+                    .unwrap()
+                    .push(("n00000".into(), "dependencies:n00000".into()));
+                let mut cycle_issues = Vec::new();
+                detect_dependency_cycles(&adj, &mut cycle_issues);
+                assert_eq!(cycle_issues.len(), 1, "{cycle_issues:?}");
+                assert!(
+                    cycle_issues[0].contains("Cargo workspace dependency cycle detected:"),
+                    "{}",
+                    cycle_issues[0]
+                );
+                assert!(
+                    cycle_issues[0].len() <= 1024,
+                    "oversized cycle diagnostic must stay bounded, got {} bytes",
+                    cycle_issues[0].len()
+                );
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn iterative_cycle_dfs_caps_pathological_dense_cycle_diagnostics() {
+        // Complete directed graph K_20 has hundreds of cycle back-edges; verify count & bytes stay bounded.
+        let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for i in 0..20usize {
+            let mut edges = Vec::new();
+            for j in 0..20usize {
+                let target = format!("k{j:02}");
+                edges.push((target.clone(), format!("dependencies:{target}")));
+            }
+            adj.insert(format!("k{i:02}"), edges);
+        }
+
+        let mut issues = Vec::new();
+        detect_dependency_cycles(&adj, &mut issues);
+        assert!(
+            issues.len() <= MAX_REPORTED_CYCLES + 1,
+            "too many cycle diagnostics emitted: {}",
+            issues.len()
+        );
+        let total_bytes: usize = issues.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= MAX_CYCLE_DIAGNOSTIC_BYTES + 256,
+            "cycle diagnostic bytes exceeded cap: {total_bytes}"
+        );
+        assert!(
+            issues
+                .last()
+                .unwrap()
+                .contains("cycle diagnostics truncated"),
+            "expected truncation summary, got: {:?}",
+            issues.last()
+        );
     }
 }

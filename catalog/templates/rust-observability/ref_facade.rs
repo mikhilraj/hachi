@@ -179,16 +179,17 @@ impl Drop for FacadeRecordingDepthGuard {
 Description: FacadeRecordingState is the private Mutex-protected ring-buffer state struct
 encapsulated inside RecordingTelemetry to retain bounded FIFO VecDeque queues of local
 domain TelemetryEvent values and entered span names alongside exact saturating eviction
-counters. Keeping both queues strictly bounded by TelemetryLimits::max_recorded_events()
-ensures long-running integration tests, stress loops, and high-volume diagnostic harnesses
-evict oldest entries deterministically in O(1) time without allowing in-memory test double
-storage to grow unboundedly or exhaust process memory under sustained telemetry emission
-across concurrent worker threads, while allowing tests to assert both retained FIFO snapshots
-and exact eviction counts cleanly.
+counters and occupied-record byte tracking (excluding allocator metadata and spare ring
+capacity). Keeping both queues strictly bounded by TelemetryLimits::max_recorded_events()
+and shared TelemetryLimits::max_recorded_bytes() ensures long-running integration tests,
+stress loops, and high-volume diagnostic harnesses evict oldest entries deterministically
+without allowing in-memory test double storage to grow unboundedly or exhaust process memory
+under sustained telemetry emission across concurrent worker threads, while allowing tests to
+assert retained FIFO snapshots, occupied-record bytes, and exact eviction counts cleanly.
 
-Purpose: Bounds retained in-memory telemetry snapshots strictly by max_recorded_events so
-long-running or burst test suites evict oldest entries deterministically without growing
-heap usage unboundedly.
+Purpose: Bounds retained in-memory telemetry events and span names strictly by
+max_recorded_events and shared max_recorded_bytes so long-running or burst test suites evict
+oldest entries deterministically without growing heap usage unboundedly.
 
 Implements:
 Debug and Default for internal synchronized ring-buffer initialization and diagnostics.
@@ -213,10 +214,11 @@ Error Handling:
 
 Fields:
 - events (private VecDeque<TelemetryEvent>): FIFO ring capped by max_recorded_events and max_recorded_bytes.
-- retained_bytes (private usize): exact estimated retained byte footprint of queued events.
+- retained_event_bytes (private usize): occupied-record estimated byte footprint of queued events.
 - evicted_events (private usize): saturating count of oldest or oversized events evicted at capacity.
-- span_names (private VecDeque<String>): FIFO ring of entered span names capped at max_recorded_events.
-- evicted_spans (private usize): saturating count of oldest span names evicted at capacity.
+- span_names (private VecDeque<String>): FIFO ring of entered span names capped by max_recorded_events and max_recorded_bytes.
+- retained_span_bytes (private usize): occupied-record estimated byte footprint of queued span names.
+- evicted_spans (private usize): saturating count of oldest or oversized span names evicted at capacity.
 
 Methods:
 - Derived Default::default() and Debug::fmt() only; mutated exclusively by RecordingTelemetry.
@@ -240,9 +242,10 @@ Related_tickets: N/A
 #[derive(Debug, Default)]
 struct FacadeRecordingState {
     events: VecDeque<TelemetryEvent>,
-    retained_bytes: usize,
+    retained_event_bytes: usize,
     evicted_events: usize,
     span_names: VecDeque<String>,
+    retained_span_bytes: usize,
     evicted_spans: usize,
 }
 
@@ -796,11 +799,13 @@ Description: RecordingTelemetry is a thread-safe, strictly bounded FIFO ring-buf
 double implementing this workspace's local domain TelemetryPort directly over validated
 local domain TelemetryEvent and SpanContext models without touching process-global tracing
 subscriber state or risking cross-test interference. Retained events and entered span names
-are capped strictly by TelemetryLimits::max_recorded_events() with deterministic oldest-first
-eviction counters so high-volume test loops never exhaust memory, while nested with_span calls
-enforce per-thread TelemetryLimits::max_span_depth() using panic-safe RAII depth restoration
-and lock-free atomic dropped-span accounting across concurrent worker and parallel test
-threads.
+are capped strictly by TelemetryLimits::max_recorded_events() and shared
+TelemetryLimits::max_recorded_bytes() (measured by retained_bytes() as the occupied-record
+byte estimate across queued events and span names, excluding allocator metadata and spare
+ring capacity) with deterministic oldest-first eviction counters so high-volume test loops
+never exhaust memory, while nested with_span calls enforce per-thread
+TelemetryLimits::max_span_depth() using panic-safe RAII depth restoration and lock-free
+atomic dropped-span accounting across concurrent worker and parallel test threads.
 
 Purpose: Bounded thread-safe in-memory TelemetryPort test double preserving exact local
 domain TelemetryEvent snapshots, eviction counts, and span depth cap enforcement across
@@ -837,6 +842,8 @@ Methods:
 - new(TelemetryLevel) -> Self
 - with_limits(TelemetryLevel, TelemetryLimits) -> Self
 - events_snapshot(&self) -> Vec<TelemetryEvent>
+- take_events(&self) -> Vec<TelemetryEvent>
+- retained_bytes(&self) -> usize (occupied-record byte estimate across queued events and span names, excluding allocator metadata and spare ring capacity)
 - span_names_snapshot(&self) -> Vec<String>
 - evicted_events_count(&self) -> usize
 - evicted_spans_count(&self) -> usize
@@ -1104,17 +1111,19 @@ impl RecordingTelemetry {
     /*
     Description: Acquires the internal recording Mutex (recovering cleanly if poisoned) and
     moves all currently retained local domain TelemetryEvent records out of the bounded FIFO
-    ring buffer in oldest-to-newest emission order while resetting retained_bytes to zero
-    without cloning a single retained event under the lock so test harnesses inspect large
-    captured bursts without doubling peak memory usage.
+    ring buffer in oldest-to-newest emission order while resetting only retained_event_bytes
+    to zero (leaving retained_span_bytes intact for any queued span names) and releasing the
+    Mutex guard BEFORE converting the drained VecDeque into Vec without cloning a single
+    retained event under the lock so test harnesses inspect large captured bursts cleanly.
 
     Purpose: Drains all retained TelemetryEvent records out of this RecordingTelemetry ring
-    buffer in FIFO order with zero event cloning under the mutex and resets retained_bytes to
-    zero cleanly.
+    buffer in FIFO order with zero event cloning under the mutex, resets retained_event_bytes
+    to zero while preserving retained_span_bytes, and drops the lock before Vec::from.
 
     Algorithm:
-    Locks state, swaps out guard.events via std::mem::take, resets guard.retained_bytes to 0,
-    and converts the drained VecDeque directly into Vec.
+    Locks state inside a narrow scope, resets guard.retained_event_bytes to 0, swaps out
+    guard.events via std::mem::take, releases the Mutex guard, and converts the drained
+    VecDeque into Vec outside the lock.
 
     External Operations:
     - Pure in-memory Mutex move; performs zero I/O or event cloning.
@@ -1124,7 +1133,8 @@ impl RecordingTelemetry {
 
     Validation Steps:
     1. Acquire Mutex recovering cleanly on poison.
-    2. Move VecDeque out via std::mem::take and reset retained_bytes to zero before unlocking.
+    2. Move VecDeque out via std::mem::take and reset retained_event_bytes to zero before unlocking.
+    3. Convert the owned VecDeque into Vec after dropping the Mutex guard.
 
     Parameters:
     None - borrows only &self.
@@ -1133,8 +1143,8 @@ impl RecordingTelemetry {
     Vec<TelemetryEvent> drained in oldest-to-newest FIFO order with zero per-event clones.
 
     Side Effects:
-    Empties the retained event ring buffer and resets retained_bytes to zero while preserving
-    cumulative eviction counters.
+    Empties the retained event ring buffer and resets retained_event_bytes to zero while
+    preserving retained_span_bytes for queued span names and cumulative eviction counters.
 
     Technical Errors:
     - Poisoned Mutex locks recover cleanly via PoisonError::into_inner.
@@ -1147,16 +1157,16 @@ impl RecordingTelemetry {
 
     Pre/Post Conditions:
     - Pre: None.
-    - Post: Ring buffer is empty and retained_bytes() returns 0.
+    - Post: Event ring buffer is empty and retained_bytes() reflects only retained span names.
 
     Performance:
-    O(1) queue swap plus O(retained_events) pointer-only contiguous shift if ring wrapped.
+    O(1) under the Mutex lock plus O(retained_events) pointer-only shift outside the lock if wrapped.
 
     Thread Safety:
-    Synchronized via internal Mutex allowing safe concurrent draining across threads.
+    Synchronized via internal Mutex released strictly before Vec conversion.
 
     Technical Standards:
-    Zero-clone bounded drain avoiding snapshot peak memory doubling under lock.
+    Zero-clone bounded drain avoiding snapshot peak memory doubling or lock contention during Vec::from.
 
     Generics:
     None - take_events declares no generic type parameters.
@@ -1176,26 +1186,32 @@ impl RecordingTelemetry {
     */
     #[must_use]
     pub fn take_events(&self) -> Vec<TelemetryEvent> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retained_bytes = 0;
-        Vec::from(std::mem::take(&mut guard.events))
+        let drained = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retained_event_bytes = 0;
+            std::mem::take(&mut guard.events)
+        };
+        Vec::from(drained)
     }
 
     /*
     Description: Acquires the internal recording Mutex safely (recovering cleanly from
-    poisoned locks without panicking) and reads the exact currently retained estimated byte
-    footprint tracked across all TelemetryEvent records queued inside this
-    RecordingTelemetry FIFO ring buffer so tests, diagnostics, and operators verify
-    compliance with TelemetryLimits::max_recorded_bytes() deterministically across threads.
+    poisoned locks without panicking) and returns the occupied-record byte estimate tracked
+    across all currently queued TelemetryEvent records and entered span names inside this
+    RecordingTelemetry FIFO ring buffer (excluding allocator metadata and spare ring
+    capacity) so tests, diagnostics, and operators verify compliance with
+    TelemetryLimits::max_recorded_bytes() deterministically across threads.
 
-    Purpose: Reports the exact estimated aggregate byte footprint currently retained across
-    queued TelemetryEvent records in this RecordingTelemetry instance.
+    Purpose: Reports the occupied-record byte estimate across currently queued events and
+    span names in this RecordingTelemetry instance (excluding allocator metadata and spare
+    ring capacity), always remaining <= limits.max_recorded_bytes().
 
     Algorithm:
-    Locks state recovering cleanly on poison and returns guard.retained_bytes.
+    Locks state recovering cleanly on poison and returns
+    guard.retained_event_bytes.saturating_add(guard.retained_span_bytes).
 
     External Operations:
     - Pure in-memory synchronized counter read.
@@ -1204,13 +1220,14 @@ impl RecordingTelemetry {
     Returns a native usize byte count in registers without wire serialization.
 
     Validation Steps:
-    1. Lock state and read retained_bytes directly.
+    1. Lock state and return retained_event_bytes.saturating_add(retained_span_bytes).
 
     Parameters:
     None - borrows only &self.
 
     Returns:
-    usize estimated retained byte count bounded strictly by limits.max_recorded_bytes().
+    usize occupied-record byte estimate across queued events and span names (excluding
+    allocator metadata and spare ring capacity), bounded strictly by limits.max_recorded_bytes().
 
     Side Effects:
     Performs a read-only Mutex-synchronized load with zero heap allocations.
@@ -1235,7 +1252,7 @@ impl RecordingTelemetry {
     Synchronized via internal Mutex for safe concurrent reads across threads.
 
     Technical Standards:
-    Explicit aggregate byte budget visibility.
+    Explicit aggregate occupied-record byte budget visibility across events and span names.
 
     Generics:
     None - declares no generic type parameters.
@@ -1259,7 +1276,9 @@ impl RecordingTelemetry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retained_bytes
+        guard
+            .retained_event_bytes
+            .saturating_add(guard.retained_span_bytes)
     }
 
     /*
@@ -1647,9 +1666,10 @@ impl RecordingTelemetry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.events.clear();
-        guard.retained_bytes = 0;
+        guard.retained_event_bytes = 0;
         guard.evicted_events = 0;
         guard.span_names.clear();
+        guard.retained_span_bytes = 0;
         guard.evicted_spans = 0;
         self.dropped_spans_at_depth_cap.store(0, Ordering::Relaxed);
     }
@@ -1733,17 +1753,22 @@ impl TelemetryPort for RecordingTelemetry {
     /*
     Description: Evaluates event.level() against min_level and, when enabled, acquires the
     recording Mutex to append a cloned local domain TelemetryEvent into the bounded FIFO
-    VecDeque ring buffer. When the ring has already reached limits.max_recorded_events(),
-    the oldest retained event is popped and evicted_events increments saturatingly.
+    VecDeque ring buffer governed by BOTH limits.max_recorded_events() and shared
+    limits.max_recorded_bytes() across queued events and span names. Oversized single events
+    exceeding max_recorded_bytes are dropped with evicted_events += 1; otherwise oldest
+    events are evicted first followed by oldest span names if aggregate bytes still exceed
+    max_recorded_bytes.
 
     Purpose: Implements TelemetryPort::emit for RecordingTelemetry so emitted local domain
-    events are retained in FIFO order under a strict memory ceiling for deterministic test
-    inspection.
+    events are retained in FIFO order under strict entry-count and aggregate occupied-record
+    byte ceilings across queued events and span names.
 
     Algorithm:
     1. Short-circuit immediately if !self.is_enabled(event.level()).
-    2. Lock state; evict oldest entry and bump evicted_events if at max_recorded_events.
-    3. Push cloned event to the back of guard.events.
+    2. Compute incoming_bytes = event.estimated_bytes(); if > max_bytes, bump evicted_events and return.
+    3. While events.len() >= cap or retained_event_bytes + retained_span_bytes + incoming_bytes > max_bytes,
+       evict oldest events first then oldest span names if still over max_bytes.
+    4. Push cloned event to guard.events and add incoming_bytes to guard.retained_event_bytes.
 
     External Operations:
     - Pure in-memory synchronized ring-buffer append.
@@ -1753,7 +1778,7 @@ impl TelemetryPort for RecordingTelemetry {
 
     Validation Steps:
     1. Check severity threshold before locking.
-    2. Enforce limits.max_recorded_events() before pushing.
+    2. Enforce limits.max_recorded_events() and limits.max_recorded_bytes() before pushing.
 
     Parameters:
     - event: Validated local domain TelemetryEvent to record.
@@ -1762,7 +1787,7 @@ impl TelemetryPort for RecordingTelemetry {
     Unit () as required by TelemetryPort::emit after recording or filtering event.
 
     Side Effects:
-    Appends event to bounded ring buffer (evicting oldest entry when full).
+    Appends event to bounded ring buffer (evicting oldest entries when count or byte caps apply).
 
     Technical Errors:
     - Recovers cleanly from poisoned Mutex locks without panicking.
@@ -1775,16 +1800,16 @@ impl TelemetryPort for RecordingTelemetry {
 
     Pre/Post Conditions:
     - Pre: Validated local TelemetryEvent.
-    - Post: Retained events count <= limits.max_recorded_events().
+    - Post: Retained events <= limits.max_recorded_events() and retained_bytes() <= limits.max_recorded_bytes().
 
     Performance:
-    O(1) ring operation plus TelemetryEvent clone.
+    Amortized O(1) ring operation plus TelemetryEvent clone.
 
     Thread Safety:
     Synchronized via internal Mutex for safe concurrent recording across worker threads.
 
     Technical Standards:
-    Strictly bounded in-memory ring eviction.
+    Strictly bounded in-memory ring eviction across both count and aggregate occupied-record bytes.
 
     Generics:
     None - declares no generic type parameters.
@@ -1808,6 +1833,7 @@ impl TelemetryPort for RecordingTelemetry {
         }
         let incoming_bytes = event.estimated_bytes();
         let max_bytes = self.limits.max_recorded_bytes();
+        let cap = self.limits.max_recorded_events();
         let mut guard = self
             .state
             .lock()
@@ -1816,35 +1842,65 @@ impl TelemetryPort for RecordingTelemetry {
             guard.evicted_events = guard.evicted_events.saturating_add(1);
             return;
         }
-        let cap = self.limits.max_recorded_events();
         while guard.events.len() >= cap
-            || guard.retained_bytes.saturating_add(incoming_bytes) > max_bytes
+            || guard
+                .retained_event_bytes
+                .saturating_add(guard.retained_span_bytes)
+                .saturating_add(incoming_bytes)
+                > max_bytes
         {
-            let Some(oldest) = guard.events.pop_front() else {
+            if let Some(oldest) = guard.events.pop_front() {
+                guard.retained_event_bytes = guard
+                    .retained_event_bytes
+                    .saturating_sub(oldest.estimated_bytes());
+                guard.evicted_events = guard.evicted_events.saturating_add(1);
+            } else if guard
+                .retained_event_bytes
+                .saturating_add(guard.retained_span_bytes)
+                .saturating_add(incoming_bytes)
+                > max_bytes
+                && let Some(oldest_span) = guard.span_names.pop_front()
+            {
+                guard.retained_span_bytes = guard
+                    .retained_span_bytes
+                    .saturating_sub(span_name_estimated_bytes(&oldest_span));
+                guard.evicted_spans = guard.evicted_spans.saturating_add(1);
+            } else {
+                if guard.events.is_empty() {
+                    guard.retained_event_bytes = 0;
+                }
+                if guard.span_names.is_empty() {
+                    guard.retained_span_bytes = 0;
+                }
                 break;
-            };
-            guard.retained_bytes = guard
-                .retained_bytes
-                .saturating_sub(oldest.estimated_bytes());
-            guard.evicted_events = guard.evicted_events.saturating_add(1);
+            }
         }
         guard.events.push_back(event.clone());
-        guard.retained_bytes = guard.retained_bytes.saturating_add(incoming_bytes);
+        guard.retained_event_bytes = guard.retained_event_bytes.saturating_add(incoming_bytes);
     }
 
     /*
     Description: Records span.name() into the bounded FIFO span ring whenever span.level()
     meets min_level and current thread-local span depth is strictly below max_span_depth,
-    installing FacadeRecordingDepthGuard so depth restores even on panic unwind and dropping
-    the Mutex before invoking action to prevent nested-span deadlocks.
+    enforcing BOTH limits.max_recorded_events() and shared limits.max_recorded_bytes() across
+    queued span names and events. Oversized single span names exceeding max_recorded_bytes
+    are dropped with evicted_spans += 1 while still running action() inside the panic-safe
+    FacadeRecordingDepthGuard; otherwise oldest span names are evicted first followed by
+    oldest events if aggregate bytes still exceed max_recorded_bytes, dropping the Mutex
+    strictly before invoking action to prevent nested-span deadlocks.
 
-    Purpose: Implements TelemetryPort::with_span for RecordingTelemetry so tests assert both
-    entered span names and bounded panic-safe nesting depth enforcement deterministically.
+    Purpose: Implements TelemetryPort::with_span for RecordingTelemetry so tests assert
+    entered span names, strict count and aggregate byte ceilings, and bounded panic-safe
+    nesting depth enforcement deterministically.
 
     Algorithm:
     1. If !self.is_enabled(span.level()), execute action() inline and return.
     2. If FACADE_RECORDING_SPAN_DEPTH >= limits.max_span_depth(), increment atomic bypass counter and run action() inline.
-    3. Otherwise install FacadeRecordingDepthGuard, increment depth, append span.name() to bounded ring, drop lock, and run action().
+    3. Install FacadeRecordingDepthGuard and increment thread-local span depth.
+    4. Lock state: if span_name_estimated_bytes(span.name()) > max_bytes, bump evicted_spans;
+       else evict oldest span names first then oldest events until within count and byte limits,
+       push span name, and add incoming_bytes to retained_span_bytes.
+    5. Release lock and invoke action().
 
     External Operations:
     - Pure in-memory synchronized ring append and thread-local depth tracking.
@@ -1854,7 +1910,8 @@ impl TelemetryPort for RecordingTelemetry {
 
     Validation Steps:
     1. Filter by min_level and enforce per-thread max_span_depth before recording.
-    2. Release Mutex before executing action so nested with_span calls never deadlock.
+    2. Enforce max_recorded_events and max_recorded_bytes across span names and events.
+    3. Release Mutex before executing action so nested with_span calls never deadlock.
 
     Parameters:
     - span: Validated local domain SpanContext.
@@ -1864,7 +1921,8 @@ impl TelemetryPort for RecordingTelemetry {
     Unit () as required by TelemetryPort::with_span after running action once.
 
     Side Effects:
-    Appends span name to bounded ring and updates thread-local depth during action.
+    Appends span name to bounded ring (or counts eviction if oversized) and updates
+    thread-local depth during action.
 
     Technical Errors:
     - Recovers cleanly from poisoned Mutex locks; propagates only caller closure panics while restoring depth via RAII drop.
@@ -1877,10 +1935,10 @@ impl TelemetryPort for RecordingTelemetry {
 
     Pre/Post Conditions:
     - Pre: Validated local SpanContext.
-    - Post: action ran once and thread-local depth matches exact pre-entry depth.
+    - Post: action ran once, retained_bytes() <= limits.max_recorded_bytes(), and thread-local depth matches exact pre-entry depth.
 
     Performance:
-    O(1) bounded ring operation plus span name clone.
+    Amortized O(1) bounded ring operation plus span name clone.
 
     Thread Safety:
     Mutex is released before running action while thread-local depth stays strictly per-thread.
@@ -1920,17 +1978,54 @@ impl TelemetryPort for RecordingTelemetry {
             previous_depth: current,
         };
         FACADE_RECORDING_SPAN_DEPTH.with(|depth| depth.set(current.saturating_add(1)));
+        let incoming_bytes = span_name_estimated_bytes(span.name());
+        let max_bytes = self.limits.max_recorded_bytes();
+        let cap = self.limits.max_recorded_events();
         {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cap = self.limits.max_recorded_events();
-            if state.span_names.len() >= cap {
-                let _ = state.span_names.pop_front();
+            if incoming_bytes > max_bytes {
                 state.evicted_spans = state.evicted_spans.saturating_add(1);
+            } else {
+                while state.span_names.len() >= cap
+                    || state
+                        .retained_event_bytes
+                        .saturating_add(state.retained_span_bytes)
+                        .saturating_add(incoming_bytes)
+                        > max_bytes
+                {
+                    if let Some(oldest_span) = state.span_names.pop_front() {
+                        state.retained_span_bytes = state
+                            .retained_span_bytes
+                            .saturating_sub(span_name_estimated_bytes(&oldest_span));
+                        state.evicted_spans = state.evicted_spans.saturating_add(1);
+                    } else if state
+                        .retained_event_bytes
+                        .saturating_add(state.retained_span_bytes)
+                        .saturating_add(incoming_bytes)
+                        > max_bytes
+                        && let Some(oldest_event) = state.events.pop_front()
+                    {
+                        state.retained_event_bytes = state
+                            .retained_event_bytes
+                            .saturating_sub(oldest_event.estimated_bytes());
+                        state.evicted_events = state.evicted_events.saturating_add(1);
+                    } else {
+                        if state.span_names.is_empty() {
+                            state.retained_span_bytes = 0;
+                        }
+                        if state.events.is_empty() {
+                            state.retained_event_bytes = 0;
+                        }
+                        break;
+                    }
+                }
+                state.span_names.push_back(span.name().to_string());
+                state.retained_span_bytes =
+                    state.retained_span_bytes.saturating_add(incoming_bytes);
             }
-            state.span_names.push_back(span.name().to_string());
         }
         action();
     }
@@ -3314,6 +3409,70 @@ where
 {
     let upstream = to_upstream_options(options)?;
     upstream_with_captured_tracing(&upstream, action).map_err(map_error)
+}
+
+/*
+Purpose: Estimates the occupied-record byte footprint of one retained span name string in
+RecordingTelemetry by summing std::mem::size_of::<String>() and name.len() saturatingly
+(excluding allocator metadata and spare ring capacity) so span-name retention enforces the
+exact same shared TelemetryLimits::max_recorded_bytes() ceiling as queued TelemetryEvent
+records without allocating heap memory or risking usize arithmetic overflow.
+
+Usage Context:
+Private accounting helper invoked by RecordingTelemetry::emit and
+RecordingTelemetry::with_span whenever span names enter or are evicted from the bounded
+FIFO ring buffer inside this single-owner observability infrastructure facade.
+
+Transformation Logic:
+Computes the occupied-record byte estimate by reading the compile-time stack size
+std::mem::size_of::<String>() and adding the borrowed UTF-8 slice length name.len() via
+const saturating_add so queued span names account deterministically for both their owned
+String header words and heap buffer bytes without including allocator metadata or spare
+VecDeque ring capacity.
+
+Parameters:
+- name: Borrowed validated span name string slice whose occupied-record byte size is estimated.
+
+Return Value:
+Returns the saturating usize occupied-record byte estimate for storing name as an owned
+String inside RecordingTelemetry::state.span_names (excluding allocator metadata and spare
+ring capacity).
+
+Side Effects:
+Pure const computation performing zero heap allocations, zero memory writes, zero locks,
+and zero I/O.
+
+Error Handling:
+Infallible pure const saturating arithmetic over usize values with zero fallible branches,
+zero runtime error conditions, and zero overflow risk; even extreme slice lengths saturate
+cleanly at usize::MAX without wrapping, aborting, or returning an error type across any
+supported target architecture.
+
+Panics:
+Never panics; saturating_add prevents arithmetic overflow across all architectures.
+
+Thread Safety:
+Pure stateless const function borrowing only an immutable &str slice; safely callable
+concurrently from any thread without synchronization.
+
+Generics:
+None - span_name_estimated_bytes declares no generic type parameters.
+
+Lifetimes:
+Borrows name only for the duration of reading name.len().
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+const fn span_name_estimated_bytes(name: &str) -> usize {
+    std::mem::size_of::<String>().saturating_add(name.len())
 }
 
 /*

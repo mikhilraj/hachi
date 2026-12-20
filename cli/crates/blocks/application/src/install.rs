@@ -6,6 +6,11 @@ use crate::kernel::{
 use crate::ports::{
     CatalogStore, CrateDepEdgeSpec, DigestPort, OwnerEntrySpec, WorkspaceDepSpec, WorkspaceStore,
 };
+use crate::validation::{
+    ExpectedReferencePin, validate_effective_workspace_msrv, validate_incompatible_external_owners,
+    validate_owner_registry_conflicts, validate_reference_crate_edges,
+    validate_reference_workspace_dep,
+};
 use blocks_domain::closure::resolve_closure;
 use blocks_domain::model::{
     BlockAvailability, BlockManifest, BlocksLock, CopySource, InstallMode, LockedBlock, LockedFile,
@@ -92,7 +97,7 @@ pub fn plan_install(
     }
     let closure = resolve_closure(&loaded, &request.block_id)?;
 
-    let local_view = workspace.scan_local_owners(Some(&request.target))?;
+    let local_view = workspace.scan_local_owners_in_workspace(&request.target, &ws_root)?;
     let existing_wiring = workspace.inspect_workspace_wiring(&ws_root)?;
     let existing_lock = workspace.read_lock()?;
     let mut updated_lock = existing_lock.clone();
@@ -107,6 +112,29 @@ pub fn plan_install(
     let mut new_ws_deps: Vec<WorkspaceDepSpec> = Vec::new();
     let mut new_owners: Vec<OwnerEntrySpec> = Vec::new();
     let mut resolved_packages: Vec<ResolvedPackagePin> = Vec::new();
+
+    if !existing_wiring.malformed_manifests.is_empty() {
+        for malformed in &existing_wiring.malformed_manifests {
+            conflicts.push(InstallConflict {
+                path: format!("{ws_root}/Cargo.toml"),
+                code: "malformed_manifest".into(),
+                message: format!("malformed or unreadable workspace manifest: {malformed}"),
+            });
+        }
+        let mut plan = BlockInstallPlan {
+            target: request.target.clone(),
+            workspace_root: ws_root,
+            requested_block: request.block_id.clone(),
+            catalog_snapshot: index.index_sha256,
+            resolved_packages,
+            summary: Default::default(),
+            operations,
+            conflicts,
+            warnings,
+        };
+        plan.finalize();
+        return Ok(plan);
+    }
 
     for &block in &closure {
         validate_block_compatibility(block, request, &existing_wiring, &ws_root)?;
@@ -239,59 +267,23 @@ pub fn plan_install(
         verify_block_integrity(catalog, digest, block, needs_distribution)?;
 
         // Check incompatible existing external crate owners (e.g. existing `reqwest` in `shared/http/infrastructure`),
-        // normalizing Cargo `_` / `-` names and scanning both physical owners and all workspace member edges.
-        for forbidden in &block.incompatible_external_owners {
-            let forbidden_norm = forbidden.replace('_', "-");
-            let mut reported_paths: BTreeSet<String> = BTreeSet::new();
-            for existing in &local_view.owners {
-                if existing.target == request.target
-                    && existing.slot != slot
-                    && existing
-                        .owns_external
-                        .iter()
-                        .any(|e| e.replace('_', "-") == forbidden_norm)
-                {
-                    reported_paths.insert(existing.crate_path.clone());
-                    conflicts.push(InstallConflict {
-                        path: existing.crate_path.clone(),
-                        code: "incompatible_owner".into(),
-                        message: format!(
-                            "external crate '{forbidden}' is already owned by '{}' ({}); reuse that owner or perform an explicit migration before installing '{}'",
-                            existing.crate_path, existing.package_name, block.id
-                        ),
-                    });
-                }
-            }
-            let own_member = format!("crates/shared/{slot}/{}", block.layer);
-            for (member, edges) in &existing_wiring.crate_dep_edges {
-                if member == &own_member {
-                    continue;
-                }
-                let member_repo_path = if member == "." {
-                    ws_root.clone()
-                } else {
-                    format!("{ws_root}/{member}")
-                };
-                if reported_paths.contains(&member_repo_path) {
-                    continue;
-                }
-                for edge in edges {
-                    let resolved = resolve_edge_crate_name(edge, &existing_wiring);
-                    if resolved == forbidden_norm {
-                        reported_paths.insert(member_repo_path.clone());
-                        conflicts.push(InstallConflict {
-                            path: format!("{member_repo_path}/Cargo.toml"),
-                            code: "incompatible_owner".into(),
-                            message: format!(
-                                "external crate '{forbidden}' is already referenced by '{member_repo_path}/Cargo.toml' ({}); reuse that owner or perform an explicit migration before installing '{}'",
-                                edge.kind.as_str(),
-                                block.id
-                            ),
-                        });
-                        break;
-                    }
-                }
-            }
+        // normalizing Cargo `_` / `-` names and scanning both physical owners in `ws_root` and all effective workspace member edges.
+        let own_member = format!("crates/shared/{slot}/{}", block.layer);
+        for (conflict_path, message) in validate_incompatible_external_owners(
+            &ws_root,
+            &request.target,
+            &slot,
+            &own_member,
+            &block.id,
+            &block.incompatible_external_owners,
+            &local_view.owners,
+            &existing_wiring,
+        ) {
+            conflicts.push(InstallConflict {
+                path: conflict_path,
+                code: "incompatible_owner".into(),
+                message,
+            });
         }
 
         if use_kernel_port {
@@ -462,54 +454,6 @@ pub fn plan_install(
                 }
                 resolved_features = combined_features.into_iter().collect();
 
-                // Fail closed BEFORE writing any files if `[workspace.dependencies].<ref_pkg>`
-                // already enables features workspace-wide or declares incompatible alias/path overrides
-                // (so preview/apply never writes a manifest that immediate `blocks verify` rejects).
-                if let Some(existing_ws_dep) =
-                    existing_wiring.workspace_dep_keys.get(&spec.package_name)
-                {
-                    if !existing_ws_dep.features.is_empty() {
-                        conflicts.push(InstallConflict {
-                            path: format!("{ws_root}/Cargo.toml"),
-                            code: "workspace_dep_conflict".into(),
-                            message: format!(
-                                "{ws_root}/Cargo.toml [workspace.dependencies].{} must not enable features workspace-wide ({:?}); remove workspace-wide features so only the single owning crate controls optional features for '{}'",
-                                spec.package_name, existing_ws_dep.features, block.id
-                            ),
-                        });
-                    }
-                    if existing_ws_dep.package_alias.is_some() {
-                        conflicts.push(InstallConflict {
-                            path: format!("{ws_root}/Cargo.toml"),
-                            code: "workspace_dep_conflict".into(),
-                            message: format!(
-                                "{ws_root}/Cargo.toml [workspace.dependencies].{} has unexpected package alias '{:?}' conflicting with pinned block '{}'",
-                                spec.package_name, existing_ws_dep.package_alias, block.id
-                            ),
-                        });
-                    }
-                    if existing_ws_dep.path.is_some() {
-                        conflicts.push(InstallConflict {
-                            path: format!("{ws_root}/Cargo.toml"),
-                            code: "workspace_dep_conflict".into(),
-                            message: format!(
-                                "{ws_root}/Cargo.toml [workspace.dependencies].{} overrides pinned source with local path '{:?}' conflicting with '{}'",
-                                spec.package_name, existing_ws_dep.path, block.id
-                            ),
-                        });
-                    }
-                    if !spec.default_features && existing_ws_dep.default_features == Some(true) {
-                        conflicts.push(InstallConflict {
-                            path: format!("{ws_root}/Cargo.toml"),
-                            code: "workspace_dep_conflict".into(),
-                            message: format!(
-                                "{ws_root}/Cargo.toml [workspace.dependencies].{} enables default-features = true but '{}' requires default-features = false",
-                                spec.package_name, block.id
-                            ),
-                        });
-                    }
-                }
-
                 // Pin common version/git with default-features = false in [workspace.dependencies].
                 let (ver, git, rev) = match request.reference_source {
                     ReferenceSourceMode::GitRev => {
@@ -531,6 +475,97 @@ pub fn plan_install(
                     }
                 };
                 ref_default_features = Some(spec.default_features);
+
+                // Fail closed BEFORE writing any files if `[workspace.dependencies].<ref_pkg>`
+                // has ANY conflicting source selector (`tag`, `branch`, `path`, `version`,
+                // `registry`, `registry-index`, mismatched `git`/`rev`, `package`, `features`, or
+                // missing/enabled `default-features`), sharing the exact validator with `verify`.
+                if let Some(existing_ws_dep) =
+                    existing_wiring.workspace_dep_keys.get(&spec.package_name)
+                {
+                    let expected_pin = match (&ver, &git, &rev) {
+                        (Some(v), _, _) => ExpectedReferencePin::Version {
+                            version: v.as_str(),
+                        },
+                        (_, Some(g), Some(r)) => ExpectedReferencePin::GitRev {
+                            git: g.as_str(),
+                            rev: r.as_str(),
+                        },
+                        _ => ExpectedReferencePin::GitRev {
+                            git: block.provenance.repo.as_str(),
+                            rev: block.provenance.rev.as_str(),
+                        },
+                    };
+                    let prev_ver_owned: Option<String> = existing_lock
+                        .blocks
+                        .get(&lock_key)
+                        .filter(|p| {
+                            p.mode == InstallMode::Reference
+                                && p.reference_source_kind.as_deref() == Some("version")
+                        })
+                        .and_then(|prev| {
+                            prev.reference_version.as_deref().map(|v| format!("={v}"))
+                        });
+                    let prev_locked_pin = existing_lock
+                        .blocks
+                        .get(&lock_key)
+                        .filter(|p| p.mode == InstallMode::Reference)
+                        .and_then(|prev| match prev.reference_source_kind.as_deref() {
+                            Some("version") => prev_ver_owned
+                                .as_deref()
+                                .map(|v| ExpectedReferencePin::Version { version: v }),
+                            _ => {
+                                let pg = prev
+                                    .reference_git_url
+                                    .as_deref()
+                                    .unwrap_or(prev.repo.as_str());
+                                Some(ExpectedReferencePin::GitRev {
+                                    git: pg,
+                                    rev: prev.rev.as_str(),
+                                })
+                            }
+                        });
+                    for message in validate_reference_workspace_dep(
+                        &ws_root,
+                        &spec.package_name,
+                        &block.id,
+                        expected_pin,
+                        prev_locked_pin,
+                        !spec.default_features,
+                        existing_ws_dep,
+                    ) {
+                        conflicts.push(InstallConflict {
+                            path: format!("{ws_root}/Cargo.toml"),
+                            code: "workspace_dep_conflict".into(),
+                            message,
+                        });
+                    }
+                }
+
+                // Fail closed BEFORE writing any files if ANY effective workspace member
+                // (explicit, glob-matched, or implicit path-dep member) declares a forbidden
+                // normal/dev/build edge on `spec.package_name` (or unauthorized owner features).
+                let expected_normal_set: BTreeSet<String> = normal_feats.iter().cloned().collect();
+                let expected_target_set: BTreeMap<String, BTreeSet<String>> = target_feats
+                    .iter()
+                    .map(|(cfg, fs)| (cfg.clone(), fs.iter().cloned().collect()))
+                    .collect();
+                for (conflict_path, message) in validate_reference_crate_edges(
+                    &ws_root,
+                    &infra_member,
+                    &spec.package_name,
+                    &expected_normal_set,
+                    &expected_target_set,
+                    false,
+                    &existing_wiring,
+                ) {
+                    conflicts.push(InstallConflict {
+                        path: conflict_path,
+                        code: "reference_edge_conflict".into(),
+                        message,
+                    });
+                }
+
                 new_ws_deps.push(WorkspaceDepSpec::ExternalPinned {
                     name: spec.package_name.clone(),
                     version: ver,
@@ -615,6 +650,26 @@ pub fn plan_install(
                 }
             }
             InstallMode::Create => unreachable!(),
+        }
+
+        // Validate `<ws_root>/dependency-owners.toml` for legacy `external` vs `owns_external`
+        // collisions and incompatible external crate ownership BEFORE any write!
+        let expected_owns_set: BTreeSet<String> = owns_external.iter().cloned().collect();
+        for (conflict_path, code, message) in validate_owner_registry_conflicts(
+            &ws_root,
+            &block.id,
+            &owner_key,
+            &expected_owns_set,
+            &block.incompatible_external_owners,
+            ref_pkg_name.as_deref(),
+            &existing_wiring,
+            false,
+        ) {
+            conflicts.push(InstallConflict {
+                path: conflict_path,
+                code,
+                message,
+            });
         }
 
         let existing_infra_cargo = workspace.read_file(&format!("{infra_dir}/Cargo.toml"))?;
@@ -875,22 +930,6 @@ fn read_verified_mapped_source(
     Ok(bytes)
 }
 
-fn resolve_edge_crate_name(
-    edge: &crate::ports::CrateDepObserved,
-    wiring: &crate::ports::WorkspaceWiringSnapshot,
-) -> String {
-    if let Some(alias) = edge.package_alias.as_deref() {
-        return alias.replace('_', "-");
-    }
-    if edge.workspace
-        && let Some(ws_dep) = wiring.workspace_dep_keys.get(&edge.key)
-        && let Some(alias) = ws_dep.package_alias.as_deref()
-    {
-        return alias.replace('_', "-");
-    }
-    edge.key.replace('_', "-")
-}
-
 fn validate_block_compatibility(
     block: &BlockManifest,
     request: &InstallRequest,
@@ -919,23 +958,10 @@ fn validate_block_compatibility(
             block.id, block.msrv, consumer_msrv
         )));
     }
-    if let Some(ws_msrv) = existing_wiring.workspace_package.rust_version.as_deref()
-        && !msrv_compatible(&block.msrv, ws_msrv)?
-    {
-        return Err(HachiError::InvalidArgument(format!(
-            "block '{}' requires MSRV {} which exceeds {ws_root}/Cargo.toml [workspace.package].rust-version {ws_msrv}",
-            block.id, block.msrv
-        )));
-    }
-    if let Some(root_pkg) = existing_wiring.crate_packages.get(".")
-        && !root_pkg.rust_version_workspace
-        && let Some(root_msrv) = root_pkg.rust_version.as_deref()
-        && !msrv_compatible(&block.msrv, root_msrv)?
-    {
-        return Err(HachiError::InvalidArgument(format!(
-            "block '{}' requires MSRV {} which exceeds {ws_root}/Cargo.toml [package].rust-version {root_msrv}",
-            block.id, block.msrv
-        )));
+    let msrv_issues =
+        validate_effective_workspace_msrv(ws_root, &block.id, &block.msrv, existing_wiring);
+    if !msrv_issues.is_empty() {
+        return Err(HachiError::InvalidArgument(msrv_issues.join("; ")));
     }
     if !request.license_allowlist.is_empty()
         && !request

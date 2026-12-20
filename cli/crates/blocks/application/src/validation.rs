@@ -1,0 +1,553 @@
+//! Shared wiring, MSRV, source-pin, reference-edge, and owner-registry validators used
+//! identically by `install.rs` (`preview`/`apply`) and `verify.rs` so preview and verify
+//! never disagree.
+
+use crate::ports::{CrateDepKind, CrateDepObserved, WorkspaceDepObserved, WorkspaceWiringSnapshot};
+use blocks_domain::model::LocalOwner;
+use blocks_domain::semver::msrv_compatible;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Expected pinned external source coordinates for a `reference`-mode block dependency.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExpectedReferencePin<'a> {
+    GitRev { git: &'a str, rev: &'a str },
+    Version { version: &'a str },
+}
+
+/// Resolves the normalized Cargo package name (`_` -> `-`) for a crate dependency edge,
+/// consulting `[workspace.dependencies]` package aliases ONLY when `edge.workspace == true`.
+pub(crate) fn resolve_edge_crate_name(
+    edge: &CrateDepObserved,
+    wiring: &WorkspaceWiringSnapshot,
+) -> String {
+    if let Some(alias) = edge.package_alias.as_deref() {
+        return alias.replace('_', "-");
+    }
+    if edge.workspace
+        && let Some(ws_dep) = wiring.workspace_dep_keys.get(&edge.key)
+        && let Some(alias) = ws_dep.package_alias.as_deref()
+    {
+        return alias.replace('_', "-");
+    }
+    edge.key.replace('_', "-")
+}
+
+pub(crate) fn format_dep_edge(edge: &CrateDepObserved) -> String {
+    match &edge.target_cfg {
+        Some(cfg) => format!("target.'{cfg}'.{}:{}", edge.kind.as_str(), edge.key),
+        None => format!("{}:{}", edge.kind.as_str(), edge.key),
+    }
+}
+
+/// Validates `[workspace.package].rust-version` AND effective `[package].rust-version`
+/// across the root package (`"."`) and ALL effective workspace members (honoring
+/// `rust-version.workspace = true` inheritance vs explicit string overrides).
+pub(crate) fn validate_effective_workspace_msrv(
+    ws_root: &str,
+    block_id: &str,
+    required_msrv: &str,
+    wiring: &WorkspaceWiringSnapshot,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Some(ws_msrv) = wiring.workspace_package.rust_version.as_deref() {
+        match msrv_compatible(required_msrv, ws_msrv) {
+            Ok(true) => {}
+            Ok(false) => issues.push(format!(
+                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' is lower than block '{block_id}' required MSRV '{required_msrv}'"
+            )),
+            Err(err) => issues.push(format!(
+                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
+            )),
+        }
+    }
+
+    for (member, pkg) in &wiring.crate_packages {
+        if pkg.rust_version_workspace {
+            // Inherits `[workspace.package].rust-version`, already checked above.
+            continue;
+        }
+        let Some(explicit_msrv) = pkg.rust_version.as_deref() else {
+            continue;
+        };
+        let manifest_label = if member == "." {
+            format!("{ws_root}/Cargo.toml [package]")
+        } else {
+            format!("{ws_root}/{member}/Cargo.toml [package]")
+        };
+        match msrv_compatible(required_msrv, explicit_msrv) {
+            Ok(true) => {}
+            Ok(false) => issues.push(format!(
+                "{manifest_label}.rust-version '{explicit_msrv}' is lower than block '{block_id}' required MSRV '{required_msrv}'"
+            )),
+            Err(err) => issues.push(format!(
+                "{manifest_label}.rust-version '{explicit_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
+            )),
+        }
+    }
+    issues
+}
+
+/// Validates an existing `[workspace.dependencies].<ref_pkg>` entry against all source selector
+/// conflicts (`tag`, `branch`, `path`, `version`, `registry`, `registry-index`, `git`, `rev`,
+/// `package`, `features`, `default-features`, and malformed keys).
+///
+/// When `prev_locked` is `Some(...)` (previewing an upgrade/reinstall of an already-locked
+/// reference block), an existing clean entry matching `prev_locked` is also permitted.
+pub(crate) fn validate_reference_workspace_dep(
+    ws_root: &str,
+    ref_pkg: &str,
+    block_id: &str,
+    expected: ExpectedReferencePin<'_>,
+    prev_locked: Option<ExpectedReferencePin<'_>>,
+    expect_default_false: bool,
+    obs: &WorkspaceDepObserved,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    let prefix = format!("{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg}");
+
+    if !obs.invalid_keys.is_empty() {
+        issues.push(format!(
+            "{prefix} has invalid selector/configuration key value(s) ({:?}) conflicting with '{block_id}'",
+            obs.invalid_keys
+        ));
+    }
+    if obs.package_alias.is_some() {
+        issues.push(format!(
+            "{prefix} has unexpected package alias '{:?}' conflicting with pinned block '{block_id}'",
+            obs.package_alias
+        ));
+    }
+    if obs.path.is_some() {
+        issues.push(format!(
+            "{prefix} must not override pinned source with local path '{:?}' for '{block_id}'",
+            obs.path
+        ));
+    }
+    if obs.tag.is_some() {
+        issues.push(format!(
+            "{prefix} must not specify conflicting git tag '{:?}' alongside pinned source for '{block_id}'",
+            obs.tag
+        ));
+    }
+    if obs.branch.is_some() {
+        issues.push(format!(
+            "{prefix} must not specify conflicting git branch '{:?}' alongside pinned source for '{block_id}'",
+            obs.branch
+        ));
+    }
+    if obs.registry.is_some() {
+        issues.push(format!(
+            "{prefix} must not specify conflicting registry '{:?}' for '{block_id}'",
+            obs.registry
+        ));
+    }
+    if obs.registry_index.is_some() {
+        issues.push(format!(
+            "{prefix} must not specify conflicting registry-index '{:?}' for '{block_id}'",
+            obs.registry_index
+        ));
+    }
+    if !obs.features.is_empty() {
+        issues.push(format!(
+            "{prefix} must not enable features workspace-wide ({:?}); only the single owning crate controls optional features for '{block_id}'",
+            obs.features
+        ));
+    }
+    if expect_default_false && obs.default_features != Some(false) {
+        issues.push(format!(
+            "{prefix} must explicitly set default-features = false for '{block_id}' (found {:?})",
+            obs.default_features
+        ));
+    }
+
+    let matches_pin = |pin: ExpectedReferencePin<'_>| match pin {
+        ExpectedReferencePin::GitRev { git, rev } => {
+            obs.git.as_deref() == Some(git)
+                && obs.rev.as_deref() == Some(rev)
+                && obs.version.is_none()
+        }
+        ExpectedReferencePin::Version { version } => {
+            obs.version.as_deref() == Some(version) && obs.git.is_none() && obs.rev.is_none()
+        }
+    };
+
+    if matches_pin(expected) || prev_locked.is_some_and(matches_pin) {
+        return issues;
+    }
+
+    match expected {
+        ExpectedReferencePin::Version { version } => {
+            if obs.version.as_deref() != Some(version) {
+                issues.push(format!(
+                    "{prefix} version '{:?}' != expected '{version}' for '{block_id}'",
+                    obs.version
+                ));
+            }
+            if obs.git.is_some() || obs.rev.is_some() {
+                issues.push(format!(
+                    "{prefix} declares git/rev while pinned as version '{version}' for '{block_id}'"
+                ));
+            }
+        }
+        ExpectedReferencePin::GitRev { git, rev } => {
+            if obs.git.as_deref() != Some(git) {
+                issues.push(format!(
+                    "{prefix} git '{:?}' != expected '{git}' for '{block_id}'",
+                    obs.git
+                ));
+            }
+            if obs.rev.as_deref() != Some(rev) {
+                issues.push(format!(
+                    "{prefix} rev '{:?}' != expected '{rev}' for '{block_id}'",
+                    obs.rev
+                ));
+            }
+            if obs.version.is_some() {
+                issues.push(format!(
+                    "{prefix} declares version '{:?}' while pinned as git-rev for '{block_id}'",
+                    obs.version
+                ));
+            }
+        }
+    }
+
+    issues
+}
+
+/// Validates ALL dependency edges targeting `ref_pkg` across EVERY effective workspace member
+/// (normal, dev, build, and `[target.<cfg>.*]`).
+///
+/// Returns `(manifest_rel_path, message)` tuples so both `preview` (`InstallConflict`) and
+/// `verify` (`wiring_issues`) enforce the exact same single-owner reference-edge contract.
+pub(crate) fn validate_reference_crate_edges(
+    ws_root: &str,
+    owner_path: &str,
+    ref_pkg: &str,
+    expected_normal_features: &BTreeSet<String>,
+    expected_target_features: &BTreeMap<String, BTreeSet<String>>,
+    require_owner_edge_present: bool,
+    wiring: &WorkspaceWiringSnapshot,
+) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+    let ref_pkg_norm = ref_pkg.replace('_', "-");
+    let mut owner_normal_edges: Vec<&CrateDepObserved> = Vec::new();
+
+    for (member, edges) in &wiring.crate_dep_edges {
+        let member_manifest = if member == "." {
+            format!("{ws_root}/Cargo.toml")
+        } else {
+            format!("{ws_root}/{member}/Cargo.toml")
+        };
+        for edge in edges {
+            let resolved = resolve_edge_crate_name(edge, wiring);
+            if resolved != ref_pkg_norm {
+                continue;
+            }
+            if member == owner_path {
+                if edge.kind != CrateDepKind::Normal {
+                    issues.push((
+                        member_manifest.clone(),
+                        format!(
+                            "{member_manifest} must not declare {} edge on pinned reference crate '{ref_pkg}' (only normal single-owner edges are permitted)",
+                            format_dep_edge(edge)
+                        ),
+                    ));
+                } else {
+                    owner_normal_edges.push(edge);
+                    if edge.key != ref_pkg
+                        || !edge.workspace
+                        || edge.version.is_some()
+                        || edge.git.is_some()
+                        || edge.rev.is_some()
+                        || edge.branch.is_some()
+                        || edge.tag.is_some()
+                        || edge.path.is_some()
+                        || edge.registry.is_some()
+                        || edge.registry_index.is_some()
+                        || edge.package_alias.is_some()
+                        || edge.default_features == Some(true)
+                        || !edge.invalid_keys.is_empty()
+                    {
+                        issues.push((
+                            member_manifest.clone(),
+                            format!(
+                                "{member_manifest} edge '{}' on '{ref_pkg}' must inherit strictly via `workspace = true` without direct source/alias/default-features overrides",
+                                format_dep_edge(edge)
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                issues.push((
+                    member_manifest.clone(),
+                    format!(
+                        "non-owner crate {member_manifest} must not depend on single-owner reference crate '{ref_pkg}' via '{}'",
+                        format_dep_edge(edge)
+                    ),
+                ));
+            }
+        }
+    }
+
+    let owner_manifest = format!("{ws_root}/{owner_path}/Cargo.toml");
+    if require_owner_edge_present && owner_normal_edges.is_empty() {
+        issues.push((
+            owner_manifest.clone(),
+            format!("{owner_manifest} is missing dependency edge on '{ref_pkg}'"),
+        ));
+        return issues;
+    }
+
+    let observed_normal: BTreeSet<String> = owner_normal_edges
+        .iter()
+        .filter(|e| e.target_cfg.is_none())
+        .flat_map(|e| e.features.iter().cloned())
+        .collect();
+    let mut observed_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for edge in owner_normal_edges.iter().filter(|e| e.target_cfg.is_some()) {
+        let cfg = edge.target_cfg.clone().unwrap();
+        observed_by_cfg
+            .entry(cfg)
+            .or_default()
+            .extend(edge.features.iter().cloned());
+    }
+
+    if require_owner_edge_present {
+        if observed_normal != *expected_normal_features {
+            issues.push((
+                owner_manifest.clone(),
+                format!(
+                    "{owner_manifest} normal features for '{ref_pkg}' ({observed_normal:?}) != locked ({expected_normal_features:?})"
+                ),
+            ));
+        }
+        if observed_by_cfg != *expected_target_features {
+            issues.push((
+                owner_manifest.clone(),
+                format!(
+                    "{owner_manifest} target-gated features for '{ref_pkg}' ({observed_by_cfg:?}) != locked ({expected_target_features:?})"
+                ),
+            ));
+        }
+    } else {
+        // In preview, reject any pre-existing unauthorized features on the owner edge (since
+        // non-destructive patching unions features and would otherwise fail immediate verify).
+        let extra_normal: Vec<&String> = observed_normal
+            .difference(expected_normal_features)
+            .collect();
+        if !extra_normal.is_empty() {
+            issues.push((
+                owner_manifest.clone(),
+                format!(
+                    "{owner_manifest} declares unauthorized normal feature(s) {extra_normal:?} on '{ref_pkg}' (allowed: {expected_normal_features:?})"
+                ),
+            ));
+        }
+        for (cfg, feats) in &observed_by_cfg {
+            let allowed = expected_target_features.get(cfg);
+            let extras: Vec<&String> = feats
+                .iter()
+                .filter(|f| !allowed.is_some_and(|set| set.contains(*f)))
+                .collect();
+            if !extras.is_empty() {
+                issues.push((
+                    owner_manifest.clone(),
+                    format!(
+                        "{owner_manifest} declares unauthorized target.'{cfg}' feature(s) {extras:?} on '{ref_pkg}'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    issues
+}
+
+/// Validates `<ws_root>/dependency-owners.toml` for legacy `external` vs managed `owns_external`
+/// conflicts on the target `[owners.<owner_key>]` entry AND incompatible external-crate
+/// ownership across other `[owners.*]` entries.
+///
+/// Returns `(path, code, message)` tuples shared by `preview` and `verify`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_owner_registry_conflicts(
+    ws_root: &str,
+    block_id: &str,
+    owner_key: &str,
+    expected_owns: &BTreeSet<String>,
+    incompatible_externals: &[String],
+    ref_pkg: Option<&str>,
+    wiring: &WorkspaceWiringSnapshot,
+    strict_must_exist: bool,
+) -> Vec<(String, String, String)> {
+    let mut issues = Vec::new();
+    let owners_path = format!("{ws_root}/dependency-owners.toml");
+
+    match wiring.owner_entries.get(owner_key) {
+        Some(owner) => {
+            if owner.has_legacy_external_key {
+                issues.push((
+                    owners_path.clone(),
+                    "owner_registry_conflict".into(),
+                    format!(
+                        "{owners_path} [owners.{owner_key}] declares legacy 'external' field ({:?}) conflicting with catalog-managed 'owns_external' for '{block_id}'; remove or migrate legacy 'external' first",
+                        owner.legacy_external
+                    ),
+                ));
+            }
+            if let Some(existing_bid) = owner.block_id.as_deref()
+                && existing_bid != block_id
+            {
+                issues.push((
+                    owners_path.clone(),
+                    "owner_registry_conflict".into(),
+                    format!(
+                        "{owners_path} [owners.{owner_key}] is already managed by block '{existing_bid}', conflicting with '{block_id}'"
+                    ),
+                ));
+            }
+            let observed_owns: BTreeSet<String> = owner.owns_external.iter().cloned().collect();
+            if owner.owns_external.len() != observed_owns.len() {
+                issues.push((
+                    owners_path.clone(),
+                    "owner_registry_conflict".into(),
+                    format!(
+                        "{owners_path} [owners.{owner_key}].owns_external contains duplicate entries ({:?})",
+                        owner.owns_external
+                    ),
+                ));
+            } else if strict_must_exist {
+                if observed_owns != *expected_owns {
+                    issues.push((
+                        owners_path.clone(),
+                        "owner_registry_conflict".into(),
+                        format!(
+                            "{owners_path} [owners.{owner_key}].owns_external ({:?}) != expected managed set ({:?})",
+                            owner.owns_external, expected_owns
+                        ),
+                    ));
+                }
+            } else {
+                let extras: Vec<&String> = observed_owns.difference(expected_owns).collect();
+                if !extras.is_empty() {
+                    issues.push((
+                        owners_path.clone(),
+                        "owner_registry_conflict".into(),
+                        format!(
+                            "{owners_path} [owners.{owner_key}].owns_external contains unexpected entries ({extras:?}) outside managed set ({expected_owns:?}) for '{block_id}'"
+                        ),
+                    ));
+                }
+            }
+        }
+        None if strict_must_exist => {
+            issues.push((
+                owners_path.clone(),
+                "owner_registry_conflict".into(),
+                format!("{owners_path} is missing [owners.{owner_key}]"),
+            ));
+        }
+        None => {}
+    }
+
+    // Check all OTHER owner registry rows (`owns_external` AND legacy `external`) for
+    // incompatible external crates or conflicting ownership of `ref_pkg`.
+    let mut forbidden_norms: BTreeSet<String> = incompatible_externals
+        .iter()
+        .map(|s| s.replace('_', "-"))
+        .collect();
+    if let Some(pkg) = ref_pkg {
+        forbidden_norms.insert(pkg.replace('_', "-"));
+    }
+    if !forbidden_norms.is_empty() {
+        for (other_key, entry) in &wiring.owner_entries {
+            if other_key == owner_key {
+                continue;
+            }
+            for declared in entry
+                .owns_external
+                .iter()
+                .chain(entry.legacy_external.iter())
+            {
+                let norm = declared.replace('_', "-");
+                if forbidden_norms.contains(&norm) {
+                    issues.push((
+                        owners_path.clone(),
+                        "incompatible_owner".into(),
+                        format!(
+                            "incompatible external owner: {owners_path} [owners.{other_key}] already owns '{declared}' alongside block '{block_id}'"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    issues
+}
+
+/// Checks physical shared owners AND all effective workspace member dependency edges for
+/// `incompatible_external_owners`, scoped strictly to the target's effective `ws_root`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_incompatible_external_owners(
+    ws_root: &str,
+    target: &str,
+    slot: &str,
+    owner_path: &str,
+    block_id: &str,
+    incompatible_externals: &[String],
+    local_owners: &[LocalOwner],
+    wiring: &WorkspaceWiringSnapshot,
+) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+    let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for forbidden in incompatible_externals {
+        let forbidden_norm = forbidden.replace('_', "-");
+        for existing in local_owners {
+            if existing.target == target
+                && existing.workspace_root == ws_root
+                && existing.slot != slot
+                && existing
+                    .owns_external
+                    .iter()
+                    .any(|e| e.replace('_', "-") == forbidden_norm)
+                && reported.insert((forbidden_norm.clone(), existing.crate_path.clone()))
+            {
+                issues.push((
+                    existing.crate_path.clone(),
+                    format!(
+                        "incompatible external owner: external crate '{forbidden}' is already owned by '{}' ({}); reuse that owner or perform an explicit migration before installing '{block_id}'",
+                        existing.crate_path, existing.package_name
+                    ),
+                ));
+            }
+        }
+        for (member, edges) in &wiring.crate_dep_edges {
+            if member == owner_path {
+                continue;
+            }
+            let member_repo_path = if member == "." {
+                ws_root.to_string()
+            } else {
+                format!("{ws_root}/{member}")
+            };
+            for edge in edges {
+                let resolved = resolve_edge_crate_name(edge, wiring);
+                if resolved == forbidden_norm
+                    && reported.insert((forbidden_norm.clone(), member_repo_path.clone()))
+                {
+                    issues.push((
+                        format!("{member_repo_path}/Cargo.toml"),
+                        format!(
+                            "incompatible external owner: '{member_repo_path}/Cargo.toml' depends on '{forbidden}' via '{}' alongside block '{block_id}'",
+                            format_dep_edge(edge)
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    issues
+}

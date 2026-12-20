@@ -188,9 +188,14 @@ pub fn evaluate_kernel_port(
         }
         if obs.git.is_some()
             || obs.rev.is_some()
+            || obs.branch.is_some()
+            || obs.tag.is_some()
             || obs.version.is_some()
+            || obs.registry.is_some()
+            || obs.registry_index.is_some()
             || obs.package_alias.is_some()
             || !obs.features.is_empty()
+            || !obs.invalid_keys.is_empty()
         {
             return Ok(KernelPortDecision::InvalidConfig {
                 path: ws_cargo_path,
