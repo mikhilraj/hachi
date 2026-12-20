@@ -14,74 +14,7 @@ pub(super) const APP_MODULES: &str = "product/contracts/kotlin-app-modules.toml"
 const SDK_SETUP: &str =
     "kotlin-sdk/design-rules/_cross_cutting/organization/new-project-setup.toml";
 
-pub const NAME_PATTERN: &str = "^_*[A-Za-z][A-Za-z0-9_-]*$";
-const RUST_KEYWORDS: &str = "as break const continue crate else enum extern false fn for if impl in \
-    let loop match mod move mut pub ref return self Self static struct super trait true type unsafe \
-    use where while async await dyn abstract become box do final macro override priv typeof unsized \
-    virtual yield try gen";
-const KOTLIN_KEYWORDS: &str = "as break class continue do else false for fun if in interface is null \
-    object package return super this throw true try typealias typeof val var when while";
-
-pub(super) fn identifier(name: &str, kotlin: bool) -> bool {
-    let keywords = if kotlin {
-        KOTLIN_KEYWORDS
-    } else {
-        RUST_KEYWORDS
-    };
-    !name.trim_matches('_').is_empty()
-        && !name.starts_with(|c: char| c.is_ascii_digit())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !keywords.split_ascii_whitespace().any(|word| word == name)
-}
-
-// Rust filenames become lowercase module identifiers. JSON Schema uses
-// ECMAScript regexes, so make the case folding explicit for clients too.
-pub fn reserved_names(kotlin: bool) -> &'static Regex {
-    static KOTLIN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!("^(?:{})$", KOTLIN_KEYWORDS.replace(' ', "|"))).unwrap()
-    });
-    static RUST: LazyLock<Regex> = LazyLock::new(|| {
-        let mut pattern = String::from("^(?:_*[Ss]elf[-_]*");
-        for word in RUST_KEYWORDS
-            .split_ascii_whitespace()
-            .filter(|word| *word != "Self")
-        {
-            pattern.push('|');
-            for c in word.chars() {
-                pattern.extend(['[', c, c.to_ascii_uppercase(), ']']);
-            }
-        }
-        pattern.push_str(")$");
-        Regex::new(&pattern).unwrap()
-    });
-    if kotlin { &KOTLIN } else { &RUST }
-}
-
-pub fn valid_name(name: &str, target: &str, module: bool) -> bool {
-    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(NAME_PATTERN).unwrap());
-    if !NAME.is_match(name) {
-        return false;
-    }
-    if target.starts_with("kotlin-") || target == "wear-app" {
-        // Feature IDs may contain a dash, but a module is a package segment.
-        return !reserved_names(true).is_match(name) && (!module || identifier(name, true));
-    }
-    !(target.starts_with("rust-") || target == "wasm-runtime")
-        || !reserved_names(false).is_match(name) && identifier(&pascal(name), false)
-}
-
-pub(in crate::query::graph) fn pascal(name: &str) -> String {
-    name.split(['-', '_'])
-        .filter_map(|part| {
-            let mut chars = part.chars();
-            Some(format!(
-                "{}{}",
-                chars.next()?.to_ascii_uppercase(),
-                chars.as_str()
-            ))
-        })
-        .collect()
-}
+pub(crate) use catalog_domain::scaffold::{identifier, pascal, valid_name};
 
 pub(super) fn app_module<'a>(rules: &'a Toml, gradle_path: &str) -> Option<&'a Toml> {
     let mut rows = entries(rules.get("feature_modules")?)

@@ -1,6 +1,7 @@
 //! One inventory drives discovery, argument checks and protocol negotiation.
 use super::*;
-use crate::graph::compile::{path, scaffold};
+use crate::graph::compile::path;
+use catalog_presentation::scaffold;
 use mcp_infrastructure::encoding::{BoundedBuffer, encode_within};
 use shared_serialization_infrastructure::serde_json;
 
@@ -163,13 +164,13 @@ pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<
                 {"properties":{"kind":{"const":"oss"},"output_dir":false,"feature":false}},
                 {"required":["target","name"],"properties":{"kind":{"not":{"const":"oss"}},"license":false}}
             ]);
-            schema["if"]=json!({"required":["target"],"properties":{"target":{"pattern":"^(kotlin-|wear-app$)"}}});
-            schema["then"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(true).as_str()}}}});
+            schema["if"]=json!({"required":["target"],"properties":{"target":{"pattern":scaffold::target_pattern(true)}}});
+            schema["then"]=json!({"properties":{"name":{"not":{"pattern":scaffold::reserved_names(true)}}}});
             schema["then"]["if"]=json!({"properties":{"kind":{"const":"module"}}});
             schema["then"]["then"]=json!({"properties":{"name":{"not":{"pattern":"-"}}}});
             schema["else"]=json!({
-                "if":{"properties":{"target":{"pattern":"^rust-"}}},
-                "then":{"properties":{"name":{"not":{"pattern":scaffold::reserved_names(false).as_str()}}}}
+                "if":{"required":["target"],"properties":{"target":{"pattern":scaffold::target_pattern(false)}}},
+                "then":{"properties":{"name":{"not":{"pattern":scaffold::reserved_names(false)}}}}
             });
         }
         json!({"name":t.name,"description":t.description,"annotations":annotations,"inputSchema":schema})
@@ -444,10 +445,23 @@ mod tests {
             .find(|t| t["name"] == "hachi_scaffold")
             .unwrap()["inputSchema"];
         let pattern = |v: &Value| regex::Regex::new(v["pattern"].as_str().unwrap()).unwrap();
+        // JSON Schema "properties" alone is true when target is absent.
+        for branch in [&schema["if"], &schema["else"]["if"]] {
+            assert_eq!(branch["required"], json!(["target"]));
+        }
+        let oss = json!({"kind":"oss","name":"match"});
+        assert!(validate("hachi_scaffold", oss.as_object().unwrap()).is_ok());
         let name = pattern(&schema["properties"]["name"]);
         let kotlin = pattern(&schema["if"]["properties"]["target"]);
         let rust = pattern(&schema["else"]["if"]["properties"]["target"]);
-        for target in ["rust-backend", "kotlin-app", "wear-app", "swift-app"] {
+        let dash = pattern(&schema["then"]["then"]["properties"]["name"]["not"]);
+        for target in [
+            "rust-backend",
+            "wasm-runtime",
+            "kotlin-app",
+            "wear-app",
+            "swift-app",
+        ] {
             let reserved = if kotlin.is_match(target) {
                 Some(pattern(&schema["then"]["properties"]["name"]["not"]))
             } else if rust.is_match(target) {
@@ -461,12 +475,17 @@ mod tests {
                 "_", "_8", "123", "class", "type", "Mod", "Self_", "my-loan", "Borrow", "Box",
                 "match", "when",
             ] {
-                assert_eq!(
-                    name.is_match(candidate)
-                        && !reserved.as_ref().is_some_and(|r| r.is_match(candidate)),
-                    scaffold::valid_name(candidate, target, false),
-                    "{target} {candidate}"
-                );
+                for kind in ["feature", "module"] {
+                    let args = json!({"kind":kind,"target":target,"name":candidate});
+                    let package = kotlin.is_match(target) && kind == "module";
+                    assert_eq!(
+                        name.is_match(candidate)
+                            && !reserved.as_ref().is_some_and(|r| r.is_match(candidate))
+                            && !(package && dash.is_match(candidate)),
+                        validate("hachi_scaffold", args.as_object().unwrap()).is_ok(),
+                        "{target} {kind} {candidate}"
+                    );
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 //! Typed requests shared by the CLI, MCP and diff review.
 use catalog_domain::paths::path;
+pub use catalog_domain::scaffold;
 use shared_kernel_domain::error::{HachiError, Result};
 use std::collections::BTreeMap;
 

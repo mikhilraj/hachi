@@ -413,6 +413,7 @@ fn invalid_scaffold_identifiers_are_protocol_errors() {
         ("rust-backend", "Self"),
         ("rust-backend", "gen"),
         ("rust-backend", "Mod"),
+        ("wasm-runtime", "match"),
         ("kotlin-app", "when"),
         ("kotlin-sdk", "class"),
         ("kotlin-sdk", "loan-id"),

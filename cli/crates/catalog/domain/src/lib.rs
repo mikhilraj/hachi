@@ -6,6 +6,7 @@ pub mod impact;
 pub mod paths;
 pub mod preview;
 pub mod ranking;
+pub mod scaffold;
 pub mod scope;
 pub mod search;
 pub mod sections;

@@ -241,6 +241,13 @@ fn oss_preview_applies_cleanly_and_repeats_without_changes() {
     let args = json!({"repo_dir":repo,"kind":"oss"});
     let plan = tool_payload(&s.call("hachi_scaffold", args.clone()));
     assert_eq!(plan, tool_payload(&s.call("hachi_scaffold", args.clone())));
+    assert_eq!(
+        plan,
+        tool_payload(&s.call(
+            "hachi_scaffold",
+            json!({"repo_dir":repo,"kind":"oss","name":"match"})
+        ))
+    );
     assert_eq!(plan["summary"]["create"], 7);
     assert_eq!(plan["scope"]["kind"], "repository");
     for op in plan["operations"].as_array().unwrap() {
