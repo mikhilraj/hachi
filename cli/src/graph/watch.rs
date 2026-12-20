@@ -2,45 +2,15 @@
 //! subdirectory or previously absent product file must invalidate the index.
 use super::*;
 use crate::dir::EntryIdentity;
-use std::time::SystemTime;
-
-#[derive(Debug, PartialEq)]
-struct Stamp(
-    u64,
-    SystemTime,
-    #[cfg(unix)] u64,
-    #[cfg(unix)] i64,
-    #[cfg(unix)] i64,
-);
-
-fn stamp(path: &Path) -> Result<Stamp> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    let m = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
-    if m.file_type().is_symlink() {
-        return Err(HachiError::PathEscape(path.display().to_string()));
-    }
-    Ok(Stamp(
-        m.len(),
-        m.modified().map_err(|e| HachiError::io(path, e))?,
-        #[cfg(unix)]
-        m.ino(),
-        #[cfg(unix)]
-        m.ctime(),
-        #[cfg(unix)]
-        m.ctime_nsec(),
-    ))
-}
+use shared_platform_infrastructure::watch::ChangeWatch;
 
 #[derive(Debug)]
 pub(super) struct Watch {
     stack: EntryIdentity,
     app: Option<EntryIdentity>,
     directories: BTreeSet<PathBuf>,
-    stats: Vec<(PathBuf, Stamp)>,
+    changes: ChangeWatch,
     has_neutral_lock: bool,
-    #[cfg(target_os = "macos")]
-    events: darwin::Events,
 }
 
 impl Watch {
@@ -49,10 +19,8 @@ impl Watch {
             stack: resolved.stack_dir().identity()?,
             app: resolved.app_dir().map(|d| d.identity()).transpose()?,
             directories: BTreeSet::new(),
-            stats: Vec::new(),
+            changes: ChangeWatch::default(),
             has_neutral_lock: resolved.repo_root.join("contracts.lock.json").is_file(),
-            #[cfg(target_os = "macos")]
-            events: darwin::Events::new(),
         };
         watch.track_dir(resolved.stack_dir())?;
         if let Some(app) = resolved.app_dir() {
@@ -70,30 +38,14 @@ impl Watch {
         if self.has_neutral_lock != resolved.repo_root.join("contracts.lock.json").is_file() {
             return Ok(false);
         }
-        #[cfg(target_os = "macos")]
-        if self.events.changed() {
-            // A directory event may represent a new file absent from the last snapshot.
-            return Ok(false);
-        }
-        for (path, old) in &self.stats {
-            check_cancelled()?;
-            if stamp(path).as_ref().ok() != Some(old) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        self.changes.current()
     }
 
     pub(super) fn track_dir(&mut self, dir: &Dir) -> Result<()> {
         if !self.directories.insert(dir.path().into()) {
             return Ok(());
         }
-        #[cfg(target_os = "macos")]
-        if self.events.add(dir.as_fd()) {
-            return Ok(());
-        }
-        self.stats.push((dir.path().into(), stamp(dir.path())?));
-        Ok(())
+        self.changes.track_dir(dir)
     }
 
     pub(super) fn tracked_directory(&self, root: &QueryRoot, path: &str) -> bool {
@@ -130,122 +82,13 @@ impl Watch {
         let Some((file, len)) = dir.open_file(name).inspect_err(|_| {
             // An unreadable override can be skipped by the graph. A later
             // permission change need not modify its containing directory.
-            if let Ok(current) = stamp(&shown) {
-                self.stats.push((shown.clone(), current));
-            }
+            let _ = self.changes.track_path(&shown);
         })?
         else {
             return Ok(None);
         };
-        #[cfg(target_os = "macos")]
-        let tracked = self.events.add(std::os::fd::AsFd::as_fd(&file));
-        #[cfg(not(target_os = "macos"))]
-        let tracked = false;
-        if !tracked {
-            self.stats.push((shown.clone(), stamp(&shown)?));
-        }
+        self.changes.track_file(&shown, &file)?;
         let text = read_text_capped(file, len, &shown, MAX_QUERY_FILE_BYTES)?;
         Ok(Some(text))
-    }
-}
-
-// On Darwin a single nonblocking kqueue poll can validate thousands of
-// inputs. Keep headroom for concurrent tools and fall back to stat for the
-// remainder, or when the filesystem cannot supply vnode notifications.
-#[cfg(target_os = "macos")]
-mod darwin {
-    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-
-    #[derive(Debug)]
-    pub(super) struct Events {
-        queue: Option<OwnedFd>,
-        handles: Vec<OwnedFd>,
-        limit: usize,
-    }
-    impl Events {
-        pub(super) fn new() -> Self {
-            // SAFETY: kqueue returns a fresh descriptor on success.
-            let fd = unsafe { libc::kqueue() };
-            // SAFETY: a nonnegative descriptor is owned by this queue.
-            let queue = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
-            let mut limits = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: limits is a writable rlimit.
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) };
-            Self {
-                queue,
-                handles: Vec::new(),
-                limit: (limits.rlim_cur as usize).saturating_sub(192).min(4096),
-            }
-        }
-        pub(super) fn add(&mut self, file: BorrowedFd<'_>) -> bool {
-            let Some(queue) = &self.queue else {
-                return false;
-            };
-            if self.handles.len() >= self.limit {
-                return false;
-            }
-            let Ok(handle) = file.try_clone_to_owned() else {
-                return false;
-            };
-            // Other graphs in this process share RLIMIT_NOFILE. Duplicates use
-            // the lowest free descriptor. Leave room for ordinary traversal even
-            // when two graphs are loading concurrently.
-            if handle.as_raw_fd() as usize >= self.limit {
-                return false;
-            }
-            let change = libc::kevent {
-                ident: handle.as_raw_fd() as usize,
-                filter: libc::EVFILT_VNODE,
-                flags: libc::EV_ADD,
-                fflags: libc::NOTE_WRITE
-                    | libc::NOTE_DELETE
-                    | libc::NOTE_RENAME
-                    | libc::NOTE_ATTRIB
-                    | libc::NOTE_REVOKE
-                    | libc::NOTE_EXTEND,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            // SAFETY: one initialized change, no output buffer, live descriptors.
-            if unsafe {
-                libc::kevent(
-                    queue.as_raw_fd(),
-                    &change,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            } != 0
-            {
-                return false;
-            }
-            self.handles.push(handle);
-            true
-        }
-        pub(super) fn changed(&self) -> bool {
-            let Some(queue) = &self.queue else {
-                return false;
-            };
-            let mut event = std::mem::MaybeUninit::uninit();
-            let timeout = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            // SAFETY: one writable event slot, no changes, zero timeout.
-            unsafe {
-                libc::kevent(
-                    queue.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    event.as_mut_ptr(),
-                    1,
-                    &timeout,
-                ) != 0
-            }
-        }
     }
 }

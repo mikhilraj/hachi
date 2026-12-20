@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{self, Dir, EntryKind};
+use shared_platform_infrastructure::files::open_lock_file;
 use shared_platform_infrastructure::publication::replace_file;
 use shared_stack_application::resolution::CacheAccess;
 use shared_stack_domain::pin::{
@@ -2075,39 +2076,6 @@ fn ensure_non_symlink_dir(path: &Path) -> Result<()> {
     }
 }
 
-/// Open the lock file at `path` for locking: read-write, creating it if needed, when `writable`,
-/// otherwise read-only (which still carries a shared lock).
-///
-/// A symlink is never followed. On Unix the file is opened without blocking
-/// (`O_NOFOLLOW | O_NONBLOCK`) and must then be a regular file on the opened descriptor, so a
-/// FIFO, device or socket at the lock path is refused before any lock call could block on it.
-fn open_lock_file(path: &Path, writable: bool) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    if writable {
-        options.write(true).create(true).truncate(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT: open a symlink itself, never its target.
-        options.custom_flags(0x0020_0000);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    Ok(file)
-}
-
 /// Wait for an exclusive lock on the file at `path`.
 pub fn lock_file_exclusive(path: &Path) -> Result<OsLockGuard> {
     if let Ok(meta) = fs::symlink_metadata(path)
@@ -2784,14 +2752,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_fifo_in_a_tree_is_refused_without_blocking() {
-        use std::os::unix::ffi::OsStrExt;
-
         let root = scratch("fifo");
         write(&root.join("_cross_target/a.toml"), "a = 1\n");
         let fifo = root.join("_cross_target/b.toml");
-        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        shared_platform_infrastructure::test_support::create_fifo(&fifo, 0o600).expect("mkfifo");
 
         let published = root.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2923,8 +2887,7 @@ mod tests {
     fn a_lock_file_this_reader_may_not_write_still_takes_a_shared_lock() {
         use std::os::unix::fs::PermissionsExt;
 
-        // SAFETY: reads the effective user ID only.
-        if unsafe { libc::geteuid() } == 0 {
+        if shared_platform_infrastructure::test_support::is_root() {
             return; // root opens the file for writing whatever its mode
         }
         // A cache pre-warmed with its lock file, then made read-only (as a read-only mount is).
@@ -2946,16 +2909,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_fifo_at_the_lock_path_is_refused_without_blocking() {
-        use std::os::unix::ffi::OsStrExt;
-
         let base = scratch("lock-fifo");
         let key = "v0.10.0-0123456789abcdef";
         fs::create_dir_all(base.join(".locks")).expect("mkdir .locks");
         let fifo = base.join(".locks").join(format!("{key}.lock"));
-        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
         // Read-only, so a writable open fails and the read-only fallback is exercised too.
-        // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o444) }, 0);
+        shared_platform_infrastructure::test_support::create_fifo(&fifo, 0o444).expect("mkfifo");
 
         let (tx, rx) = std::sync::mpsc::channel();
         let shared_base = base.clone();
@@ -3070,8 +3029,7 @@ mod tests {
     fn a_fetched_repository_that_cannot_be_removed_stops_the_publication() {
         use std::os::unix::fs::PermissionsExt;
 
-        // SAFETY: reads the effective user ID only.
-        if unsafe { libc::geteuid() } == 0 {
+        if shared_platform_infrastructure::test_support::is_root() {
             return; // root ignores the directory permissions this relies on
         }
         let stage = scratch("stage-stuck");

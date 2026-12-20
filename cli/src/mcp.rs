@@ -8,6 +8,8 @@ use std::thread;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use shared_platform_infrastructure::stdio::{self, StdoutMonitor};
 
 use crate::error::{HachiError, Result};
 use crate::graph::{DEFAULT_BYTES, GraphCache, ImpactFilter, MAX_BYTES, MIN_BYTES};
@@ -141,7 +143,7 @@ impl McpServer {
                 // Watch for disconnects until all tools have finished. The scope
                 // joins the writers, which report their own flush errors.
                 while hub.has_running_tools() {
-                    hub.poll_stdio(-1);
+                    hub.poll_stdio(None);
                 }
             }
             result
@@ -1304,22 +1306,15 @@ pub fn serve_stdio(offline: bool) -> Result<()> {
     let writer = BufWriter::new(io::stdout());
     #[cfg(unix)]
     {
-        use std::os::fd::AsFd;
         let hub = InFlight {
             stdout: StdoutMonitor::open().map_err(|e| HachiError::io("stdout", e))?,
             ..InFlight::default()
         };
         // Buffer above the poll, so a complete buffered line never waits for more input.
-        let fd = io::stdin()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(|e| HachiError::io("stdin", e))?;
-        let reader = io::BufReader::new(SessionInput {
-            file: fd.into(),
-            hub: &hub,
-        });
+        let file = stdio::open_stdin().map_err(|e| HachiError::io("stdin", e))?;
+        let reader = io::BufReader::new(SessionInput { file, hub: &hub });
         #[cfg(target_vendor = "apple")]
-        if let Some(StdoutMonitor::Stream(stream)) = &hub.stdout {
+        if let Some(stream) = hub.stdout.as_ref().and_then(StdoutMonitor::stream) {
             return McpServer::new(offline).serve_with_hub(reader, BufWriter::new(stream), &hub);
         }
         McpServer::new(offline).serve_with_hub(reader, writer, &hub)
@@ -1344,9 +1339,8 @@ enum InputStatus {
 #[cfg(unix)]
 impl io::Read for SessionInput<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::fd::AsRawFd;
         while !self.hub.has_failed() {
-            match self.hub.poll_stdio(self.file.as_raw_fd()) {
+            match self.hub.poll_stdio(Some(&self.file)) {
                 InputStatus::Waiting => continue,
                 InputStatus::Ready => return self.file.read(buf),
                 InputStatus::CheckEof => {
@@ -1424,276 +1418,6 @@ fn emit<W: Write>(out: &SharedWriter<W>, resp: &Value) -> Result<()> {
     };
     frame.push(resp, MAX_RESPONSE_BYTES, None);
     out.write_frame(frame)
-}
-
-#[cfg(unix)]
-enum StdoutMonitor {
-    Poll,
-    #[cfg(target_vendor = "apple")]
-    Stream(DarwinStream),
-    #[cfg(not(target_vendor = "apple"))]
-    Stream,
-}
-
-#[cfg(unix)]
-fn socket_int(file: &std::fs::File, option: libc::c_int) -> io::Result<libc::c_int> {
-    use std::os::fd::AsRawFd;
-
-    let mut value: libc::c_int = 0;
-    let mut len = size_of_val(&value) as libc::socklen_t;
-    // SAFETY: the supplied buffer holds one int for the duration of the call.
-    if unsafe {
-        libc::getsockopt(
-            file.as_raw_fd(),
-            libc::SOL_SOCKET,
-            option,
-            (&raw mut value).cast(),
-            &mut len,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(value)
-}
-
-#[cfg(unix)]
-impl StdoutMonitor {
-    fn open() -> io::Result<Option<Self>> {
-        use std::os::fd::AsFd;
-        use std::os::unix::fs::FileTypeExt;
-
-        let file = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
-        let kind = file.metadata()?.file_type();
-        if !kind.is_socket() {
-            return Ok(kind.is_fifo().then_some(Self::Poll));
-        }
-
-        // A zero-byte send would deliver a real message on a datagram or seqpacket socket.
-        if socket_int(&file, libc::SO_TYPE)? != libc::SOCK_STREAM {
-            return Ok(Some(Self::Poll));
-        }
-        #[cfg(target_vendor = "apple")]
-        return Ok(Some(Self::Stream(DarwinStream::new(file)?)));
-        #[cfg(not(target_vendor = "apple"))]
-        Ok(Some(Self::Stream))
-    }
-
-    fn disconnected(&self, events: libc::c_short) -> bool {
-        if events & (libc::POLLERR | libc::POLLNVAL) != 0 {
-            return true;
-        }
-        match self {
-            Self::Poll => events & libc::POLLHUP != 0,
-            #[cfg(target_vendor = "apple")]
-            Self::Stream(stream) => stream.write_capacity(&stream.lock_queue()).is_err(),
-            #[cfg(not(target_vendor = "apple"))]
-            Self::Stream => {
-                // A peer can close its reader without causing POLLHUP on Linux.
-                // SAFETY: send reads no bytes and cannot block or raise SIGPIPE.
-                let sent = unsafe {
-                    libc::send(
-                        libc::STDOUT_FILENO,
-                        b"".as_ptr().cast(),
-                        0,
-                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                    )
-                };
-                sent < 0
-                    && !matches!(
-                        io::Error::last_os_error().kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    )
-            }
-        }
-    }
-}
-
-// Darwin Unix streams silently discard writes after peer SHUT_RD. Both that
-// shutdown and ordinary backpressure suppress EVFILT_WRITE without EV_EOF.
-#[cfg(target_vendor = "apple")]
-struct DarwinStream {
-    file: std::fs::File,
-    queue: Mutex<std::os::fd::OwnedFd>,
-    // A second kqueue, so a writer can block for room without the queue lock
-    // that the disconnect check needs.
-    waiter: std::os::fd::OwnedFd,
-    local: bool,
-}
-
-#[cfg(target_vendor = "apple")]
-impl DarwinStream {
-    fn new(file: std::fs::File) -> io::Result<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-        // SAFETY: sockaddr is plain data. Only the family of the address is needed.
-        let mut addr: libc::sockaddr = unsafe { std::mem::zeroed() };
-        let mut len = size_of_val(&addr) as libc::socklen_t;
-        // SAFETY: getsockname truncates the address to the supplied buffer size.
-        if unsafe { libc::getsockname(file.as_raw_fd(), &mut addr, &mut len) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let local = i32::from(addr.sa_family) == libc::AF_UNIX;
-        if local {
-            let low: libc::c_int = 1;
-            // SAFETY: SO_SNDLOWAT reads one int for the duration of the call.
-            if unsafe {
-                libc::setsockopt(
-                    file.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDLOWAT,
-                    (&raw const low).cast(),
-                    size_of_val(&low) as libc::socklen_t,
-                )
-            } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        let kqueue = || {
-            // SAFETY: kqueue takes no arguments and returns a new descriptor on success.
-            let fd = unsafe { libc::kqueue() };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: take sole ownership of the descriptor just created.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-        };
-        Ok(Self {
-            file,
-            queue: Mutex::new(kqueue()?),
-            waiter: kqueue()?,
-            local,
-        })
-    }
-
-    fn lock_queue(&self) -> std::sync::MutexGuard<'_, std::os::fd::OwnedFd> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // Serialize the empty-queue check and second kevent with all local writes.
-    // A reader can drain the queue between observations, restoring writability.
-    fn write_capacity(&self, queue: &std::os::fd::OwnedFd) -> io::Result<usize> {
-        let room = self.write_event(queue, 0)?;
-        #[cfg(target_os = "macos")]
-        if room == 0 && self.local && self.send_buffer_empty() {
-            let room = self.write_event(queue, 0)?;
-            if room == 0 {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            return Ok(room);
-        }
-        Ok(room)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn send_buffer_empty(&self) -> bool {
-        use std::os::fd::AsRawFd;
-
-        let fd = self.file.as_raw_fd();
-        // A zero-byte send succeeds even on SHUT_RD, but refreshes the sender's
-        // accounting after the peer discarded unread data. SO_NWRITE stays zero
-        // even for a full Unix stream because the bytes live on the peer.
-        // SAFETY: this is a stream socket and send reads no bytes.
-        if unsafe {
-            libc::send(
-                fd,
-                b"".as_ptr().cast(),
-                0,
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
-        } < 0
-        {
-            return false;
-        }
-
-        // macOS sys/proc_info.h: socket_fdinfo.psi.soi_snd.sbi_hiwat is the
-        // remaining byte allowance. SO_SNDBUF includes the bytes still queued.
-        // libc exposes proc_pidfdinfo but not this structure. Only accept the
-        // known ABI and treat unavailable accounting as backpressure.
-        const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
-        const SOCKET_FDINFO_SIZE: usize = 792;
-        const SND_HIWAT: usize = 236;
-        let mut info = [0i32; SOCKET_FDINFO_SIZE / 4];
-        // SAFETY: info is a writable buffer of exactly the supplied byte size.
-        let n = unsafe {
-            libc::proc_pidfdinfo(
-                libc::getpid(),
-                fd,
-                PROC_PIDFDSOCKETINFO,
-                info.as_mut_ptr().cast(),
-                SOCKET_FDINFO_SIZE as libc::c_int,
-            )
-        };
-        n == SOCKET_FDINFO_SIZE as libc::c_int
-            && socket_int(&self.file, libc::SO_SNDBUF)
-                .is_ok_and(|total| total > 0 && info[SND_HIWAT / 4] == total)
-    }
-
-    /// Report the room for a write, waiting up to `wait_ms` for some. Zero means none yet.
-    fn write_event(
-        &self,
-        queue: &std::os::fd::OwnedFd,
-        wait_ms: libc::c_long,
-    ) -> io::Result<usize> {
-        use std::os::fd::AsRawFd;
-
-        let change = libc::kevent {
-            ident: self.file.as_raw_fd() as usize,
-            filter: libc::EVFILT_WRITE,
-            flags: libc::EV_ADD,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        let timeout = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: wait_ms * 1_000_000,
-        };
-        loop {
-            let mut event = change;
-            // SAFETY: both event buffers and the timeout live through kevent.
-            let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Ok(0);
-            }
-            if event.flags & (libc::EV_EOF | libc::EV_ERROR) != 0 {
-                return Err(io::ErrorKind::BrokenPipe.into());
-            }
-            return Ok(event.data.max(0) as usize);
-        }
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-impl Write for &DarwinStream {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if !self.local || bytes.is_empty() {
-            return (&self.file).write(bytes);
-        }
-        loop {
-            let queue = self.lock_queue();
-            let room = self.write_capacity(&queue)?;
-            if room != 0 {
-                return (&self.file).write(&bytes[..bytes.len().min(room)]);
-            }
-            drop(queue);
-            // A reader that makes room wakes this wait. A peer SHUT_RD never does,
-            // so the timeout returns to the full check above.
-            self.write_event(&self.waiter, 50)?;
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        (&self.file).flush()
-    }
 }
 
 #[derive(Default)]
@@ -1776,35 +1500,22 @@ impl InFlight {
     }
 
     #[cfg(unix)]
-    /// Poll once for input or a silent disconnect. Negative descriptors are ignored by poll.
-    fn poll_stdio(&self, stdin: std::os::fd::RawFd) -> InputStatus {
-        let mut fds = [
-            libc::pollfd {
-                fd: stdin,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                // A Darwin socket's read-side EOF would wake every poll during drain.
-                fd: if matches!(self.stdout, Some(StdoutMonitor::Poll))
-                    || (!cfg!(target_vendor = "apple") && self.stdout.is_some())
-                {
-                    libc::STDOUT_FILENO
-                } else {
-                    -1
-                },
-                events: libc::POLLERR | libc::POLLHUP,
-                revents: 0,
-            },
-        ];
-        if !self.poll(&mut fds, 50) {
-            return InputStatus::Waiting;
+    fn poll_stdio(&self, stdin: Option<&std::fs::File>) -> InputStatus {
+        match self.wait_for_input(stdin) {
+            Ok(status) => status,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    self.active().fail(HachiError::io("stdio", err));
+                }
+                InputStatus::Waiting
+            }
         }
-        if self
-            .stdout
-            .as_ref()
-            .is_some_and(|out| out.disconnected(fds[1].revents))
-        {
+    }
+
+    #[cfg(unix)]
+    fn wait_for_input(&self, stdin: Option<&std::fs::File>) -> io::Result<InputStatus> {
+        let events = stdio::poll_stdio(stdin, self.stdout.as_ref(), 50)?;
+        if events.output_disconnected {
             // At EOF let writes report their own errors. A client may already have
             // received the final newline while the worker is still in flush().
             let idle = {
@@ -1813,40 +1524,23 @@ impl InFlight {
             };
             // Only this thread starts tools, so none starts during the second poll.
             if idle {
-                if stdin < 0 {
-                    return InputStatus::Waiting;
-                }
+                let Some(input) = stdin else {
+                    return Ok(InputStatus::Waiting);
+                };
                 // A client that closes both ends can close stdout first. Give its
                 // stdin a moment to follow before treating stdout as lost.
-                if fds[0].revents == 0 && !self.poll(&mut fds[..1], 25) {
-                    return InputStatus::Waiting;
-                }
-                if fds[0].revents != 0 {
-                    return InputStatus::CheckEof;
+                if events.input_ready || stdio::poll_input(input, 25)? {
+                    return Ok(InputStatus::CheckEof);
                 }
             }
             self.active().broken_pipe();
-            return InputStatus::Waiting;
+            return Ok(InputStatus::Waiting);
         }
-        if fds[0].revents != 0 {
+        Ok(if events.input_ready {
             InputStatus::Ready
         } else {
             InputStatus::Waiting
-        }
-    }
-
-    #[cfg(unix)]
-    /// Poll `fds` once. A failed poll returns false, and is recorded unless a signal caused it.
-    fn poll(&self, fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> bool {
-        // SAFETY: fds is a slice of initialized entries for the duration of the call.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) } < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                self.active().fail(HachiError::io("stdio", err));
-            }
-            return false;
-        }
-        true
+        })
     }
 
     #[cfg(unix)]

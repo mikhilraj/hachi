@@ -11,13 +11,13 @@
 //!   and `--max-bytes 16777216` is always passed so Trakr never creates `.trakr/spills/`.
 
 use std::env;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use shared_platform_infrastructure::files::path_is_writable;
 
 use crate::error::HachiError;
 use crate::proc;
@@ -161,31 +161,6 @@ fn trakr_binary() -> String {
 
 fn trakr_timeout() -> Duration {
     proc::timeout_from_env(ENV_HACHI_TRAKR_TIMEOUT_SECS, DEFAULT_TRAKR_TIMEOUT_SECS)
-}
-
-/// Non-mutating writability check for `.trakr/` and `.trakr/index.db`.
-/// Never opens any file for writing and never creates any file.
-fn path_is_writable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if meta.permissions().readonly() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: cstr is a valid NUL-terminated path; access(2) performs a read-only permission check.
-        unsafe { libc::access(cstr.as_ptr(), libc::W_OK) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 enum TrakrCallError {

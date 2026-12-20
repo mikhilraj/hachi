@@ -3518,8 +3518,8 @@ mod tests {
         // are errors rather than answers.
         for source in [
             std::io::Error::other("the entry kept being changed while it was opened"),
-            std::io::Error::from_raw_os_error(libc::EIO),
-            std::io::Error::from_raw_os_error(libc::EMFILE),
+            shared_platform_infrastructure::test_support::device_io_error(),
+            shared_platform_infrastructure::test_support::open_file_limit_error(),
         ] {
             let shown = source.to_string();
             let err = unopened_override_applies(failed(source)).expect_err(&shown);
