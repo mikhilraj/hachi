@@ -1,3 +1,5 @@
+//! Bounded child processes, cancellation and signal-safe termination.
+
 use std::cell::RefCell;
 use std::env;
 use std::fs::File;
@@ -7,7 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::error::HachiError;
+use shared_kernel_domain::error::HachiError;
+
+mod sealed_script;
+#[cfg(unix)]
+mod sealed_script_registry;
+
+pub use sealed_script::SealedScriptCopy;
 
 thread_local! {
     // Android's thread_local expansion triggers this lint even with a const initializer.
@@ -16,18 +24,18 @@ thread_local! {
 }
 
 /// Install a request's flag for stack resolution and gate execution on this thread.
-pub(crate) struct CancelScope {
+pub struct CancelScope {
     prev: Option<Arc<AtomicBool>>,
 }
 
 impl CancelScope {
-    pub(crate) fn enter(flag: Arc<AtomicBool>) -> Self {
+    pub fn enter(flag: Arc<AtomicBool>) -> Self {
         Self {
             prev: CANCEL.replace(Some(flag)),
         }
     }
 
-    pub(crate) fn current() -> Option<Arc<AtomicBool>> {
+    pub fn current() -> Option<Arc<AtomicBool>> {
         CANCEL.with_borrow(Clone::clone)
     }
 }
@@ -38,7 +46,7 @@ impl Drop for CancelScope {
     }
 }
 
-pub(crate) fn check_cancelled() -> crate::error::Result<()> {
+pub fn check_cancelled() -> shared_kernel_domain::error::Result<()> {
     if CANCEL.with_borrow(|flag| cancel_requested(flag.as_deref())) {
         Err(HachiError::Cancelled)
     } else {
@@ -158,7 +166,7 @@ pub fn run_command_bounded(
 ///
 /// When `cancel` becomes set, the child is killed the same way as at the deadline (on Unix the
 /// whole process group, so descendants die with it) and the result has `cancelled` set.
-pub(crate) fn run_command_bounded_cancellable(
+pub fn run_command_bounded_cancellable(
     cmd: &mut Command,
     timeout: Duration,
     max_bytes: usize,
@@ -174,26 +182,26 @@ pub(crate) fn run_command_bounded_cancellable(
 }
 
 /// Keep cancellation distinct from a command failure, including before spawning a child.
-pub(crate) fn run_scoped_command(
+pub fn run_scoped_command(
     cmd: &mut Command,
     timeout: Duration,
     max_bytes: usize,
     on_error: impl FnOnce(io::Error) -> HachiError,
-) -> crate::error::Result<BoundedOutput> {
+) -> shared_kernel_domain::error::Result<BoundedOutput> {
     run_scoped_command_with_stdout(cmd, timeout, max_bytes, None, on_error)
 }
 
-pub(crate) type StdoutSink<'a> = &'a mut dyn FnMut(&[u8]) -> io::Result<()>;
+pub type StdoutSink<'a> = &'a mut dyn FnMut(&[u8]) -> io::Result<()>;
 
 /// A sink consumes stdout on the supervising thread in place of capture. It must
 /// not block. Stderr still drains concurrently with bounded capture.
-pub(crate) fn run_scoped_command_with_stdout(
+pub fn run_scoped_command_with_stdout(
     cmd: &mut Command,
     timeout: Duration,
     max_bytes: usize,
     sink: Option<StdoutSink<'_>>,
     on_error: impl FnOnce(io::Error) -> HachiError,
-) -> crate::error::Result<BoundedOutput> {
+) -> shared_kernel_domain::error::Result<BoundedOutput> {
     check_cancelled()?;
     pipe_command(cmd);
     let out = imp::run(
@@ -263,7 +271,7 @@ pub fn install_termination_handling() {
 /// (such as a path created but not yet registered for its cleanup). Once the handler has begun
 /// ending this process, `step` is not run and an `Interrupted` error is returned instead. Off
 /// Unix there is no such handling, and `step` just runs.
-pub(crate) fn hold_termination<R>(step: impl FnOnce() -> R) -> io::Result<R> {
+fn hold_termination<R>(step: impl FnOnce() -> R) -> io::Result<R> {
     #[cfg(unix)]
     {
         imp::termination::hold(step)
@@ -590,25 +598,26 @@ mod imp {
         }
     }
 
-    /// Ending this process while it supervises children.
-    ///
-    /// A supervised child leads its own process group, so a terminal's interrupt never reaches it
-    /// and nothing would stop it if this process died first. Once the executable has called
-    /// [`install`] (library calls never do), `SIGHUP`, `SIGINT` and `SIGTERM` kill every
-    /// supervised group, reap each direct child and then end this process with the same signal,
-    /// exactly as the default action would. A signal this process inherited as ignored (`nohup`,
-    /// a background job) stays ignored.
-    ///
-    /// Spawning, registration, cleanup and reaping are coordinated with the handler. A child is
-    /// registered before any termination signal can be handled ([`spawn_supervised`]), and the
-    /// forked child resets this process's handlers to their default action before it unblocks
-    /// the signals, so a signal pending during the spawn never runs the handler in the child.
-    /// Exactly one owner then signals and reaps each child: the handler, or the supervising call
-    /// through [`Registration::finish`], which unregisters the child, signals its group and reaps
-    /// it with the termination signals blocked on its thread while the handler waits, so the
-    /// handler never misses a running group, never signals a reaped, reusable process group ID,
-    /// and never ends this process while a child it no longer covers awaits reaping.
     pub(super) mod termination {
+        //! Ending this process while it supervises children.
+        //!
+        //! A supervised child leads its own process group, so a terminal's interrupt never reaches it
+        //! and nothing would stop it if this process died first. Once the executable has called
+        //! [`install`] (library calls never do), `SIGHUP`, `SIGINT` and `SIGTERM` kill every
+        //! supervised group, reap each direct child and then end this process with the same signal,
+        //! exactly as the default action would. A signal this process inherited as ignored (`nohup`,
+        //! a background job) stays ignored.
+        //!
+        //! Spawning, registration, cleanup and reaping are coordinated with the handler. A child is
+        //! registered before any termination signal can be handled ([`spawn_supervised`]), and the
+        //! forked child resets this process's handlers to their default action before it unblocks
+        //! the signals, so a signal pending during the spawn never runs the handler in the child.
+        //! Exactly one owner then signals and reaps each child: the handler, or the supervising call
+        //! through [`Registration::finish`], which unregisters the child, signals its group and reaps
+        //! it with the termination signals blocked on its thread while the handler waits, so the
+        //! handler never misses a running group, never signals a reaped, reusable process group ID,
+        //! and never ends this process while a child it no longer covers awaits reaping.
+
         use std::io;
         use std::os::unix::process::CommandExt;
         use std::process::{Child, Command};
@@ -721,7 +730,7 @@ mod imp {
             }
             // SAFETY: every path was registered for this process and is a valid C string.
             unsafe {
-                crate::gates::unlink_sealed_gate_scripts_for_termination();
+                super::super::sealed_script_registry::unlink_all();
             }
             // SAFETY: plain-old-data structs and valid pointers; restores the default actions,
             // then unblocks `signal` on this thread alone and re-raises it, which ends the

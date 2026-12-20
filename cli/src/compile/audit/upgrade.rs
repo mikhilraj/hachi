@@ -135,7 +135,7 @@ impl Tree {
             last = Some(result);
         }
         if last.is_none()
-            && crate::commands::is_release_tag(input)
+            && shared_stack_domain::release::is_release_tag(input)
             && let Some((stack, lease)) =
                 crate::cache::cached_tag(ctx.resolved.repo_url.as_deref(), input)?
         {

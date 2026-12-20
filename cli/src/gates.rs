@@ -1,20 +1,16 @@
-use std::env;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::cache::{is_offline, remove_read_only_tree};
-use crate::dir::Dir;
+use crate::cache::is_offline;
 use crate::error::{HachiError, Result};
-use crate::pin::{self, ResolutionMode, ResolvedStack};
+use crate::pin::{ResolutionMode, ResolvedStack};
 use crate::proc::{
     CancelScope, DEFAULT_TIMEOUT_SECS, ENV_GATE_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS,
-    MAX_OUTPUT_BYTES, check_cancelled, clear_git_repo_env, hold_termination, run_scoped_command,
+    MAX_OUTPUT_BYTES, SealedScriptCopy, check_cancelled, clear_git_repo_env, run_scoped_command,
     timeout_from_env,
 };
 use crate::python::discover_python_cancellable;
@@ -25,264 +21,24 @@ pub const ENV_STACK_ROOT: &str = "HACHI_STACK_ROOT";
 /// Largest gate script (2 MiB) that is read, checked and run.
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Live sealed gate script copies registered for async-signal-safe removal on termination.
-///
-/// Every sealed script owns one pair of slots, which `register` claims and returns and only its
-/// owner withdraws, so registrations made and withdrawn on other threads at the same time never
-/// touch it. Registering and withdrawing happen with the termination signals held off (see
-/// `hold_termination`), and the termination handler waits for those before it calls
-/// `unlink_all`, so it never meets a pair half registered or half withdrawn.
-#[cfg(unix)]
-mod sealed_script_registry {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-    use std::ptr;
-    use std::sync::atomic::{AtomicPtr, Ordering};
-
-    /// How many sealed scripts can be registered at once: as many as the children the termination
-    /// handling supervises at once (`SLOTS` in `proc`), since every gate run seals one script and
-    /// runs one child.
-    const MAX_SEALED_SCRIPTS: usize = 64;
-
-    static REGISTRY: Registry = Registry::new();
-
-    /// Paired slots: index `i` of `dirs` and of `scripts` hold one sealed script's private
-    /// directory and its copy, as pointers from [`CString::into_raw`]; a null pointer marks a
-    /// free slot. A pair is claimed by taking its directory slot, and withdrawn by freeing its
-    /// copy slot first, so a free directory slot always has a free copy slot beside it. A path
-    /// leaves its slot only by an atomic swap, and only the one that swapped it out uses or frees
-    /// it.
-    struct Registry {
-        dirs: [AtomicPtr<libc::c_char>; MAX_SEALED_SCRIPTS],
-        scripts: [AtomicPtr<libc::c_char>; MAX_SEALED_SCRIPTS],
-    }
-
-    impl Registry {
-        const fn new() -> Self {
-            Self {
-                dirs: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SEALED_SCRIPTS],
-                scripts: [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SEALED_SCRIPTS],
-            }
-        }
-
-        /// Claim a free pair for the directory `dir` and the copy `script` in it, and return its
-        /// index; `None`, with nothing registered, when every pair is taken (or a path holds a
-        /// NUL byte).
-        fn register(&self, dir: &Path, script: &Path) -> Option<usize> {
-            let dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
-            let script = CString::new(script.as_os_str().as_bytes()).ok()?;
-            let dir = dir.into_raw();
-            let slot = self.dirs.iter().position(|slot| {
-                slot.compare_exchange(ptr::null_mut(), dir, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-            });
-            match slot {
-                // Free, since the directory slot was (see `Registry`), and now this pair's alone.
-                Some(slot) => self.scripts[slot].store(script.into_raw(), Ordering::SeqCst),
-                // SAFETY: `dir` came from `into_raw` above and was stored in no slot.
-                None => drop(unsafe { CString::from_raw(dir) }),
-            }
-            slot
-        }
-
-        /// Withdraw the pair `slot` that [`Registry::register`] returned, touching no other pair:
-        /// the copy's slot is freed first, then the directory's, which frees the pair.
-        fn unregister(&self, slot: usize) {
-            for half in [&self.scripts[slot], &self.dirs[slot]] {
-                let path = half.swap(ptr::null_mut(), Ordering::SeqCst);
-                if !path.is_null() {
-                    // SAFETY: `path` came from `CString::into_raw`, and the swap took it out of
-                    // its slot, so nothing else uses or frees it.
-                    drop(unsafe { CString::from_raw(path) });
-                }
-            }
-        }
-
-        /// Unlink every registered copy, then remove its directory, emptied by that. See
-        /// [`unlink_all`].
-        fn unlink_all(&self) {
-            for (script, dir) in self.scripts.iter().zip(&self.dirs) {
-                let script = script.swap(ptr::null_mut(), Ordering::SeqCst);
-                if !script.is_null() {
-                    // SAFETY: `script` is a NUL-terminated path the swap took out of its slot;
-                    // it is never freed here, since allocator calls are not async-signal-safe.
-                    let _ = unsafe { libc::unlink(script) };
-                }
-                let dir = dir.swap(ptr::null_mut(), Ordering::SeqCst);
-                if !dir.is_null() {
-                    // SAFETY: as for `script`.
-                    let _ = unsafe { libc::rmdir(dir) };
-                }
-            }
-        }
-    }
-
-    /// Register the sealed directory `dir` and the script copy `script` inside it for removal by
-    /// [`unlink_all`], and return the pair that holds them for [`unregister`]. Neither path
-    /// needs to exist yet. `None` when every pair is taken: that copy is then not removed on
-    /// termination, as a child past the supervised ones is not covered.
-    pub(super) fn register(dir: &Path, script: &Path) -> Option<usize> {
-        REGISTRY.register(dir, script)
-    }
-
-    /// Withdraw the pair `slot` that [`register`] returned, and no other.
-    pub(super) fn unregister(slot: Option<usize>) {
-        if let Some(slot) = slot {
-            REGISTRY.unregister(slot);
-        }
-    }
-
-    /// Unlink every registered script copy, then remove its directory, emptied by that, as this
-    /// process ends on a termination signal. Async-signal-safe: atomic swaps, `unlink` and
-    /// `rmdir` only, without allocating or freeing memory (the paths are left allocated). A path
-    /// that does not exist (not created yet, or already removed) only makes its call fail with
-    /// `ENOENT`, which is ignored like every other failure.
-    pub(crate) unsafe fn unlink_all() {
-        REGISTRY.unlink_all();
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use std::collections::BTreeSet;
-        use std::ffi::{CStr, OsStr};
-        use std::fs;
-        use std::path::PathBuf;
-        use std::sync::Barrier;
-
-        use super::*;
-
-        /// The directory and the copy the pair `slot` holds.
-        fn held(registry: &Registry, slot: usize) -> (Option<PathBuf>, Option<PathBuf>) {
-            let read = |half: &AtomicPtr<libc::c_char>| {
-                let path = half.load(Ordering::SeqCst);
-                // SAFETY: a stored path is a valid C string that only the pair's owner (the
-                // caller) frees.
-                let bytes = (!path.is_null()).then(|| unsafe { CStr::from_ptr(path) }.to_bytes());
-                bytes.map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)))
-            };
-            (read(&registry.dirs[slot]), read(&registry.scripts[slot]))
-        }
-
-        fn all_free(registry: &Registry) -> bool {
-            registry
-                .dirs
-                .iter()
-                .chain(&registry.scripts)
-                .all(|half| half.load(Ordering::SeqCst).is_null())
-        }
-
-        #[test]
-        fn concurrent_registrations_never_touch_each_others_pairs() {
-            const ROUNDS: usize = 300;
-            let registry = Registry::new();
-            // As many threads as pairs, each holding at most one, all contending for the first
-            // free pair: a pair disturbed, lost or leaked makes an assertion below fail, or
-            // leaves a thread with no free pair.
-            let start = Barrier::new(MAX_SEALED_SCRIPTS);
-            std::thread::scope(|scope| {
-                for thread in 0..MAX_SEALED_SCRIPTS {
-                    let (registry, start) = (&registry, &start);
-                    scope.spawn(move || {
-                        start.wait();
-                        for round in 0..ROUNDS {
-                            let dir = PathBuf::from(format!("/hachi-gate-{thread}-{round}"));
-                            let script = dir.join("check_config.py");
-                            let slot = registry.register(&dir, &script).expect("a free pair");
-                            std::thread::yield_now();
-                            assert_eq!(
-                                held(registry, slot),
-                                (Some(dir), Some(script)),
-                                "pair {slot} changed while its owner held it"
-                            );
-                            registry.unregister(slot);
-                        }
-                    });
-                }
-            });
-            assert!(all_free(&registry), "a withdrawn pair is still registered");
-        }
-
-        #[test]
-        fn every_pair_registered_at_once_is_removed_on_termination() {
-            let base =
-                std::env::temp_dir().join(format!("hachi-gate-registry-{}", std::process::id()));
-            fs::create_dir_all(&base).expect("mkdir");
-            let registry = Registry::new();
-            let pairs: Vec<(usize, PathBuf, PathBuf)> = std::thread::scope(|scope| {
-                let threads: Vec<_> = (0..MAX_SEALED_SCRIPTS)
-                    .map(|n| {
-                        let (registry, base) = (&registry, &base);
-                        scope.spawn(move || {
-                            let dir = base.join(format!("hachi-gate-{n}"));
-                            let script = dir.join("check_config.py");
-                            let slot = registry.register(&dir, &script).expect("a free pair");
-                            fs::create_dir(&dir).expect("mkdir");
-                            fs::write(&script, "print()\n").expect("write");
-                            (slot, dir, script)
-                        })
-                    })
-                    .collect();
-                threads
-                    .into_iter()
-                    .map(|thread| thread.join().expect("thread"))
-                    .collect()
-            });
-            let slots: BTreeSet<usize> = pairs.iter().map(|(slot, ..)| *slot).collect();
-            assert_eq!(slots.len(), MAX_SEALED_SCRIPTS, "two scripts share a pair");
-            for (slot, dir, script) in &pairs {
-                assert_eq!(
-                    held(&registry, *slot),
-                    (Some(dir.clone()), Some(script.clone()))
-                );
-            }
-            let extra = base.join("hachi-gate-extra");
-            assert_eq!(registry.register(&extra, &extra.join("x.py")), None);
-
-            // The paths it takes out are left allocated, as in the termination handler.
-            registry.unlink_all();
-            assert!(all_free(&registry));
-            for (_, dir, _) in &pairs {
-                assert!(
-                    fs::symlink_metadata(dir).is_err(),
-                    "{} outlived termination",
-                    dir.display()
-                );
-            }
-            fs::remove_dir(&base).expect("every sealed directory is gone");
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) use sealed_script_registry::unlink_all as unlink_sealed_gate_scripts_for_termination;
-
 /// A gate script's checked bytes, sealed for one run in a private temporary directory.
 ///
 /// The script is opened once, as a regular file reached through the resolved stack's directory
-/// handle (see [`Dir`]; a symlink is refused), and read in full. Exactly those bytes are written
-/// into a directory of this process's user alone (see [`pin::make_private`]) and run from
+/// handle (see [`crate::dir::Dir`]; a symlink is refused), and read in full. Exactly those bytes are written
+/// into a directory of this process's user alone (see [`SealedScriptCopy`]) and run from
 /// there: the stack's script is never opened again, so replacing it after the check (in a
 /// writable local checkout, say) changes neither the bytes that run nor the arguments chosen
 /// from them. The copy keeps the script's file name; its directory is removed on drop.
 struct SealedScript {
     /// The script in the stack, as diagnostics and the reported command name it.
     shown: PathBuf,
-    /// The private directory holding the copy.
-    dir: PathBuf,
-    /// The copy that runs.
-    path: PathBuf,
-    /// The registry pair that has the termination handler remove `dir` and `path`; `None` when
-    /// every pair was taken.
-    #[cfg(unix)]
-    slot: Option<usize>,
+    copy: SealedScriptCopy,
 }
 
 impl SealedScript {
     /// Seal the script `name` of the stack directory `folder`, returning it with its bytes.
     fn seal(resolved: &ResolvedStack, folder: &str, name: &str) -> Result<(Self, Vec<u8>)> {
         check_cancelled()?;
-        static SEQ: AtomicU64 = AtomicU64::new(0);
         let shown = resolved.stack_root.join(folder).join(name);
         let missing = || HachiError::NotFound(format!("missing {name} at {}", shown.display()));
         let parent = resolved.stack_dir.open_dir(folder)?.ok_or_else(missing)?;
@@ -305,83 +61,10 @@ impl SealedScript {
         }
 
         check_cancelled()?;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir_name = format!(
-            "hachi-gate-{}-{}-{nanos}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let temp = temp_root()?;
-        let dir = temp.path().join(&dir_name);
-        let path = dir.join(name);
-        // Both paths are registered for the termination handler before either exists, and every
-        // entry is created with the termination signals held off. A signal therefore never finds
-        // the directory or the copy on disk without its registration, nor a registered path
-        // that belongs to anyone else: an entry already at the name makes the creation fail, and
-        // both registrations are withdrawn before the signal is handled. Writing the bytes
-        // afterwards creates no entry, so it needs no holding off.
-        let (sealed, mut copy) = hold_termination(|| -> Result<(Self, File)> {
-            #[cfg(unix)]
-            let slot = sealed_script_registry::register(&dir, &path);
-            let private = match temp.create_dir(&dir_name, true) {
-                Ok(private) => private,
-                Err(err) => {
-                    #[cfg(unix)]
-                    sealed_script_registry::unregister(slot);
-                    return Err(err);
-                }
-            };
-            // From here on, dropping `sealed` removes the directory and then withdraws both
-            // registrations.
-            let sealed = Self {
-                shown,
-                dir,
-                path,
-                #[cfg(unix)]
-                slot,
-            };
-            pin::make_private(&private)?;
-            let copy = private.create_file(name, true)?;
-            Ok((sealed, copy))
-        })
-        .map_err(|e| HachiError::io(temp.path(), e))??;
-        copy.write_all(&bytes)
-            .and_then(|()| copy.flush())
-            .and_then(|()| {
-                let mut permissions = copy.metadata()?.permissions();
-                permissions.set_readonly(true);
-                copy.set_permissions(permissions)
-            })
-            .map_err(|e| HachiError::io(&sealed.path, e))?;
+        let copy = SealedScriptCopy::create(name, &bytes)?;
         check_cancelled()?;
-        Ok((sealed, bytes))
+        Ok((Self { shown, copy }, bytes))
     }
-}
-
-impl Drop for SealedScript {
-    fn drop(&mut self) {
-        // Removed first and unregistered after, with the termination signals held off, so a
-        // signal never finds the directory on disk unregistered, nor a registered path that
-        // someone else may have created after the removal. If the handler has already begun
-        // ending this process, it removes both registered paths itself.
-        let _ = hold_termination(|| {
-            let _ = remove_read_only_tree(&self.dir);
-            #[cfg(unix)]
-            sealed_script_registry::unregister(self.slot);
-        });
-    }
-}
-
-/// The system's temporary directory, opened. On Unix it is resolved first, so a temporary
-/// directory reached through a symlink (`/tmp` on macOS) is opened where it really is.
-fn temp_root() -> Result<Dir> {
-    let temp = env::temp_dir();
-    #[cfg(unix)]
-    let temp = fs::canonicalize(&temp).map_err(|e| HachiError::io(&temp, e))?;
-    Dir::open(&temp)
 }
 
 /// Apply the environment every gate subprocess runs under.
@@ -433,7 +116,7 @@ pub fn run_check_config(
 
     let runner = discover_python_cancellable(CancelScope::current().as_deref())?;
     check_cancelled()?;
-    let mut cmd = runner.command_for_script(&script.path, offline);
+    let mut cmd = runner.command_for_script(script.copy.path(), offline);
     cmd.current_dir(&resolved.repo_root);
     isolate_gate_env(&mut cmd);
 
@@ -548,7 +231,7 @@ pub fn run_repo_script(
 
     check_cancelled()?;
     let mut cmd = Command::new("bash");
-    cmd.arg(&script.path)
+    cmd.arg(script.copy.path())
         .args(extra_args)
         .current_dir(&resolved.repo_root)
         .env(ENV_STACK_ROOT, &resolved.stack_root);
@@ -871,7 +554,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
-        let root = env::temp_dir().join(format!("hachi-gate-seal-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hachi-gate-seal-{}", std::process::id()));
         let stack = root.join("stack");
         let script = stack.join("scripts/check_config.py");
         fs::create_dir_all(script.parent().expect("parent")).expect("mkdir");
@@ -888,7 +571,7 @@ mod tests {
             cache_version_dir: None,
             cache_lease: None,
             app_dir: None,
-            stack_dir: Arc::new(Dir::open(&stack).expect("open the stack")),
+            stack_dir: Arc::new(crate::dir::Dir::open(&stack).expect("open the stack")),
         };
         {
             let _scope = CancelScope::enter(Arc::new(AtomicBool::new(true)));
@@ -905,14 +588,22 @@ mod tests {
             SealedScript::seal(&resolved, "scripts", "check_config.py").expect("seal");
         assert_eq!(bytes, checked);
         assert_eq!(sealed.shown, script);
-        assert_eq!(sealed.path.file_name(), script.file_name());
+        assert_eq!(sealed.copy.path().file_name(), script.file_name());
         // Replacing the stack's script after the check changes nothing that runs.
         fs::write(&script, b"print('swapped')\n").expect("swap");
-        assert_eq!(fs::read(&sealed.path).expect("read the copy"), checked);
+        assert_eq!(
+            fs::read(sealed.copy.path()).expect("read the copy"),
+            checked
+        );
         let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
-        assert_eq!(mode(&sealed.dir), 0o700, "the copy's directory is private");
-        assert_eq!(mode(&sealed.path) & 0o222, 0, "the copy is read-only");
-        let dir = sealed.dir.clone();
+        let dir = sealed
+            .copy
+            .path()
+            .parent()
+            .expect("copy directory")
+            .to_owned();
+        assert_eq!(mode(&dir), 0o700, "the copy's directory is private");
+        assert_eq!(mode(sealed.copy.path()) & 0o222, 0, "the copy is read-only");
         drop(sealed);
         assert!(
             fs::symlink_metadata(&dir).is_err(),

@@ -27,11 +27,11 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
-use crate::error::{HachiError, Result};
+use shared_kernel_domain::error::{HachiError, Result};
 
 /// What a directory entry is, observed without following a symlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EntryKind {
+pub enum EntryKind {
     File,
     Dir,
     /// A symlink, or on Windows any reparse point (a junction included).
@@ -47,19 +47,19 @@ pub(crate) enum EntryKind {
 /// a hash of the canonical path for a directory, matching [`Dir::is_same_dir`]'s fallback there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct EntryIdentity {
+pub struct EntryIdentity {
     volume: u64,
     index: u64,
 }
 
 impl EntryIdentity {
-    pub(crate) fn new(volume: u64, index: u64) -> Self {
+    pub fn new(volume: u64, index: u64) -> Self {
         Self { volume, index }
     }
 }
 
 /// The identity of the opened file `file` (see [`EntryIdentity`]).
-pub(crate) fn file_identity(file: &File) -> std::io::Result<EntryIdentity> {
+pub fn file_identity(file: &File) -> std::io::Result<EntryIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -79,7 +79,7 @@ pub(crate) fn file_identity(file: &File) -> std::io::Result<EntryIdentity> {
 
 /// An opened directory.
 #[derive(Debug)]
-pub(crate) struct Dir {
+pub struct Dir {
     /// Where the directory was when it was opened: for diagnostics (and, off Unix and Windows,
     /// for access).
     path: PathBuf,
@@ -94,42 +94,42 @@ impl Dir {
     ///
     /// The parent is resolved by path, so a symlink above the last component (such as macOS's
     /// `/tmp`) is followed; the directory itself is opened without following a symlink.
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path) -> Result<Self> {
         imp::open(path)
     }
 
     /// The path the directory was opened at (for diagnostics).
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Another handle of the same opened directory.
-    pub(crate) fn try_clone(&self) -> Result<Self> {
+    pub fn try_clone(&self) -> Result<Self> {
         imp::try_clone(self)
     }
 
     /// What the entry `name` is, without following a symlink; `Ok(None)` when it does not exist.
-    pub(crate) fn kind(&self, name: &str) -> Result<Option<EntryKind>> {
+    pub fn kind(&self, name: &str) -> Result<Option<EntryKind>> {
         check_component(name, &self.path)?;
         imp::kind(self, name)
     }
 
     /// Read the target stored in a symlink without resolving it.
-    pub(crate) fn read_link(&self, name: &str) -> Result<OsString> {
+    pub fn read_link(&self, name: &str) -> Result<OsString> {
         check_component(name, &self.path)?;
         imp::read_link(self, name)
     }
 
     /// The subdirectory `name`; `Ok(None)` when nothing, or something other than a directory, is
     /// there. A symlink is refused.
-    pub(crate) fn open_dir(&self, name: &str) -> Result<Option<Self>> {
+    pub fn open_dir(&self, name: &str) -> Result<Option<Self>> {
         check_component(name, &self.path)?;
         imp::open_dir(self, name)
     }
 
     /// The regular file `name` with its length; `Ok(None)` when nothing, or something other than
     /// a regular file, is there. A symlink is refused.
-    pub(crate) fn open_file(&self, name: &str) -> Result<Option<(File, u64)>> {
+    pub fn open_file(&self, name: &str) -> Result<Option<(File, u64)>> {
         check_component(name, &self.path)?;
         imp::open_file(self, name)
     }
@@ -138,7 +138,7 @@ impl Dir {
     /// without opening it, so whether it may be read does not matter; `Ok(false)` when nothing,
     /// or something other than a regular file, is there. A symlink is refused, as by
     /// [`Dir::open_file`].
-    pub(crate) fn is_file(&self, name: &str) -> Result<bool> {
+    pub fn is_file(&self, name: &str) -> Result<bool> {
         match self.kind(name)? {
             Some(EntryKind::File) => Ok(true),
             Some(EntryKind::Symlink) => Err(symlink_refused(&self.path.join(name))),
@@ -149,15 +149,12 @@ impl Dir {
     /// Hand the name of every entry (without `.` and `..`) to `visit` as soon as it is read, in no
     /// particular order. An error from `visit` ends the listing at once and is returned, so a
     /// caller that charges every name against a limit never holds more than that limit.
-    pub(crate) fn for_each_entry(
-        &self,
-        visit: &mut dyn FnMut(OsString) -> Result<()>,
-    ) -> Result<()> {
+    pub fn for_each_entry(&self, visit: &mut dyn FnMut(OsString) -> Result<()>) -> Result<()> {
         imp::for_each_entry(self, visit)
     }
 
     /// The names of the directory's entries (without `.` and `..`), in no particular order.
-    pub(crate) fn entry_names(&self) -> Result<Vec<OsString>> {
+    pub fn entry_names(&self) -> Result<Vec<OsString>> {
         let mut names = Vec::new();
         self.for_each_entry(&mut |name| {
             names.push(name);
@@ -168,7 +165,7 @@ impl Dir {
 
     /// The directory reached from this one through `components`, one at a time; `Ok(None)` when
     /// one of them is missing or not a directory. A symlink on the way is refused.
-    pub(crate) fn walk(&self, components: &[&str]) -> Result<Option<Self>> {
+    pub fn walk(&self, components: &[&str]) -> Result<Option<Self>> {
         let mut current = self.try_clone()?;
         for component in components {
             match current.open_dir(component)? {
@@ -182,7 +179,7 @@ impl Dir {
     /// Whether anyone may write to the directory itself (see [`is_writable`]); on Windows its
     /// DACL counts too, because the read-only attribute of a directory keeps nobody from adding,
     /// replacing or removing its entries.
-    pub(crate) fn is_writable(&self) -> Result<bool> {
+    pub fn is_writable(&self) -> Result<bool> {
         imp::dir_is_writable(self)
     }
 
@@ -194,7 +191,7 @@ impl Dir {
     /// removed. On Windows its read-only attribute is set and its DACL is replaced by a protected
     /// copy whose entries allow nothing but reading and traversing, so each principal keeps the
     /// read access it had.
-    pub(crate) fn make_read_only(&self) -> Result<bool> {
+    pub fn make_read_only(&self) -> Result<bool> {
         imp::make_read_only(self)
     }
 
@@ -206,7 +203,7 @@ impl Dir {
     /// unchanged, whatever its permissions: every name shares them (on Windows the read-only
     /// attribute), so changing them would change files elsewhere, and leaving them would let the
     /// other names write it.
-    pub(crate) fn make_file_read_only(&self, name: &str) -> Result<bool> {
+    pub fn make_file_read_only(&self, name: &str) -> Result<bool> {
         check_component(name, &self.path)?;
         imp::make_file_read_only(self, name)
     }
@@ -214,7 +211,7 @@ impl Dir {
     /// Let the owner add and remove entries of the directory itself again: on Unix the owner's
     /// write and search permission bits are set; on Windows its DACL becomes a protected one that
     /// grants this process's user full access, and its read-only attribute is cleared.
-    pub(crate) fn make_writable(&self) -> Result<()> {
+    pub fn make_writable(&self) -> Result<()> {
         imp::make_writable(self)
     }
 
@@ -222,7 +219,7 @@ impl Dir {
     /// following a symlink, unless the file has other names (hard links): they would all change
     /// with it. Unix needs no such step, because removing a file depends on its directory alone.
     #[cfg(not(unix))]
-    pub(crate) fn make_file_writable(&self, name: &str) -> Result<()> {
+    pub fn make_file_writable(&self, name: &str) -> Result<()> {
         check_component(name, &self.path)?;
         imp::make_file_writable(self, name)
     }
@@ -232,7 +229,7 @@ impl Dir {
     /// A `private` directory is its owner's alone from its creation: mode `0700` on Unix (an ACL
     /// it inherits is the caller's to remove), and on Windows a protected DACL that grants this
     /// process's user, and nobody else, full access, inherited by everything created inside.
-    pub(crate) fn create_dir(&self, name: &str, private: bool) -> Result<Self> {
+    pub fn create_dir(&self, name: &str, private: bool) -> Result<Self> {
         check_component(name, &self.path)?;
         imp::create_dir(self, name, private)
     }
@@ -241,7 +238,7 @@ impl Dir {
     ///
     /// A `private` file is created owner-only on Unix (mode `0600`) and, on Windows, with the
     /// access needed to give it another file's owner, group and DACL.
-    pub(crate) fn create_file(&self, name: &str, private: bool) -> Result<File> {
+    pub fn create_file(&self, name: &str, private: bool) -> Result<File> {
         check_component(name, &self.path)?;
         imp::create_file(self, name, private)
     }
@@ -249,14 +246,14 @@ impl Dir {
     /// [`Dir::create_file`] with the permission bits `mode` (less the process's umask): for the
     /// cache export, which gives each file the mode its blob was committed with.
     #[cfg(unix)]
-    pub(crate) fn create_file_with_mode(&self, name: &str, mode: u32) -> Result<File> {
+    pub fn create_file_with_mode(&self, name: &str, mode: u32) -> Result<File> {
         check_component(name, &self.path)?;
         imp::create_file_with_mode(self, name, mode)
     }
 
     /// Give a file a second name in this directory without following a symlink
     /// or replacing any existing entry at the new name.
-    pub(crate) fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+    pub fn hard_link(&self, from: &str, to: &str) -> Result<()> {
         check_component(from, &self.path)?;
         check_component(to, &self.path)?;
         imp::hard_link(self, from, to)
@@ -264,7 +261,7 @@ impl Dir {
 
     /// Rename the entry `from` of this directory to `to` in `to_dir`, replacing a file there in
     /// one atomic step.
-    pub(crate) fn rename(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+    pub fn rename(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         check_component(from, &self.path)?;
         check_component(to, &to_dir.path)?;
         imp::rename(self, from, to_dir, to)
@@ -283,21 +280,21 @@ impl Dir {
     /// no atomic no-replace rename (exFAT on macOS, for example), and on platforms other than
     /// Unix and Windows, nothing is renamed and the error is of kind `Unsupported`, so the
     /// caller fails safely without unlinking or replacing anything (see
-    /// [`crate::pin::create_new_in`], which then creates the file exclusively in place).
-    pub(crate) fn rename_new(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+    /// [`crate::publication::create_new_in`], which then creates the file exclusively in place).
+    pub fn rename_new(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         check_component(from, &self.path)?;
         check_component(to, &to_dir.path)?;
         imp::rename_new(self, from, to_dir, to)
     }
 
     /// Remove the file (or symlink) `name`.
-    pub(crate) fn remove_file(&self, name: &str) -> Result<()> {
+    pub fn remove_file(&self, name: &str) -> Result<()> {
         check_component(name, &self.path)?;
         imp::remove_file(self, name)
     }
 
     /// Remove the empty subdirectory `name`.
-    pub(crate) fn remove_dir(&self, name: &str) -> Result<()> {
+    pub fn remove_dir(&self, name: &str) -> Result<()> {
         check_component(name, &self.path)?;
         imp::remove_dir(self, name)
     }
@@ -311,8 +308,8 @@ impl Dir {
     /// On Unix this is [`remove_tree`] below this directory's descriptor: no file or symlink has
     /// its permissions changed. Elsewhere every directory is made writable for this user before
     /// it is emptied (see [`Dir::make_writable`]) and every file loses its read-only attribute
-    /// before it is removed, unless it has other names (see [`Dir::make_file_writable`]).
-    pub(crate) fn remove_tree(&self, name: &str) -> Result<()> {
+    /// before it is removed, unless it has other names (see `Dir::make_file_writable`).
+    pub fn remove_tree(&self, name: &str) -> Result<()> {
         check_component(name, &self.path)?;
         #[cfg(unix)]
         {
@@ -328,14 +325,14 @@ impl Dir {
     /// system (device and inode on Unix, volume and file index on Windows), however its path was
     /// renamed or replaced since either handle was opened. A platform that keeps no directory
     /// handle can only compare the canonical paths the two were opened at.
-    pub(crate) fn is_same_dir(&self, other: &Dir) -> Result<bool> {
+    pub fn is_same_dir(&self, other: &Dir) -> Result<bool> {
         imp::is_same_dir(self, other)
     }
 
     /// This directory's identity (see [`EntryIdentity`]), read from its held handle where it
     /// has one, so a caller can record it and later check a reopened directory against it
     /// without holding this handle open meanwhile.
-    pub(crate) fn identity(&self) -> Result<EntryIdentity> {
+    pub fn identity(&self) -> Result<EntryIdentity> {
         imp::identity(self)
     }
 
@@ -343,7 +340,7 @@ impl Dir {
     /// without opening it for reading, so whether it may be read does not matter; `Ok(None)`
     /// when nothing, or something other than a regular file, is there. A symlink is refused,
     /// as by [`Dir::open_file`].
-    pub(crate) fn file_identity(&self, name: &str) -> Result<Option<EntryIdentity>> {
+    pub fn file_identity(&self, name: &str) -> Result<Option<EntryIdentity>> {
         check_component(name, &self.path)?;
         imp::file_identity_at(self, name)
     }
@@ -351,14 +348,14 @@ impl Dir {
     /// An exclusive advisory lock on the directory itself, held until the returned file is
     /// dropped (or the process ends).
     #[cfg(unix)]
-    pub(crate) fn lock_exclusive(&self) -> Result<File> {
+    pub fn lock_exclusive(&self) -> Result<File> {
         let file = imp::lock_handle(self)?;
         file.lock().map_err(|e| HachiError::io(&self.path, e))?;
         Ok(file)
     }
 
     #[cfg(unix)]
-    pub(crate) fn lock_exclusive_while(&self, wait: impl Fn() -> Result<()>) -> Result<File> {
+    pub fn lock_exclusive_while(&self, wait: impl Fn() -> Result<()>) -> Result<File> {
         let file = imp::lock_handle(self)?;
         loop {
             match file.try_lock() {
@@ -371,7 +368,7 @@ impl Dir {
 
     /// The directory's descriptor.
     #[cfg(unix)]
-    pub(crate) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+    pub fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         use std::os::fd::AsFd;
         self.fd.as_fd()
     }
@@ -385,7 +382,7 @@ impl Dir {
 /// drive or volume prefix, as in `C:b`, or as an alternate data stream, as in
 /// `file.toml:stream`), NUL, and anything else this platform's path parser does not keep as one
 /// normal component spelled exactly as given.
-pub(crate) fn component_problem(name: &str) -> Option<&'static str> {
+pub fn component_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() || name == "." || name == ".." {
         return Some("empty, '.' or '..'");
     }
@@ -408,7 +405,7 @@ pub(crate) fn component_problem(name: &str) -> Option<&'static str> {
 }
 
 /// Refuse anything but one ordinary path component (see [`component_problem`]).
-fn check_component(name: &str, within: &Path) -> Result<()> {
+pub(crate) fn check_component(name: &str, within: &Path) -> Result<()> {
     match component_problem(name) {
         None => Ok(()),
         Some(problem) => Err(HachiError::PathEscape(format!(
@@ -451,7 +448,7 @@ fn other_names_refused(path: &Path, links: u64) -> HachiError {
 }
 
 /// How many names (hard links) the opened file has; `1` where the platform cannot tell.
-pub(crate) fn link_count(file: &File) -> std::io::Result<u64> {
+pub fn link_count(file: &File) -> std::io::Result<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -471,7 +468,7 @@ pub(crate) fn link_count(file: &File) -> std::io::Result<u64> {
 /// Whether anyone may write to the opened file: on Unix a write permission bit, or on macOS an
 /// ACL entry that allows a write (one that grants a write whatever the permission bits say);
 /// elsewhere no read-only attribute.
-pub(crate) fn is_writable(file: &File) -> std::io::Result<bool> {
+pub fn is_writable(file: &File) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -493,7 +490,7 @@ pub(crate) fn is_writable(file: &File) -> std::io::Result<bool> {
 /// (including multi-hard-link files) via `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` without
 /// modifying any other link. A symlink (or Windows junction) at or inside `path` is removed itself
 /// without following its target, and a missing `path` or missing parent is not an error.
-pub(crate) fn remove_tree(path: &Path) -> Result<()> {
+pub fn remove_tree(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         imp::remove_tree(path)
@@ -590,7 +587,7 @@ mod imp {
     use std::path::Path;
 
     use super::{Dir, EntryKind, cannot_rename_new, symlink_refused};
-    use crate::error::{HachiError, Result};
+    use shared_kernel_domain::error::{HachiError, Result};
 
     fn c_string(bytes: &[u8]) -> io::Result<CString> {
         CString::new(bytes)
@@ -1513,7 +1510,7 @@ mod imp {
         Dir, EntryKind, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, next_read_only_attributes,
         symlink_refused,
     };
-    use crate::error::{HachiError, Result};
+    use shared_kernel_domain::error::{HachiError, Result};
 
     type Handle = *mut c_void;
 
@@ -2831,7 +2828,7 @@ mod imp {
     use std::path::Path;
 
     use super::{Dir, EntryKind, symlink_refused};
-    use crate::error::{HachiError, Result};
+    use shared_kernel_domain::error::{HachiError, Result};
 
     fn kind_of_path(path: &Path) -> Result<Option<EntryKind>> {
         match fs::symlink_metadata(path) {
@@ -3521,7 +3518,7 @@ mod tests {
             .expect_err("an unwritable destination");
         // The exclusive create is refused there with `PermissionDenied`, leaving nothing
         // behind.
-        let err = crate::pin::create_new_in(&to_dir, "published", &mut &b"mine"[..])
+        let err = crate::publication::create_new_in(&to_dir, "published", &mut &b"mine"[..])
             .expect_err("an unwritable directory");
         assert!(
             matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied),

@@ -320,7 +320,7 @@ const EXPANSIONS: [(char, &str); 104] = [
 ];
 
 /// Append the full case folding of `c` to `out`.
-pub(crate) fn fold_char_into(c: char, out: &mut String) {
+fn fold_char_into(c: char, out: &mut String) {
     if let Ok(found) = EXPANSIONS.binary_search_by_key(&c, |&(from, _)| from) {
         out.push_str(EXPANSIONS[found].1);
         return;
@@ -340,7 +340,7 @@ pub(crate) fn fold_char_into(c: char, out: &mut String) {
 
 /// The full case folding of `text`: two strings that differ only in letter case, in any script,
 /// fold to the same string (`Straße`, `STRASSE` and `straẞe` all fold to `strasse`).
-pub(crate) fn case_fold(text: &str) -> String {
+pub fn case_fold(text: &str) -> String {
     let mut folded = String::with_capacity(text.len());
     for c in text.chars() {
         fold_char_into(c, &mut folded);
@@ -350,7 +350,7 @@ pub(crate) fn case_fold(text: &str) -> String {
 
 /// Canonical caseless matching identifies possible aliases. Only a directory
 /// lookup can establish that two spellings actually name the same entry.
-pub(crate) fn name_key(name: &str) -> String {
+pub fn name_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     if name.is_ascii() {
         return name.to_ascii_lowercase();
