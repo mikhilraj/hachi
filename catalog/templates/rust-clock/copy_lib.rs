@@ -5,8 +5,8 @@
 //! Stakeholders:
 //! Created_on: 20th-Dec-2026
 //! Created_by: Rusty
-//! Updated_on: N/A
-//! Updated_by: N/A
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
 //! Reviewed_by: Tyler (Senior Domain Architect)
 //! Review_date: N/A
 //! Domain_expert: Sonny (Product Owner)
@@ -15,13 +15,24 @@
 /*
 Purpose: Declares the adapters submodule grouping the verified copied wall-clock provider
 primitives and concrete SystemClock and FixedClock adapters implementing this workspace's
-domain clock port strictly inside the shared infrastructure boundary with zero external dependencies.
+domain clock port strictly inside the shared infrastructure boundary with zero external
+package dependencies. Isolating operating-system std::time::SystemTime calls and atomic
+test-clock counters inside this adapters module guarantees pure domain and application
+crates across backend, SDK, and runtime targets never couple directly to host wall clocks.
+
+Actors:
+- Composition Root: instantiates SystemClock for production runtime dependency wiring.
+- Test Harness: instantiates FixedClock to drive deterministic UTC time in unit and integration tests.
+- Application Services: observe UTC timestamps solely through the workspace's Clock or ClockPort trait.
+
+Message Types:
+Synchronous Rust trait call boundary returning Timestamp values directly; no asynchronous actor message envelopes are defined or dispatched by this clock infrastructure crate.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)

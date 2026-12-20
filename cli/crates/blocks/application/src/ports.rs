@@ -50,12 +50,23 @@ pub struct WorkspacePackageFields {
     pub has_license: bool,
 }
 
+/// Observed `[package]` metadata and workspace inheritance flags on one workspace member crate.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CratePackageObserved {
+    pub name: Option<String>,
+    pub version_workspace: bool,
+    pub edition_workspace: bool,
+    pub rust_version_workspace: bool,
+    pub license_workspace: bool,
+}
+
 /// Observed live Cargo & owner wiring for one installed block (used by `verify` and install).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
     pub workspace_members: Vec<String>,
     pub workspace_package: WorkspacePackageFields,
     pub workspace_dep_keys: BTreeMap<String, WorkspaceDepObserved>,
+    pub crate_packages: BTreeMap<String, CratePackageObserved>,
     pub crate_dep_edges: BTreeMap<String, Vec<CrateDepObserved>>,
     pub owner_entries: BTreeMap<String, OwnerEntryObserved>,
 }

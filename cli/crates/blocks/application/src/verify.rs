@@ -1,8 +1,13 @@
 //! Verify locked files, catalog provenance, AND exact live Cargo/crate/owner dependency wiring.
+//!
+//! Never trusts `.hachi/blocks.lock.toml` completeness or self-reported identity: independently
+//! derives expected manifest identity, pins, workspace members, local/kernel/external Cargo
+//! edges, managed `dependency-owners.toml` ownership, and exact managed file inventory from the
+//! authoritative catalog manifest.
 
 use crate::install::verify_block_integrity;
-use crate::ports::{CatalogStore, DigestPort, WorkspaceStore};
-use blocks_domain::model::InstallMode;
+use crate::ports::{CatalogStore, DigestPort, WorkspaceStore, WorkspaceWiringSnapshot};
+use blocks_domain::model::{BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock};
 use shared_kernel_domain::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,336 +93,146 @@ pub fn verify_workspace_with_options(
     let mut ok = true;
 
     for locked in lock.blocks.values() {
-        // 1. Catalog source & digest verification.
+        let mut wiring_issues = Vec::new();
+
+        // 1. Load authoritative catalog manifest & verify bundle integrity + lock identity parity.
         let require_dist = require_cached_distribution
             && (locked.mode == InstallMode::Copy || !locked.used_kernel_port);
         let loaded_manifest = catalog.load_manifest(&locked.id);
-        let manifest_ref_pkg = loaded_manifest
-            .as_ref()
-            .ok()
-            .and_then(|m| m.reference.as_ref().map(|r| r.package_name.clone()));
 
-        let (catalog_integrity_ok, catalog_note) = match loaded_manifest {
+        let (catalog_integrity_ok, catalog_note, manifest_opt) = match loaded_manifest {
             Ok(manifest) => {
                 match verify_block_integrity(catalog, digest, &manifest, require_dist) {
-                    Ok(())
-                        if manifest.provenance.distribution_tree_sha256
-                            == locked.distribution_tree_sha256
-                            && manifest.provenance.templates_tree_sha256
-                                == locked.templates_tree_sha256 =>
-                    {
-                        (true, None)
+                    Ok(()) => {
+                        let identity_mismatches =
+                            verify_lock_identity_against_manifest(locked, &manifest, workspace)?;
+                        if identity_mismatches.is_empty() {
+                            (true, None, Some(manifest))
+                        } else {
+                            (false, Some(identity_mismatches.join("; ")), Some(manifest))
+                        }
                     }
-                    Ok(()) => (
-                        false,
-                        Some(format!(
-                            "catalog block '{}' digest changed (lock dist={}, catalog dist={})",
-                            locked.id,
-                            locked.distribution_tree_sha256,
-                            manifest.provenance.distribution_tree_sha256
-                        )),
-                    ),
-                    Err(err) => (false, Some(err.to_string())),
+                    Err(err) => (false, Some(err.to_string()), Some(manifest)),
                 }
             }
-            Err(err) => (false, Some(err.to_string())),
+            Err(err) => (false, Some(err.to_string()), None),
         };
 
-        // 2. Locked file hash verification.
+        // 2. Independently derive expected managed file inventory & verify every locked file.
         let mut file_reports = Vec::new();
+        let mut locked_by_path: BTreeMap<String, String> = BTreeMap::new();
         for f in &locked.files {
-            match workspace.read_file(&f.path)? {
-                None => {
-                    missing_files += 1;
-                    ok = false;
-                    file_reports.push(VerifyFileReport {
-                        path: f.path.clone(),
-                        status: FileDriftStatus::Missing,
-                        expected_sha256: f.base_sha256.clone(),
-                        actual_sha256: None,
-                    });
-                }
-                Some(content) => {
-                    let actual = digest.sha256_hex(content.as_bytes());
-                    if actual == f.base_sha256 {
-                        clean_files += 1;
-                        file_reports.push(VerifyFileReport {
-                            path: f.path.clone(),
-                            status: FileDriftStatus::Clean,
-                            expected_sha256: f.base_sha256.clone(),
-                            actual_sha256: Some(actual),
-                        });
-                    } else {
-                        modified_files += 1;
-                        file_reports.push(VerifyFileReport {
-                            path: f.path.clone(),
-                            status: FileDriftStatus::LocallyModified,
-                            expected_sha256: f.base_sha256.clone(),
-                            actual_sha256: Some(actual),
-                        });
-                    }
-                }
-            }
-        }
-
-        // 3. Strict live Cargo.toml (workspace + owning crate + target edges) & dependency-owners.toml verification!
-        let mut wiring_issues = Vec::new();
-        let wiring = workspace.inspect_workspace_wiring(&locked.workspace_root)?;
-        for member in &locked.installed_members {
-            if !wiring.workspace_members.iter().any(|m| m == member) {
+            if !is_valid_sha256_hex(&f.base_sha256) {
                 wiring_issues.push(format!(
-                    "{}/Cargo.toml [workspace].members is missing '{member}'",
-                    locked.workspace_root
+                    "blocks.lock.toml file '{}' for '{}' has invalid base_sha256 '{}'",
+                    f.path, locked.id, f.base_sha256
+                ));
+            }
+            if locked_by_path
+                .insert(f.path.clone(), f.base_sha256.clone())
+                .is_some()
+            {
+                wiring_issues.push(format!(
+                    "blocks.lock.toml contains duplicate managed file entry '{}' for '{}'",
+                    f.path, locked.id
                 ));
             }
         }
 
-        let expected_owner_path = if !locked.owner_crate_path.is_empty() {
-            locked.owner_crate_path.clone()
-        } else {
-            locked
-                .installed_members
-                .last()
-                .cloned()
-                .unwrap_or_else(|| format!("crates/shared/{}/infrastructure", locked.slot))
-        };
-        let expected_owner_pkg = if !locked.owner_package.is_empty() {
-            locked.owner_package.clone()
-        } else {
-            format!("shared-{}-infrastructure", locked.slot)
-        };
-
-        if locked.mode == InstallMode::Reference {
-            if let Some(ref_pkg) = &locked.reference_package {
-                match wiring.workspace_dep_keys.get(ref_pkg) {
+        if let Some(manifest) = &manifest_opt {
+            let expected_files = derive_expected_managed_files(catalog, digest, locked, manifest);
+            for path in locked_by_path.keys() {
+                if !expected_files.contains_key(path) {
+                    wiring_issues.push(format!(
+                        "blocks.lock.toml lists unexpected managed file '{}' not derived from manifest '{}'",
+                        path, manifest.id
+                    ));
+                }
+            }
+            for (expected_path, expected_source_sha) in &expected_files {
+                match locked_by_path.get(expected_path) {
                     None => {
                         wiring_issues.push(format!(
-                            "{}/Cargo.toml [workspace.dependencies] is missing pinned package '{ref_pkg}'",
-                            locked.workspace_root
+                            "blocks.lock.toml is missing required managed file entry '{}' for '{}'",
+                            expected_path, manifest.id
                         ));
-                    }
-                    Some(obs) => {
-                        if obs.package_alias.is_some() {
-                            wiring_issues.push(format!(
-                                "{}/Cargo.toml [workspace.dependencies].{ref_pkg} has unexpected package alias '{:?}'",
-                                locked.workspace_root, obs.package_alias
-                            ));
-                        }
-                        if obs.path.is_some() {
-                            wiring_issues.push(format!(
-                                "{}/Cargo.toml [workspace.dependencies].{ref_pkg} must not override pinned source with local path '{:?}'",
-                                locked.workspace_root, obs.path
-                            ));
-                        }
-                        if !obs.features.is_empty() {
-                            wiring_issues.push(format!(
-                                "{}/Cargo.toml [workspace.dependencies].{ref_pkg} must not enable features workspace-wide ({:?})",
-                                locked.workspace_root, obs.features
-                            ));
-                        }
-                        let expect_default_false = locked.reference_default_features == Some(false);
-                        if expect_default_false && obs.default_features != Some(false) {
-                            wiring_issues.push(format!(
-                                "{}/Cargo.toml [workspace.dependencies].{ref_pkg} must explicitly set default-features = false",
-                                locked.workspace_root
-                            ));
-                        }
-                        match locked.reference_source_kind.as_deref() {
-                            Some("version") => {
-                                let expected_ver =
-                                    locked.reference_version.as_deref().map(|v| format!("={v}"));
-                                if obs.version != expected_ver {
-                                    wiring_issues.push(format!(
-                                        "{}/Cargo.toml [workspace.dependencies].{ref_pkg} version '{:?}' != locked '{:?}'",
-                                        locked.workspace_root, obs.version, expected_ver
-                                    ));
-                                }
-                                if obs.git.is_some() || obs.rev.is_some() {
-                                    wiring_issues.push(format!(
-                                        "{}/Cargo.toml [workspace.dependencies].{ref_pkg} declares git/rev while locked as version pin",
-                                        locked.workspace_root
-                                    ));
-                                }
+                        // Still inspect disk so missing files are also surfaced in file reports.
+                        match workspace.read_file(expected_path)? {
+                            None => {
+                                missing_files += 1;
+                                ok = false;
+                                file_reports.push(VerifyFileReport {
+                                    path: expected_path.clone(),
+                                    status: FileDriftStatus::Missing,
+                                    expected_sha256: expected_source_sha
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    actual_sha256: None,
+                                });
                             }
-                            _ => {
-                                let expected_git = locked
-                                    .reference_git_url
-                                    .as_deref()
-                                    .unwrap_or(locked.repo.as_str());
-                                if obs.git.as_deref() != Some(expected_git) {
-                                    wiring_issues.push(format!(
-                                        "{}/Cargo.toml [workspace.dependencies].{ref_pkg} git '{:?}' != locked '{expected_git}'",
-                                        locked.workspace_root, obs.git
-                                    ));
-                                }
-                                if obs.rev.as_deref() != Some(locked.rev.as_str()) {
-                                    wiring_issues.push(format!(
-                                        "{}/Cargo.toml [workspace.dependencies].{ref_pkg} rev '{:?}' != locked '{}'",
-                                        locked.workspace_root, obs.rev, locked.rev
-                                    ));
-                                }
-                                if obs.version.is_some() {
-                                    wiring_issues.push(format!(
-                                        "{}/Cargo.toml [workspace.dependencies].{ref_pkg} declares version '{:?}' while locked as git-rev pin",
-                                        locked.workspace_root, obs.version
-                                    ));
-                                }
+                            Some(content) => {
+                                let actual = digest.sha256_hex(content.as_bytes());
+                                file_reports.push(VerifyFileReport {
+                                    path: expected_path.clone(),
+                                    status: FileDriftStatus::LocallyModified,
+                                    expected_sha256: expected_source_sha
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    actual_sha256: Some(actual),
+                                });
                             }
                         }
                     }
-                }
-
-                // Verify owning crate Cargo.toml dependency edges (normal + target-gated features).
-                let crate_edges = wiring
-                    .crate_dep_edges
-                    .get(&expected_owner_path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let matching_edges: Vec<_> =
-                    crate_edges.iter().filter(|e| e.key == *ref_pkg).collect();
-
-                if matching_edges.is_empty() {
-                    wiring_issues.push(format!(
-                        "{}/{expected_owner_path}/Cargo.toml is missing dependency edge on '{ref_pkg}'",
-                        locked.workspace_root
-                    ));
-                } else {
-                    for edge in &matching_edges {
-                        if !edge.workspace
-                            || edge.version.is_some()
-                            || edge.git.is_some()
-                            || edge.path.is_some()
-                            || edge.package_alias.is_some()
+                    Some(locked_sha) => {
+                        if let Some(authoritative_sha) = expected_source_sha
+                            && locked_sha != authoritative_sha
                         {
                             wiring_issues.push(format!(
-                                "{}/{expected_owner_path}/Cargo.toml edge '{ref_pkg}' must inherit strictly via `workspace = true` without direct source/alias overrides",
-                                locked.workspace_root
+                                "blocks.lock.toml base_sha256 for '{}' ({locked_sha}) does not match authoritative catalog source ({authoritative_sha})",
+                                expected_path
                             ));
                         }
-                    }
-
-                    // Compare expected normal features vs observed normal features.
-                    let expected_normal: BTreeSet<String> = locked
-                        .reference_features
-                        .iter()
-                        .filter(|f| !locked.target_gated_features.contains_key(*f))
-                        .cloned()
-                        .collect();
-                    let observed_normal: BTreeSet<String> = matching_edges
-                        .iter()
-                        .filter(|e| e.target_cfg.is_none())
-                        .flat_map(|e| e.features.iter().cloned())
-                        .collect();
-                    if observed_normal != expected_normal {
-                        wiring_issues.push(format!(
-                            "{}/{expected_owner_path}/Cargo.toml normal features for '{ref_pkg}' ({observed_normal:?}) != locked ({expected_normal:?})",
-                            locked.workspace_root
-                        ));
-                    }
-
-                    // Compare expected target-gated features vs observed `[target.<cfg>.dependencies]`.
-                    let mut expected_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                    for (feat, cfg) in &locked.target_gated_features {
-                        expected_by_cfg
-                            .entry(cfg.clone())
-                            .or_default()
-                            .insert(feat.clone());
-                    }
-                    let mut observed_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                    for edge in matching_edges.iter().filter(|e| e.target_cfg.is_some()) {
-                        let cfg = edge.target_cfg.clone().unwrap();
-                        observed_by_cfg
-                            .entry(cfg)
-                            .or_default()
-                            .extend(edge.features.iter().cloned());
-                    }
-                    if observed_by_cfg != expected_by_cfg {
-                        wiring_issues.push(format!(
-                            "{}/{expected_owner_path}/Cargo.toml target-gated features for '{ref_pkg}' ({observed_by_cfg:?}) != locked ({expected_by_cfg:?})",
-                            locked.workspace_root
-                        ));
+                        check_locked_file_on_disk(
+                            workspace,
+                            digest,
+                            expected_path,
+                            locked_sha,
+                            &mut clean_files,
+                            &mut modified_files,
+                            &mut missing_files,
+                            &mut ok,
+                            &mut file_reports,
+                        )?;
                     }
                 }
             }
-        } else if locked.mode == InstallMode::Copy
-            && let Some(ref_pkg) = &manifest_ref_pkg
-        {
-            // Ensure no stale leftover reference package remains in `[workspace.dependencies]`
-            // or on the owning crate in copy mode.
-            if wiring.workspace_dep_keys.contains_key(ref_pkg) {
-                wiring_issues.push(format!(
-                    "{}/Cargo.toml [workspace.dependencies] still contains stale external dependency '{ref_pkg}' while block '{}' is locked in copy mode",
-                    locked.workspace_root, locked.id
-                ));
-            }
-            let crate_edges = wiring
-                .crate_dep_edges
-                .get(&expected_owner_path)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            if crate_edges.iter().any(|e| e.key == *ref_pkg) {
-                wiring_issues.push(format!(
-                    "{}/{expected_owner_path}/Cargo.toml still depends on external package '{ref_pkg}' while block '{}' is locked in copy mode",
-                    locked.workspace_root, locked.id
-                ));
+        } else {
+            // Manifest unavailable: still verify every recorded lock file on disk.
+            for (path, locked_sha) in &locked_by_path {
+                check_locked_file_on_disk(
+                    workspace,
+                    digest,
+                    path,
+                    locked_sha,
+                    &mut clean_files,
+                    &mut modified_files,
+                    &mut missing_files,
+                    &mut ok,
+                    &mut file_reports,
+                )?;
             }
         }
 
-        // Verify exact `[owners.<owner_key>]` entry in `<ws>/dependency-owners.toml`.
-        match wiring.owner_entries.get(&locked.owner_key) {
-            None => {
-                wiring_issues.push(format!(
-                    "{}/dependency-owners.toml is missing [owners.{}]",
-                    locked.workspace_root, locked.owner_key
-                ));
-            }
-            Some(owner) => {
-                if owner.crate_path.as_deref() != Some(expected_owner_path.as_str()) {
-                    wiring_issues.push(format!(
-                        "{}/dependency-owners.toml [owners.{}].crate_path '{:?}' != expected '{expected_owner_path}'",
-                        locked.workspace_root, locked.owner_key, owner.crate_path
-                    ));
-                }
-                if owner.package.as_deref() != Some(expected_owner_pkg.as_str()) {
-                    wiring_issues.push(format!(
-                        "{}/dependency-owners.toml [owners.{}].package '{:?}' != expected '{expected_owner_pkg}'",
-                        locked.workspace_root, locked.owner_key, owner.package
-                    ));
-                }
-                if owner.block_id.as_deref() != Some(locked.id.as_str()) {
-                    wiring_issues.push(format!(
-                        "{}/dependency-owners.toml [owners.{}].block_id does not match '{}'",
-                        locked.workspace_root, locked.owner_key, locked.id
-                    ));
-                }
-                if owner.mode.as_deref() != Some(locked.mode.as_str()) {
-                    wiring_issues.push(format!(
-                        "{}/dependency-owners.toml [owners.{}].mode does not match '{}'",
-                        locked.workspace_root,
-                        locked.owner_key,
-                        locked.mode.as_str()
-                    ));
-                }
-                if locked.mode == InstallMode::Reference
-                    && let Some(ref_pkg) = &locked.reference_package
-                    && !owner.owns_external.iter().any(|e| e == ref_pkg)
-                {
-                    wiring_issues.push(format!(
-                        "{}/dependency-owners.toml [owners.{}].owns_external is missing '{ref_pkg}'",
-                        locked.workspace_root, locked.owner_key
-                    ));
-                }
-                if locked.mode == InstallMode::Copy
-                    && let Some(ref_pkg) = &manifest_ref_pkg
-                    && owner.owns_external.iter().any(|e| e == ref_pkg)
-                {
-                    wiring_issues.push(format!(
-                        "{}/dependency-owners.toml [owners.{}].owns_external still lists external package '{ref_pkg}' while locked in copy mode",
-                        locked.workspace_root, locked.owner_key
-                    ));
-                }
-            }
-        }
+        // 3. Strict independently-derived live Cargo.toml (workspace, local/kernel/external deps,
+        //    package inheritance, crate edges) & dependency-owners.toml verification!
+        let wiring = workspace.inspect_workspace_wiring(&locked.workspace_root)?;
+        verify_live_workspace_wiring(
+            locked,
+            manifest_opt.as_ref(),
+            workspace,
+            &wiring,
+            &mut wiring_issues,
+        )?;
 
         let wiring_ok = wiring_issues.is_empty();
         if !wiring_ok {
@@ -453,4 +268,873 @@ pub fn verify_workspace_with_options(
         wiring_drift_count,
         blocks,
     })
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_locked_file_on_disk(
+    workspace: &impl WorkspaceStore,
+    digest: &impl DigestPort,
+    path: &str,
+    locked_sha: &str,
+    clean_files: &mut usize,
+    modified_files: &mut usize,
+    missing_files: &mut usize,
+    ok: &mut bool,
+    file_reports: &mut Vec<VerifyFileReport>,
+) -> Result<()> {
+    match workspace.read_file(path)? {
+        None => {
+            *missing_files += 1;
+            *ok = false;
+            file_reports.push(VerifyFileReport {
+                path: path.to_string(),
+                status: FileDriftStatus::Missing,
+                expected_sha256: locked_sha.to_string(),
+                actual_sha256: None,
+            });
+        }
+        Some(content) => {
+            let actual = digest.sha256_hex(content.as_bytes());
+            if actual == locked_sha {
+                *clean_files += 1;
+                file_reports.push(VerifyFileReport {
+                    path: path.to_string(),
+                    status: FileDriftStatus::Clean,
+                    expected_sha256: locked_sha.to_string(),
+                    actual_sha256: Some(actual),
+                });
+            } else {
+                *modified_files += 1;
+                file_reports.push(VerifyFileReport {
+                    path: path.to_string(),
+                    status: FileDriftStatus::LocallyModified,
+                    expected_sha256: locked_sha.to_string(),
+                    actual_sha256: Some(actual),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Independently validates every identity, provenance, pin, member, and owner field of
+/// `locked` against the authoritative catalog `manifest` (never trusting lock self-reports).
+fn verify_lock_identity_against_manifest(
+    locked: &LockedBlock,
+    manifest: &BlockManifest,
+    workspace: &impl WorkspaceStore,
+) -> Result<Vec<String>> {
+    let mut errs = Vec::new();
+    if locked.id != manifest.id {
+        errs.push(format!(
+            "lock id '{}' != catalog id '{}'",
+            locked.id, manifest.id
+        ));
+    }
+    if locked.version != manifest.version {
+        errs.push(format!(
+            "lock version '{}' != catalog version '{}' for '{}'",
+            locked.version, manifest.version, manifest.id
+        ));
+    }
+    if locked.capability != manifest.capability {
+        errs.push(format!(
+            "lock capability '{}' != catalog capability '{}' for '{}'",
+            locked.capability, manifest.capability, manifest.id
+        ));
+    }
+    if locked.license != manifest.license {
+        errs.push(format!(
+            "lock license '{}' != catalog license '{}' for '{}'",
+            locked.license, manifest.license, manifest.id
+        ));
+    }
+    if locked.msrv != manifest.msrv {
+        errs.push(format!(
+            "lock msrv '{}' != catalog msrv '{}' for '{}'",
+            locked.msrv, manifest.msrv, manifest.id
+        ));
+    }
+    if locked.repo != manifest.provenance.repo {
+        errs.push(format!(
+            "lock repo '{}' != catalog repo '{}' for '{}'",
+            locked.repo, manifest.provenance.repo, manifest.id
+        ));
+    }
+    if locked.tag != manifest.provenance.tag {
+        errs.push(format!(
+            "lock tag '{}' != catalog tag '{}' for '{}'",
+            locked.tag, manifest.provenance.tag, manifest.id
+        ));
+    }
+    if locked.rev != manifest.provenance.rev {
+        errs.push(format!(
+            "lock rev '{}' != catalog rev '{}' for '{}'",
+            locked.rev, manifest.provenance.rev, manifest.id
+        ));
+    }
+    if locked.distribution_tree_sha256 != manifest.provenance.distribution_tree_sha256 {
+        errs.push(format!(
+            "lock distribution_tree_sha256 '{}' != catalog '{}'",
+            locked.distribution_tree_sha256, manifest.provenance.distribution_tree_sha256
+        ));
+    }
+    if locked.templates_tree_sha256 != manifest.provenance.templates_tree_sha256 {
+        errs.push(format!(
+            "lock templates_tree_sha256 '{}' != catalog '{}'",
+            locked.templates_tree_sha256, manifest.provenance.templates_tree_sha256
+        ));
+    }
+    if locked.update_policy != manifest.provenance.update_policy {
+        errs.push(format!(
+            "lock update_policy '{}' != catalog '{}'",
+            locked.update_policy.as_str(),
+            manifest.provenance.update_policy.as_str()
+        ));
+    }
+
+    // Independently derive expected NOTICE digest from manifest distribution files.
+    let expected_notice_sha = if manifest.provenance.notice_path.is_empty() {
+        None
+    } else {
+        manifest
+            .distribution_files
+            .iter()
+            .find(|f| f.path == manifest.provenance.notice_path)
+            .map(|f| f.sha256.clone())
+    };
+    if locked.notice_sha256 != expected_notice_sha {
+        errs.push(format!(
+            "lock notice_sha256 '{:?}' != catalog NOTICE digest '{:?}' for '{}'",
+            locked.notice_sha256, expected_notice_sha, manifest.id
+        ));
+    }
+
+    if !manifest.targets.iter().any(|t| t == &locked.target) {
+        errs.push(format!(
+            "lock target '{}' is not supported by catalog block '{}'",
+            locked.target, manifest.id
+        ));
+    }
+    let expected_slot = manifest.slot_for_target(&locked.target);
+    if locked.slot != expected_slot {
+        errs.push(format!(
+            "lock slot '{}' != expected slot '{}' for target '{}'",
+            locked.slot, expected_slot, locked.target
+        ));
+    }
+    if !manifest.supported_modes.contains(&locked.mode) {
+        errs.push(format!(
+            "lock mode '{}' is not supported by catalog block '{}'",
+            locked.mode.as_str(),
+            manifest.id
+        ));
+    }
+    if locked.used_kernel_port {
+        if !manifest.reuse_kernel_port {
+            errs.push(format!(
+                "lock claims used_kernel_port=true but catalog block '{}' has reuse_kernel_port=false",
+                manifest.id
+            ));
+        }
+        if workspace
+            .read_file("contracts/crates/shared/kernel/domain/Cargo.toml")?
+            .is_none()
+        {
+            errs.push(format!(
+                "lock claims used_kernel_port=true for '{}' but contracts/crates/shared/kernel/domain/Cargo.toml is absent",
+                manifest.id
+            ));
+        }
+    }
+
+    let expected_owner_key = format!("{expected_slot}-{}", manifest.layer);
+    let expected_owner_path = format!("crates/shared/{expected_slot}/{}", manifest.layer);
+    let expected_owner_pkg = BlockManifest::rust_package_name(&expected_slot, &manifest.layer);
+    if locked.owner_key != expected_owner_key {
+        errs.push(format!(
+            "lock owner_key '{}' != expected '{expected_owner_key}'",
+            locked.owner_key
+        ));
+    }
+    if locked.owner_crate_path != expected_owner_path {
+        errs.push(format!(
+            "lock owner_crate_path '{}' != expected '{expected_owner_path}'",
+            locked.owner_crate_path
+        ));
+    }
+    if locked.owner_package != expected_owner_pkg {
+        errs.push(format!(
+            "lock owner_package '{}' != expected '{expected_owner_pkg}'",
+            locked.owner_package
+        ));
+    }
+
+    let expected_members = derive_expected_members(locked, manifest);
+    let locked_members_set: BTreeSet<String> = locked.installed_members.iter().cloned().collect();
+    if locked.installed_members.len() != locked_members_set.len()
+        || locked_members_set != expected_members
+    {
+        errs.push(format!(
+            "lock installed_members ({:?}) != expected ({:?})",
+            locked.installed_members, expected_members
+        ));
+    }
+
+    match locked.mode {
+        InstallMode::Reference => match &manifest.reference {
+            None => errs.push(format!(
+                "lock uses reference mode but catalog block '{}' has no [reference] spec",
+                manifest.id
+            )),
+            Some(spec) => {
+                if locked.reference_package.as_deref() != Some(spec.package_name.as_str()) {
+                    errs.push(format!(
+                        "lock reference_package '{:?}' != catalog '{}'",
+                        locked.reference_package, spec.package_name
+                    ));
+                }
+                if locked.reference_version.as_deref() != Some(spec.package_version.as_str()) {
+                    errs.push(format!(
+                        "lock reference_version '{:?}' != catalog '{}'",
+                        locked.reference_version, spec.package_version
+                    ));
+                }
+                if locked.reference_default_features != Some(spec.default_features) {
+                    errs.push(format!(
+                        "lock reference_default_features '{:?}' != catalog '{}'",
+                        locked.reference_default_features, spec.default_features
+                    ));
+                }
+                if !matches!(
+                    locked.reference_source_kind.as_deref(),
+                    Some("git-rev") | Some("version")
+                ) {
+                    errs.push(format!(
+                        "lock reference_source_kind '{:?}' must be 'git-rev' or 'version'",
+                        locked.reference_source_kind
+                    ));
+                }
+                let mut seen_feats = BTreeSet::new();
+                let mut expected_gated = BTreeMap::new();
+                for feat in &locked.reference_features {
+                    if !seen_feats.insert(feat.as_str()) {
+                        errs.push(format!(
+                            "lock reference_features contains duplicate feature '{feat}'"
+                        ));
+                    }
+                    if !spec.optional_features.contains(feat) {
+                        errs.push(format!(
+                            "lock reference_features lists undeclared feature '{feat}' for '{}'",
+                            manifest.id
+                        ));
+                    }
+                    if let Some(cfg) = spec.target_gated_features.get(feat) {
+                        expected_gated.insert(feat.clone(), cfg.clone());
+                    }
+                }
+                if locked.target_gated_features != expected_gated {
+                    errs.push(format!(
+                        "lock target_gated_features ({:?}) != expected ({:?})",
+                        locked.target_gated_features, expected_gated
+                    ));
+                }
+            }
+        },
+        InstallMode::Copy => {
+            if locked.reference_package.is_some()
+                || locked.reference_version.is_some()
+                || locked.reference_source_kind.is_some()
+                || locked.reference_git_url.is_some()
+                || locked.reference_default_features.is_some()
+                || !locked.reference_features.is_empty()
+                || !locked.target_gated_features.is_empty()
+            {
+                errs.push(format!(
+                    "lock for copy-mode block '{}' carries stale reference-mode pin fields",
+                    manifest.id
+                ));
+            }
+        }
+        InstallMode::Create => {
+            errs.push(format!(
+                "lock for '{}' cannot use 'create' mode",
+                manifest.id
+            ));
+        }
+    }
+
+    Ok(errs)
+}
+
+fn derive_expected_members(locked: &LockedBlock, manifest: &BlockManifest) -> BTreeSet<String> {
+    let slot = manifest.slot_for_target(&locked.target);
+    let mut members = BTreeSet::new();
+    if !locked.used_kernel_port && !manifest.port_copy_files.is_empty() {
+        members.insert(format!("crates/shared/{slot}/domain"));
+    }
+    members.insert(format!("crates/shared/{slot}/{}", manifest.layer));
+    members
+}
+
+/// Independently derives the exact set of managed file paths and their authoritative source
+/// SHA-256 digests (for template/distribution-sourced files) for a locked block.
+fn derive_expected_managed_files(
+    catalog: &impl CatalogStore,
+    digest: &impl DigestPort,
+    locked: &LockedBlock,
+    manifest: &BlockManifest,
+) -> BTreeMap<String, Option<String>> {
+    let slot = manifest.slot_for_target(&locked.target);
+    let ws_root = &locked.workspace_root;
+    let domain_pkg_name = if locked.used_kernel_port {
+        "shared-kernel-domain".to_string()
+    } else {
+        BlockManifest::rust_package_name(&slot, "domain")
+    };
+    let domain_crate_ident = domain_pkg_name.replace('-', "_");
+
+    let mut expected: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+    // 1. Domain crate files (only when not reusing shared-kernel-domain).
+    if !locked.used_kernel_port && !manifest.port_copy_files.is_empty() {
+        let domain_dir = manifest.rust_crate_rel_dir(ws_root, &slot, "domain");
+        expected.insert(format!("{domain_dir}/Cargo.toml"), None);
+        for mapping in &manifest.port_copy_files {
+            let expected_sha = manifest
+                .distribution_files
+                .iter()
+                .find(|f| f.path == mapping.source)
+                .map(|f| f.sha256.clone());
+            expected.insert(format!("{domain_dir}/{}", mapping.dest), expected_sha);
+        }
+    }
+
+    // 2. Infrastructure/presentation owning crate files.
+    let infra_dir = manifest.rust_crate_rel_dir(ws_root, &slot, &manifest.layer);
+    expected.insert(format!("{infra_dir}/Cargo.toml"), None);
+
+    let mappings: &[CopyMapping] = match locked.mode {
+        InstallMode::Reference => manifest
+            .reference
+            .as_ref()
+            .map(|spec| {
+                if locked.used_kernel_port && !spec.kernel_facade_files.is_empty() {
+                    spec.kernel_facade_files.as_slice()
+                } else {
+                    spec.facade_files.as_slice()
+                }
+            })
+            .unwrap_or(&[]),
+        InstallMode::Copy => {
+            if locked.used_kernel_port && !manifest.kernel_copy_files.is_empty() {
+                manifest.kernel_copy_files.as_slice()
+            } else {
+                manifest.copy_files.as_slice()
+            }
+        }
+        InstallMode::Create => &[],
+    };
+
+    for mapping in mappings {
+        let expected_sha =
+            expected_rendered_mapping_sha(catalog, digest, manifest, mapping, &domain_crate_ident);
+        expected.insert(format!("{infra_dir}/{}", mapping.dest), expected_sha);
+    }
+
+    expected
+}
+
+fn expected_rendered_mapping_sha(
+    catalog: &impl CatalogStore,
+    digest: &impl DigestPort,
+    manifest: &BlockManifest,
+    mapping: &CopyMapping,
+    domain_crate_ident: &str,
+) -> Option<String> {
+    match mapping.from {
+        CopySource::Template => {
+            if let Ok(bytes) = catalog.read_template_file(manifest, &mapping.source)
+                && let Ok(raw) = String::from_utf8(bytes)
+            {
+                let rendered = raw.replace("{{domain_crate}}", domain_crate_ident);
+                return Some(digest.sha256_hex(rendered.as_bytes()));
+            }
+            manifest
+                .template_files
+                .iter()
+                .find(|f| f.path == mapping.source)
+                .map(|f| f.sha256.clone())
+        }
+        CopySource::Distribution => {
+            if let Ok(bytes) = catalog.read_distribution_file(manifest, &mapping.source)
+                && let Ok(raw) = String::from_utf8(bytes)
+            {
+                let rendered = raw.replace("{{domain_crate}}", domain_crate_ident);
+                return Some(digest.sha256_hex(rendered.as_bytes()));
+            }
+            manifest
+                .distribution_files
+                .iter()
+                .find(|f| f.path == mapping.source)
+                .map(|f| f.sha256.clone())
+        }
+    }
+}
+
+/// Normalize a workspace-relative path (e.g. `backend` + `../contracts/crates/shared/kernel/domain`)
+/// into a clean repo-relative slash-separated path without touching the filesystem.
+fn normalize_joined_rel_path(base: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in base.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn verify_live_workspace_wiring(
+    locked: &LockedBlock,
+    manifest_opt: Option<&BlockManifest>,
+    workspace: &impl WorkspaceStore,
+    wiring: &WorkspaceWiringSnapshot,
+    wiring_issues: &mut Vec<String>,
+) -> Result<()> {
+    let ws_root = &locked.workspace_root;
+    let slot = manifest_opt
+        .map(|m| m.slot_for_target(&locked.target))
+        .unwrap_or_else(|| locked.slot.clone());
+    let layer = manifest_opt
+        .map(|m| m.layer.as_str())
+        .unwrap_or("infrastructure");
+
+    let has_generated_domain = manifest_opt
+        .map(|m| !locked.used_kernel_port && !m.port_copy_files.is_empty())
+        .unwrap_or(!locked.used_kernel_port);
+    let domain_member = format!("crates/shared/{slot}/domain");
+    let domain_pkg = BlockManifest::rust_package_name(&slot, "domain");
+    let owner_path = format!("crates/shared/{slot}/{layer}");
+    let owner_pkg = BlockManifest::rust_package_name(&slot, layer);
+    let owner_key = format!("{slot}-{layer}");
+
+    let expected_members: Vec<(String, String)> = if has_generated_domain {
+        vec![
+            (domain_member.clone(), domain_pkg.clone()),
+            (owner_path.clone(), owner_pkg.clone()),
+        ]
+    } else {
+        vec![(owner_path.clone(), owner_pkg.clone())]
+    };
+
+    // 1. Verify `[workspace].members`, local `[workspace.dependencies]` keys & exact paths,
+    //    and `[package]` name + workspace inheritance validity for every generated crate!
+    for (member, pkg_name) in &expected_members {
+        if !wiring.workspace_members.iter().any(|m| m == member) {
+            wiring_issues.push(format!(
+                "{ws_root}/Cargo.toml [workspace].members is missing '{member}'"
+            ));
+        }
+
+        // Exact local `[workspace.dependencies].<pkg_name>` check (catches wrong path, alias, git/version spoof!).
+        match wiring.workspace_dep_keys.get(pkg_name) {
+            None => {
+                wiring_issues.push(format!(
+                    "{ws_root}/Cargo.toml [workspace.dependencies] is missing generated local crate '{pkg_name}'"
+                ));
+            }
+            Some(obs) => {
+                if obs.path.as_deref() != Some(member.as_str()) {
+                    wiring_issues.push(format!(
+                        "{ws_root}/Cargo.toml [workspace.dependencies].{pkg_name} path '{:?}' != expected '{member}'",
+                        obs.path
+                    ));
+                }
+                if obs.git.is_some()
+                    || obs.rev.is_some()
+                    || obs.version.is_some()
+                    || obs.package_alias.is_some()
+                    || !obs.features.is_empty()
+                    || obs.default_features.is_some()
+                {
+                    wiring_issues.push(format!(
+                        "{ws_root}/Cargo.toml [workspace.dependencies].{pkg_name} has unexpected source/alias/feature override ({obs:?})"
+                    ));
+                }
+            }
+        }
+
+        // Verify generated crate `[package]` name and workspace inheritance flags.
+        match wiring.crate_packages.get(member) {
+            None => {
+                wiring_issues.push(format!(
+                    "{ws_root}/{member}/Cargo.toml is missing or unreadable [package] metadata"
+                ));
+            }
+            Some(pkg) => {
+                if pkg.name.as_deref() != Some(pkg_name.as_str()) {
+                    wiring_issues.push(format!(
+                        "{ws_root}/{member}/Cargo.toml [package].name '{:?}' != expected '{pkg_name}'",
+                        pkg.name
+                    ));
+                }
+                if pkg.version_workspace && !wiring.workspace_package.has_version {
+                    wiring_issues.push(format!(
+                        "{ws_root}/{member}/Cargo.toml inherits version.workspace=true but {ws_root}/Cargo.toml [workspace.package] lacks version"
+                    ));
+                }
+                if pkg.edition_workspace && !wiring.workspace_package.has_edition {
+                    wiring_issues.push(format!(
+                        "{ws_root}/{member}/Cargo.toml inherits edition.workspace=true but {ws_root}/Cargo.toml [workspace.package] lacks edition"
+                    ));
+                }
+                if pkg.rust_version_workspace && !wiring.workspace_package.has_rust_version {
+                    wiring_issues.push(format!(
+                        "{ws_root}/{member}/Cargo.toml inherits rust-version.workspace=true but {ws_root}/Cargo.toml [workspace.package] lacks rust-version"
+                    ));
+                }
+                if pkg.license_workspace && !wiring.workspace_package.has_license {
+                    wiring_issues.push(format!(
+                        "{ws_root}/{member}/Cargo.toml inherits license.workspace=true but {ws_root}/Cargo.toml [workspace.package] lacks license"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Verify reused `shared-kernel-domain` wiring when `used_kernel_port == true`, OR pure
+    //    zero-dep domain crate when a local domain port was generated.
+    if locked.used_kernel_port {
+        if wiring.workspace_members.iter().any(|m| m == &domain_member)
+            || wiring.workspace_dep_keys.contains_key(&domain_pkg)
+        {
+            wiring_issues.push(format!(
+                "{ws_root}/Cargo.toml declares duplicate local domain crate '{domain_pkg}' while '{}' is locked to reuse shared-kernel-domain",
+                locked.id
+            ));
+        }
+        match wiring.workspace_dep_keys.get("shared-kernel-domain") {
+            None => {
+                wiring_issues.push(format!(
+                    "{ws_root}/Cargo.toml [workspace.dependencies] is missing reused 'shared-kernel-domain'"
+                ));
+            }
+            Some(obs) => {
+                let resolved = obs
+                    .path
+                    .as_deref()
+                    .and_then(|p| normalize_joined_rel_path(ws_root, p));
+                if resolved.as_deref() != Some("contracts/crates/shared/kernel/domain") {
+                    wiring_issues.push(format!(
+                        "{ws_root}/Cargo.toml [workspace.dependencies].shared-kernel-domain path '{:?}' does not resolve to 'contracts/crates/shared/kernel/domain'",
+                        obs.path
+                    ));
+                }
+                if obs.git.is_some()
+                    || obs.rev.is_some()
+                    || obs.version.is_some()
+                    || obs.package_alias.is_some()
+                    || !obs.features.is_empty()
+                {
+                    wiring_issues.push(format!(
+                        "{ws_root}/Cargo.toml [workspace.dependencies].shared-kernel-domain has unexpected source/alias/feature override ({obs:?})"
+                    ));
+                }
+            }
+        }
+        if workspace
+            .read_file("contracts/crates/shared/kernel/domain/Cargo.toml")?
+            .is_none()
+        {
+            wiring_issues.push(
+                "reused contracts/crates/shared/kernel/domain/Cargo.toml is missing".to_string(),
+            );
+        }
+    } else if has_generated_domain {
+        let dom_edges = wiring
+            .crate_dep_edges
+            .get(&domain_member)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !dom_edges.is_empty() {
+            wiring_issues.push(format!(
+                "{ws_root}/{domain_member}/Cargo.toml pure domain crate has unexpected dependencies: {:?}",
+                dom_edges.iter().map(|e| &e.key).collect::<Vec<_>>()
+            ));
+        }
+    }
+
+    // 3. Verify owning crate depends strictly via `workspace = true` on its port crate
+    //    (`shared-kernel-domain` or `shared-<slot>-domain`).
+    let expected_port_pkg: Option<&str> = if locked.used_kernel_port {
+        Some("shared-kernel-domain")
+    } else if has_generated_domain {
+        Some(domain_pkg.as_str())
+    } else {
+        None
+    };
+    let owner_edges = wiring
+        .crate_dep_edges
+        .get(&owner_path)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if let Some(port_pkg) = expected_port_pkg {
+        let port_edges: Vec<_> = owner_edges.iter().filter(|e| e.key == port_pkg).collect();
+        if port_edges.len() != 1 {
+            wiring_issues.push(format!(
+                "{ws_root}/{owner_path}/Cargo.toml must declare exactly one dependency edge on '{port_pkg}' (found {})",
+                port_edges.len()
+            ));
+        } else {
+            let e = port_edges[0];
+            if !e.workspace
+                || e.target_cfg.is_some()
+                || e.version.is_some()
+                || e.git.is_some()
+                || e.rev.is_some()
+                || e.path.is_some()
+                || e.package_alias.is_some()
+                || !e.features.is_empty()
+            {
+                wiring_issues.push(format!(
+                    "{ws_root}/{owner_path}/Cargo.toml port dependency '{port_pkg}' must inherit cleanly via `workspace = true` without overrides"
+                ));
+            }
+        }
+    }
+
+    // 4. Verify external reference pin & crate feature edges (Reference mode) OR absence of stale
+    //    external edges (Copy mode).
+    let manifest_ref_pkg = manifest_opt
+        .and_then(|m| m.reference.as_ref().map(|r| r.package_name.clone()))
+        .or_else(|| locked.reference_package.clone());
+
+    if locked.mode == InstallMode::Reference {
+        if let Some(ref_pkg) = &manifest_ref_pkg {
+            match wiring.workspace_dep_keys.get(ref_pkg) {
+                None => {
+                    wiring_issues.push(format!(
+                        "{ws_root}/Cargo.toml [workspace.dependencies] is missing pinned package '{ref_pkg}'"
+                    ));
+                }
+                Some(obs) => {
+                    if obs.package_alias.is_some() {
+                        wiring_issues.push(format!(
+                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} has unexpected package alias '{:?}'",
+                            obs.package_alias
+                        ));
+                    }
+                    if obs.path.is_some() {
+                        wiring_issues.push(format!(
+                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} must not override pinned source with local path '{:?}'",
+                            obs.path
+                        ));
+                    }
+                    if !obs.features.is_empty() {
+                        wiring_issues.push(format!(
+                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} must not enable features workspace-wide ({:?})",
+                            obs.features
+                        ));
+                    }
+                    let expect_default_false = manifest_opt
+                        .and_then(|m| m.reference.as_ref().map(|r| !r.default_features))
+                        .unwrap_or(locked.reference_default_features == Some(false));
+                    if expect_default_false && obs.default_features != Some(false) {
+                        wiring_issues.push(format!(
+                            "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} must explicitly set default-features = false"
+                        ));
+                    }
+                    match locked.reference_source_kind.as_deref() {
+                        Some("version") => {
+                            let expected_ver = manifest_opt
+                                .and_then(|m| {
+                                    m.reference
+                                        .as_ref()
+                                        .map(|r| format!("={}", r.package_version))
+                                })
+                                .or_else(|| {
+                                    locked.reference_version.as_deref().map(|v| format!("={v}"))
+                                });
+                            if obs.version != expected_ver {
+                                wiring_issues.push(format!(
+                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} version '{:?}' != expected '{:?}'",
+                                    obs.version, expected_ver
+                                ));
+                            }
+                            if obs.git.is_some() || obs.rev.is_some() {
+                                wiring_issues.push(format!(
+                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} declares git/rev while locked as version pin"
+                                ));
+                            }
+                        }
+                        _ => {
+                            let expected_git = locked.reference_git_url.as_deref().unwrap_or(
+                                manifest_opt
+                                    .map(|m| m.provenance.repo.as_str())
+                                    .unwrap_or(locked.repo.as_str()),
+                            );
+                            let expected_rev = manifest_opt
+                                .map(|m| m.provenance.rev.as_str())
+                                .unwrap_or(locked.rev.as_str());
+                            if obs.git.as_deref() != Some(expected_git) {
+                                wiring_issues.push(format!(
+                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} git '{:?}' != locked '{expected_git}'",
+                                    obs.git
+                                ));
+                            }
+                            if obs.rev.as_deref() != Some(expected_rev) {
+                                wiring_issues.push(format!(
+                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} rev '{:?}' != expected '{expected_rev}'",
+                                    obs.rev
+                                ));
+                            }
+                            if obs.version.is_some() {
+                                wiring_issues.push(format!(
+                                    "{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg} declares version '{:?}' while locked as git-rev pin",
+                                    obs.version
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let matching_edges: Vec<_> = owner_edges.iter().filter(|e| e.key == *ref_pkg).collect();
+            if matching_edges.is_empty() {
+                wiring_issues.push(format!(
+                    "{ws_root}/{owner_path}/Cargo.toml is missing dependency edge on '{ref_pkg}'"
+                ));
+            } else {
+                for edge in &matching_edges {
+                    if !edge.workspace
+                        || edge.version.is_some()
+                        || edge.git.is_some()
+                        || edge.rev.is_some()
+                        || edge.path.is_some()
+                        || edge.package_alias.is_some()
+                    {
+                        wiring_issues.push(format!(
+                            "{ws_root}/{owner_path}/Cargo.toml edge '{ref_pkg}' must inherit strictly via `workspace = true` without direct source/alias overrides"
+                        ));
+                    }
+                }
+
+                let expected_normal: BTreeSet<String> = locked
+                    .reference_features
+                    .iter()
+                    .filter(|f| !locked.target_gated_features.contains_key(*f))
+                    .cloned()
+                    .collect();
+                let observed_normal: BTreeSet<String> = matching_edges
+                    .iter()
+                    .filter(|e| e.target_cfg.is_none())
+                    .flat_map(|e| e.features.iter().cloned())
+                    .collect();
+                if observed_normal != expected_normal {
+                    wiring_issues.push(format!(
+                        "{ws_root}/{owner_path}/Cargo.toml normal features for '{ref_pkg}' ({observed_normal:?}) != locked ({expected_normal:?})"
+                    ));
+                }
+
+                let mut expected_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for (feat, cfg) in &locked.target_gated_features {
+                    expected_by_cfg
+                        .entry(cfg.clone())
+                        .or_default()
+                        .insert(feat.clone());
+                }
+                let mut observed_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                for edge in matching_edges.iter().filter(|e| e.target_cfg.is_some()) {
+                    let cfg = edge.target_cfg.clone().unwrap();
+                    observed_by_cfg
+                        .entry(cfg)
+                        .or_default()
+                        .extend(edge.features.iter().cloned());
+                }
+                if observed_by_cfg != expected_by_cfg {
+                    wiring_issues.push(format!(
+                        "{ws_root}/{owner_path}/Cargo.toml target-gated features for '{ref_pkg}' ({observed_by_cfg:?}) != locked ({expected_by_cfg:?})"
+                    ));
+                }
+            }
+        }
+    } else if locked.mode == InstallMode::Copy
+        && let Some(ref_pkg) = &manifest_ref_pkg
+    {
+        if wiring.workspace_dep_keys.contains_key(ref_pkg) {
+            wiring_issues.push(format!(
+                "{ws_root}/Cargo.toml [workspace.dependencies] still contains stale external dependency '{ref_pkg}' while block '{}' is locked in copy mode",
+                locked.id
+            ));
+        }
+        if owner_edges.iter().any(|e| e.key == *ref_pkg) {
+            wiring_issues.push(format!(
+                "{ws_root}/{owner_path}/Cargo.toml still depends on external package '{ref_pkg}' while block '{}' is locked in copy mode",
+                locked.id
+            ));
+        }
+    }
+
+    // 5. Verify exact `[owners.<owner_key>]` entry in `<ws>/dependency-owners.toml` with
+    //    exact normalized managed `owns_external` (preserving all unrelated `[owners.*]` entries!).
+    match wiring.owner_entries.get(&owner_key) {
+        None => {
+            wiring_issues.push(format!(
+                "{ws_root}/dependency-owners.toml is missing [owners.{owner_key}]"
+            ));
+        }
+        Some(owner) => {
+            if owner.crate_path.as_deref() != Some(owner_path.as_str()) {
+                wiring_issues.push(format!(
+                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].crate_path '{:?}' != expected '{owner_path}'",
+                    owner.crate_path
+                ));
+            }
+            if owner.package.as_deref() != Some(owner_pkg.as_str()) {
+                wiring_issues.push(format!(
+                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].package '{:?}' != expected '{owner_pkg}'",
+                    owner.package
+                ));
+            }
+            if owner.block_id.as_deref() != Some(locked.id.as_str()) {
+                wiring_issues.push(format!(
+                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].block_id '{:?}' != expected '{}'",
+                    owner.block_id, locked.id
+                ));
+            }
+            if owner.mode.as_deref() != Some(locked.mode.as_str()) {
+                wiring_issues.push(format!(
+                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].mode '{:?}' != expected '{}'",
+                    owner.mode,
+                    locked.mode.as_str()
+                ));
+            }
+
+            let mut expected_owns: BTreeSet<String> = manifest_opt
+                .map(|m| m.wraps_external.iter().cloned().collect())
+                .unwrap_or_default();
+            if locked.mode == InstallMode::Reference
+                && let Some(ref_pkg) = &manifest_ref_pkg
+            {
+                expected_owns.insert(ref_pkg.clone());
+            }
+            let observed_owns: BTreeSet<String> = owner.owns_external.iter().cloned().collect();
+            if owner.owns_external.len() != observed_owns.len() || observed_owns != expected_owns {
+                wiring_issues.push(format!(
+                    "{ws_root}/dependency-owners.toml [owners.{owner_key}].owns_external ({:?}) != expected managed set ({:?})",
+                    owner.owns_external, expected_owns
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }

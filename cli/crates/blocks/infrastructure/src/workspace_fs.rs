@@ -3,8 +3,9 @@
 use crate::catalog_fs::read_dir_string_optional;
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
-    CrateDepEdgeSpec, CrateDepObserved, OwnerEntryObserved, OwnerEntrySpec, WorkspaceDepObserved,
-    WorkspaceDepSpec, WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
+    CrateDepEdgeSpec, CrateDepObserved, CratePackageObserved, OwnerEntryObserved, OwnerEntrySpec,
+    WorkspaceDepObserved, WorkspaceDepSpec, WorkspacePackageFields, WorkspaceStore,
+    WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
     BlocksLock, CatalogSourceKind, InstallMode, LocalOwner, LockedBlock, LockedFile, UpdatePolicy,
@@ -519,12 +520,34 @@ impl WorkspaceStore for FsWorkspaceStore {
             }
         }
 
-        // Inspect each workspace member's Cargo.toml `[dependencies]` and `[target.*.dependencies]` edges.
+        // Inspect each workspace member's Cargo.toml `[package]`, `[dependencies]`, and `[target.*.dependencies]`.
         for member in &snap.workspace_members {
             let crate_cargo_rel = format!("{workspace_root}/{member}/Cargo.toml");
             if let Some(raw) = self.read_file(&crate_cargo_rel)?
                 && let Ok(table) = raw.parse::<toml::Table>()
             {
+                if let Some(pkg) = table.get("package").and_then(toml::Value::as_table) {
+                    let inherits = |key: &str| {
+                        pkg.get(key)
+                            .and_then(toml::Value::as_table)
+                            .and_then(|t| t.get("workspace"))
+                            .and_then(toml::Value::as_bool)
+                            .unwrap_or(false)
+                    };
+                    snap.crate_packages.insert(
+                        member.clone(),
+                        CratePackageObserved {
+                            name: pkg
+                                .get("name")
+                                .and_then(toml::Value::as_str)
+                                .map(str::to_string),
+                            version_workspace: inherits("version"),
+                            edition_workspace: inherits("edition"),
+                            rust_version_workspace: inherits("rust-version"),
+                            license_workspace: inherits("license"),
+                        },
+                    );
+                }
                 let mut edges = Vec::new();
                 if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
                     collect_observed_crate_edges(deps, None, &mut edges);
@@ -847,8 +870,21 @@ impl RawBlocksLock {
     }
 
     fn into_domain(self) -> Result<BlocksLock> {
+        if self.schema_version != 1 {
+            return Err(HachiError::InvalidManifest(format!(
+                "unsupported blocks.lock.toml schema_version {} (expected 1)",
+                self.schema_version
+            )));
+        }
         let mut blocks = BTreeMap::new();
         for (k, v) in self.blocks {
+            let expected_key = BlocksLock::key(&v.target, &v.id);
+            if k != expected_key {
+                return Err(HachiError::InvalidManifest(format!(
+                    "blocks.lock.toml key '{k}' does not match expected '{expected_key}' for id='{}' target='{}'",
+                    v.id, v.target
+                )));
+            }
             let mode = InstallMode::parse(&v.mode).ok_or_else(|| {
                 HachiError::InvalidManifest(format!("invalid locked mode '{}'", v.mode))
             })?;

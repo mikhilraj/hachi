@@ -175,16 +175,60 @@ fn create_self_contained_clock_distribution(
         ),
         (
             "runtime/crates/clock/domain/src/lib.rs",
-            r#"/*
+            r####"//! Purpose: Exposes the pure domain clock module tree (errors, interfaces, models) with
+//! zero external dependencies so domain and application crates depend strictly on abstract
+//! clock contracts rather than operating-system time APIs across backend, SDK, and runtime
+//! targets.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Title: Clock Domain Errors Module
+
+Module Description: Declares the domain clock errors submodule containing the pure ClockError
+enum without leaking operating-system or third-party provider failure types into domain and
+application crates across any workspace consuming this clock port.
+
 Purpose: Declares the domain clock errors submodule containing the pure ClockError enum
 without leaking operating-system or third-party provider failure types into domain and
-application crates across any workspace consuming this clock port.
+application crates across any workspace consuming this clock port in backend, SDK, and
+runtime architectures while keeping failure semantics explicit, portable, and zero-dependency.
+
+Architecture Layer: Domain layer (shared clock capability).
+
+Bounded Context: Shared portable wall-clock and deterministic time observation context.
+
+Domain Responsibility: Exposes pure clock observation failure variants used by domain ports
+and application workflows without exposing platform-specific system time errors.
+
+Business Rules:
+- Clock observation errors must remain pure domain outcomes with zero external crate types.
+- No operating-system error text or std::time::SystemTimeError may cross the domain boundary.
+
+Cross-Cutting Usage: Imported by application services, domain ports, and infrastructure clock
+adapters translating host time failures into portable domain outcomes.
+
+Key Constants: No standalone numeric constants are declared in this module; it exports pure typed domain error items exclusively.
+
+Usage Guidelines:
+- Depend on ClockError through the crate root re-export or errors submodule in application code.
+- Translate provider errors into ClockError strictly inside the owning infrastructure adapter.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -193,15 +237,44 @@ Related_tickets: N/A
 pub mod errors;
 
 /*
+Module Title: Clock Domain Interfaces Module
+
+Module Description: Declares the domain clock interfaces submodule containing the inward
+Hexagonal ClockPort trait implemented by concrete infrastructure providers and deterministic
+test doubles while keeping business logic decoupled from host system clocks.
+
 Purpose: Declares the domain clock interfaces submodule containing the inward Hexagonal
 ClockPort trait implemented by concrete infrastructure providers and deterministic test
-doubles while keeping business logic decoupled from host system clocks.
+doubles while keeping business logic decoupled from host system clocks across backend,
+SDK, and runtime workspaces with zero external dependencies.
+
+Architecture Layer: Domain layer (shared clock capability).
+
+Bounded Context: Shared portable wall-clock and deterministic time observation context.
+
+Domain Responsibility: Defines the abstract inward port boundary through which domain and
+application logic observes UTC wall-clock time without importing std::time.
+
+Business Rules:
+- Domain and application crates must read wall-clock time solely through ClockPort.
+- Concrete host-clock implementations must live strictly in the infrastructure layer.
+
+Cross-Cutting Usage: Consumed as &dyn ClockPort or generic bounds by every application use
+case and implemented solely by infrastructure live and test clock adapters.
+
+Key Constants: No standalone numeric constants are declared in this module; it exports abstract Hexagonal clock port trait definitions exclusively.
+
+Usage Guidelines:
+- Inject ClockPort into application use cases via constructor or parameter dependency injection.
+- Never call SystemTime::now directly from domain or application crates.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -210,15 +283,44 @@ Related_tickets: N/A
 pub mod interfaces;
 
 /*
+Module Title: Clock Domain Models Module
+
+Module Description: Declares the domain clock models submodule containing the immutable UTC
+Timestamp value object and saturating millisecond arithmetic helpers shared cleanly across
+pure domain entities and portable runtime state transitions.
+
 Purpose: Declares the domain clock models submodule containing the immutable UTC Timestamp
 value object and saturating millisecond arithmetic helpers shared cleanly across pure
-domain entities and portable runtime state transitions.
+domain entities and portable runtime state transitions in backend, SDK, and runtime
+workspaces with zero third-party dependencies.
+
+Architecture Layer: Domain layer (shared clock capability).
+
+Bounded Context: Shared portable wall-clock and deterministic time observation context.
+
+Domain Responsibility: Owns the immutable UTC Unix epoch millisecond Timestamp value object
+and overflow-safe monotonic arithmetic operations used across domain models.
+
+Business Rules:
+- Timestamps represent whole UTC milliseconds since the Unix epoch with saturating arithmetic.
+- Elapsed duration calculations must saturate safely at zero when clocks shift backwards.
+
+Cross-Cutting Usage: Shared across domain aggregates, application leases, expiries, audit
+events, and infrastructure clock adapters translating raw millisecond counts.
+
+Key Constants: No standalone numeric constants are declared in this module; it exports immutable domain Timestamp value objects exclusively.
+
+Usage Guidelines:
+- Construct UTC timestamps explicitly via Timestamp::from_unix_millis and inspect raw milliseconds strictly through as_unix_millis across serialization, wire protocol, and adapter layers.
+- Use saturating_add_millis and saturating_elapsed_since for every deadline, lease expiry, and TTL calculation so arithmetic never wraps or panics on backward host clock adjustments.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -229,21 +331,69 @@ pub mod models;
 pub use errors::ClockError;
 pub use interfaces::ClockPort;
 pub use models::Timestamp;
-"#
-            .into(),
+"####.into(),
         ),
         (
             "runtime/crates/clock/domain/src/errors/mod.rs",
-            r#"/*
+            r####"//! Purpose: Groups pure domain clock error types inside the errors module directory so
+//! callers import ClockError through a clean module boundary with zero external dependencies.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Title: Clock Error Submodule Declaration
+
+Module Description: Declares the clock_error submodule holding the pure domain ClockError enum
+and its standard Display and Error trait implementations so domain and application callers
+handle wall-clock observation failures explicitly, deterministically, and portably.
+
 Purpose: Declares the clock_error submodule holding the pure domain ClockError enum and
 its standard Display and Error trait implementations so domain and application callers
-handle clock observation failures explicitly and portably.
+handle clock observation failures explicitly and portably across backend, SDK, and runtime
+targets without depending on operating-system error representations.
+
+Architecture Layer: Domain layer (errors module).
+
+Bounded Context: Shared portable wall-clock and deterministic time observation context.
+
+Domain Responsibility: Organizes and re-exports the ClockError failure vocabulary representing
+out-of-range or pre-epoch wall-clock observations for all consumers of ClockPort.
+
+Business Rules Enforced:
+- Clock failures must be represented explicitly via typed domain error variants rather than panics.
+- Error variants must remain free of infrastructure details or unstructured diagnostic strings.
+
+Error Categories:
+- Epoch Range Failures: host wall clock positioned before the Unix epoch (BeforeUnixEpoch).
+- Numeric Capacity Failures: millisecond duration exceeding u64 bounds (TimestampOverflow).
+
+Error Context: Surfaced whenever ClockPort::now observes a host operating-system wall clock positioned outside the valid unsigned 64-bit Unix epoch millisecond domain, allowing calling services to reject time-sensitive mutations explicitly rather than operating on corrupted timestamps.
+
+Key Errors:
+- ClockError::BeforeUnixEpoch: host system clock reports an instant earlier than 1970-01-01T00:00:00Z.
+- ClockError::TimestampOverflow: elapsed Unix milliseconds exceed u64::MAX capacity.
+
+Recovery Patterns:
+- Log the domain failure category at the application boundary and abort time-sensitive mutations.
+- Surface a host-clock skew diagnostic to operators rather than falling back to zero silently.
+
+Usage Context: Re-exported by errors/mod.rs and the domain crate root so application handlers, domain services, and owning infrastructure clock adapters share one canonical error type when mapping host wall-clock anomalies across backend, SDK, and runtime boundaries.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -252,21 +402,67 @@ Related_tickets: N/A
 pub mod clock_error;
 
 pub use clock_error::ClockError;
-"#
-            .into(),
+"####.into(),
         ),
         (
             "runtime/crates/clock/domain/src/errors/clock_error.rs",
-            r#"/*
-Purpose: Represents domain-level wall-clock failure states returned when the host operating
-system clock reports a timestamp before Unix epoch or outside the representable 64-bit
-millisecond range during portable runtime execution.
+            r####"//! Purpose: Defines the pure domain ClockError enum capturing unobservable or out-of-range
+//! wall-clock readings without leaking operating-system or provider-specific failure types
+//! across the domain layer boundary.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+use std::fmt;
+
+/*
+Purpose: ClockError is the dedicated pure domain error enum for wall-clock observation
+through ClockPort across backend, SDK, and runtime workspaces. It captures the two concrete
+domain outcomes that prevent constructing a valid unsigned UTC Unix epoch millisecond
+Timestamp: a host system clock positioned before the Unix epoch or an elapsed millisecond
+count exceeding unsigned 64-bit integer capacity. Keeping ClockError as a small Copy enum
+derived with Clone, Copy, Debug, Eq, and PartialEq guarantees zero heap allocation, zero
+third-party dependencies, and strict separation from std::time::SystemTimeError so business
+logic handles clock anomalies explicitly without panicking or coupling to infrastructure.
+
+Error Categories:
+- Epoch Boundary Failures: host system clock reports a time preceding 1970-01-01T00:00:00Z (BeforeUnixEpoch).
+- Numeric Overflow Failures: elapsed milliseconds exceed representable unsigned 64-bit capacity (TimestampOverflow).
+
+Business Implications:
+- Prevents silent fallback to epoch zero which would corrupt lease expiries, audit ordering, and TTL checks.
+- Keeps time-dependent domain workflows panic-free even on misconfigured devices with backward host clocks.
+- Allows application boundaries to reject sensitive state transitions cleanly when wall-clock integrity fails.
+
+Recovery Guidance:
+- Epoch Boundary Failures: reject the time-sensitive operation, surface a host clock skew warning, and retry only after host NTP synchronization.
+- Numeric Overflow Failures: treat as a severe host clock misconfiguration, abort the write, and alert operators or the host runtime.
+
+Usage Context: Returned by ClockPort::now implementations in infrastructure adapters and
+matched by application services validating wall-clock availability before stamping domain records.
+
+Variants:
+- BeforeUnixEpoch: indicates the host wall clock reported an instant prior to Unix epoch.
+- TimestampOverflow: indicates the millisecond count since Unix epoch exceeded u64::MAX.
+
+Generics:
+None - ClockError declares no generic type parameters.
+
+Lifetimes:
+None - ClockError is a Copy value type with no lifetime parameters.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -277,21 +473,128 @@ pub enum ClockError {
     BeforeUnixEpoch,
     TimestampOverflow,
 }
-"#
-            .into(),
+
+impl fmt::Display for ClockError {
+    /*
+    Purpose: Formats this ClockError variant into a concise, deterministic, human-readable
+    diagnostic message written directly to the caller's formatter without allocating
+    intermediate heap strings or leaking operating-system error types across domain
+    boundaries. This implementation ensures every logging facade, test assertion, and
+    application error wrapper renders stable, predictable descriptions for both pre-epoch
+    and millisecond-overflow clock failures across all supported Rust targets.
+
+    Algorithm:
+    Straightforward implementation matching each ClockError variant directly to its static
+    diagnostic string literal via f.write_str.
+
+    Parameters:
+    - f: Target mutable formatter receiving the rendered static diagnostic text.
+
+    Returns:
+    fmt::Result indicating whether writing the static diagnostic message to the formatter succeeded.
+
+    Error Handling:
+    Propagates fmt::Error directly from Formatter::write_str if the underlying output sink fails.
+
+    Pre/Post Conditions:
+    - Pre: Caller supplies a valid mutable std::fmt::Formatter sink.
+    - Post: Writes exact static diagnostic text for the active variant without mutating self.
+
+    Side Effects:
+    - Writes UTF-8 diagnostic characters into the caller-supplied formatter buffer.
+
+    Performance:
+    O(1) time and zero heap allocations using static string slices.
+
+    Generics:
+    None - fmt declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the elided anonymous lifetime on the standard fmt::Formatter reference.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeUnixEpoch => f.write_str("system clock returned time before Unix epoch"),
+            Self::TimestampOverflow => f.write_str("clock timestamp overflowed u64 milliseconds"),
+        }
+    }
+}
+
+impl std::error::Error for ClockError {}
+"####.into(),
         ),
         (
             "runtime/crates/clock/domain/src/interfaces/mod.rs",
-            r#"/*
+            r####"//! Purpose: Groups inward Hexagonal domain clock port traits inside the interfaces module
+//! directory so application and infrastructure crates depend strictly on abstract contracts.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Purpose: Declares and re-exports the clock_port submodule containing the inward
+Hexagonal ClockPort domain trait so backend, SDK, and runtime workspaces decouple every
+time-dependent domain service and application workflow from host operating-system clocks.
+Live operating-system adapters and atomic deterministic test doubles implement this trait
+strictly inside the owning shared infrastructure crate with zero third-party dependencies
+leaking into pure domain crates.
+
 Purpose: Declares the clock_port submodule exporting the inward Hexagonal ClockPort trait
 implemented by live operating-system clock adapters and deterministic test doubles inside
-the infrastructure layer without coupling callers to std::time.
+the infrastructure layer without coupling callers to std::time or external packages across
+backend, SDK, and runtime targets.
+
+Contract Philosophy: Wall-clock observation is an impure external host dependency that
+breaks determinism whenever invoked directly inside business rules or application use
+cases. Modeling time access strictly as a narrow, pure, object-safe inward trait with
+Send + Sync bounds keeps domain logic reproducible under unit testing, isolates platform
+clock calls inside infrastructure adapters, and preserves clean dependency inversion across
+every target workspace without introducing framework or third-party runtime crates.
+
+Design Principles:
+- Keep the port minimal with a single infallible-signature or typed-Result read operation.
+- Enforce Send + Sync so shared clock adapters work seamlessly across async runtimes and threads.
+- Keep zero external crate dependencies on the trait definition and its return types.
+
+Key Contracts:
+- ClockPort: inward Hexagonal trait returning Result<Timestamp, ClockError> for current UTC time.
+
+Implementation Location: Implemented strictly inside the owning shared infrastructure clock
+crate (SystemClock for host wall time and FixedClock for deterministic tests).
+
+Related Modules:
+- errors::clock_error: defines ClockError returned when host time is out of valid bounds.
+- models::timestamp: defines the immutable UTC Timestamp value object returned by ClockPort.
+
+Usage Patterns:
+- Accept &dyn ClockPort, Arc<dyn ClockPort>, or generic ClockPort bounds in application services,
+  lease managers, and domain workflows so production composition roots inject SystemClock
+  without altering business logic.
+- Inject FixedClock inside unit and integration tests to anchor initial timestamps explicitly
+  and advance simulated time deterministically across threads without sleeping or flaking.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -300,24 +603,75 @@ Related_tickets: N/A
 pub mod clock_port;
 
 pub use clock_port::ClockPort;
-"#
-            .into(),
+"####.into(),
         ),
         (
             "runtime/crates/clock/domain/src/interfaces/clock_port.rs",
-            r#"use crate::errors::ClockError;
-use crate::models::Timestamp;
+            r####"//! Purpose: Declares the inward Hexagonal domain ClockPort trait so domain services and
+//! application workflows observe wall-clock time strictly through an abstract interface
+//! decoupled from standard-library system time and concrete runtime providers.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+use crate::{ClockError, Timestamp};
 
 /*
-Purpose: Defines the portable hexagonal domain port for reading the current UTC millisecond
-timestamp from any deterministic test clock or host system wall clock without leaking runtime
-infrastructure details into domain and application layers.
+Description: ClockPort is the inward Hexagonal domain port trait through which domain
+services, application use cases, and portable runtime workflows observe the current UTC
+wall-clock instant as an immutable Timestamp value object. Declaring this port as a
+Send + Sync object-safe trait inside the zero-dependency domain crate ensures business
+logic never calls std::time::SystemTime::now directly, while concrete infrastructure
+adapters supply either live host wall-clock reads or deterministic atomic test clocks
+without changing application code or violating dependency direction rules.
+
+Purpose: Inward Hexagonal domain port for observing current UTC wall-clock time as a pure
+Timestamp value object while allowing infrastructure layers to supply live operating-system
+clocks or deterministic test doubles without altering business rules across backend, SDK,
+and runtime workspaces.
+
+Contract Guarantees:
+- Implementations must be thread-safe (Send + Sync) and free of panics on valid host clocks.
+- Every successful observation returns whole UTC milliseconds since the Unix epoch.
+- Out-of-range host wall clocks return explicit ClockError variants rather than silently clamping.
+
+Implementation Responsibilities:
+- Live adapters must read host UTC wall time and translate system clock errors to ClockError.
+- Test doubles must provide deterministic atomic reads without touching operating-system time.
+
+Persistence Rules:
+ClockPort defines a strictly read-only transient wall-clock observation boundary that
+never owns database connections, filesystem handles, or durable transaction state. Any
+implementation must refrain from writing records, creating sidecar files, mutating
+persistent caches, or opening storage locks during time reads. Callers that persist
+timestamps returned by ClockPort are solely responsible for transactional ordering and
+durable storage within their respective repository boundaries across backend, SDK, and
+runtime workspaces.
+
+Usage Context: Injected as &dyn ClockPort, Arc<dyn ClockPort>, or generic bounds into
+application services, lease validators, and audit-stamping workflows.
+
+Methods:
+- now(&self) -> Result<Timestamp, ClockError>: reads the current UTC wall-clock instant.
+
+Generics:
+None - ClockPort declares no generic type parameters.
+
+Lifetimes:
+None - ClockPort introduces no explicit lifetime parameters.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -325,21 +679,85 @@ Related_tickets: N/A
 */
 pub trait ClockPort: Send + Sync {
     /*
+    Description: Observes the current UTC wall-clock instant through this abstract Hexagonal
+    domain port and returns an immutable Timestamp value object representing whole
+    milliseconds elapsed since the Unix epoch. Isolating time reads behind this method
+    enables deterministic testing with FixedClock and clean error handling whenever host
+    system clocks drift prior to the Unix epoch or exceed representable millisecond bounds.
+
     Purpose: Observes the current UTC wall-clock instant through this Hexagonal domain port
     so business rules and application workflows read consistent millisecond timestamps
-    without coupling directly to operating-system time APIs.
+    without coupling directly to operating-system time APIs across backend, SDK, and
+    runtime targets.
+
+    Algorithm:
+    Concrete infrastructure adapters read either the host operating-system UTC wall clock
+    via std::time::SystemTime::now() or an in-memory sequentially consistent atomic counter,
+    validate Unix epoch millisecond bounds, and return either Timestamp or a typed ClockError
+    without mutating domain state or panicking.
+
+    Parameters:
+    None - this method takes only the shared receiver reference (&self) with no explicit arguments.
 
     Returns:
-    Result<Timestamp, ClockError> containing the current UTC wall-clock timestamp.
+    Result<Timestamp, ClockError> containing an immutable UTC Unix epoch millisecond Timestamp
+    value object on success, or a typed ClockError variant whenever the host wall clock falls
+    before the Unix epoch or overflows representable 64-bit millisecond bounds.
 
     Errors:
     Returns ClockError::BeforeUnixEpoch or ClockError::TimestampOverflow when the host clock is out of range.
 
+    Persistence Errors:
+    No storage or database persistence errors can occur during ClockPort::now because wall-clock
+    observation reads transient operating-system time or an in-memory atomic counter exclusively
+    without opening files, sockets, or database transactions.
+
+    Persistence Impact:
+    Zero persistent storage impact occurs when invoking ClockPort::now; reading wall-clock time
+    writes no database rows, appends no WAL frames, touches no local filesystem paths, and
+    creates no transactional or schema side effects across any workspace layer.
+
+    Persistence Rules:
+    This port enforces a strictly read-only transient observation contract across backend, SDK,
+    and runtime workspaces: implementations must never persist timestamps to disk, mutate
+    database state, acquire storage locks, or couple host wall-clock reads to repository
+    transactions or durable caches during execution.
+
+    Persistence Standards:
+    Pure in-memory and OS-clock boundary with no schema, migration, or storage serialization requirements.
+
+    Validation Steps:
+    1. Read the underlying host clock or deterministic counter without panicking.
+    2. Verify the elapsed duration is at or after the Unix epoch and fits within u64 milliseconds.
+
+    Pre-conditions:
+    - The concrete clock adapter has been initialized cleanly by the composition root or deterministic
+      test harness and remains valid for shared concurrent read access through &self.
+
+    Post-conditions:
+    - Returns either an immutable UTC Unix epoch millisecond Timestamp value object or an explicit
+      typed ClockError variant without mutating domain state, panicking, or performing storage writes.
+
+    Side Effects:
+    Read-only observation with zero mutation to domain state, global variables, or persistent storage.
+
+    Performance:
+    O(1) time and zero heap allocations; live reads perform a single OS clock syscall or vDSO read.
+
+    Thread Safety:
+    Safe for concurrent calls from multiple threads via the trait's Send + Sync supertraits.
+
+    Generics:
+    None - now declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
+
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
@@ -347,21 +765,59 @@ pub trait ClockPort: Send + Sync {
     */
     fn now(&self) -> Result<Timestamp, ClockError>;
 }
-"#
-            .into(),
+"####.into(),
         ),
         (
             "runtime/crates/clock/domain/src/models/mod.rs",
-            r#"/*
+            r####"//! Purpose: Groups pure domain clock value objects inside the models module directory so
+//! domain and application crates share immutable UTC timestamp semantics with zero external
+//! dependencies.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Title: Clock Domain Timestamp Model Submodule
+
+Module Description: Declares the timestamp submodule holding the immutable UTC Timestamp
+value object and saturating millisecond arithmetic helpers shared cleanly across pure
+domain entities, application use cases, and portable runtime workflows with zero external
+dependencies.
+
 Purpose: Declares the timestamp submodule holding the immutable UTC Timestamp value object
 and saturating millisecond arithmetic helpers shared cleanly across pure domain entities
-and portable runtime workflows with zero external dependencies.
+and portable runtime workflows with zero external dependencies across backend, SDK, and
+runtime targets.
+
+Architecture Layer: Domain layer (models module).
+
+Bounded Context: Shared portable wall-clock and deterministic time observation context.
+
+Domain Responsibility: Encapsulates whole UTC Unix epoch millisecond representation, ordering,
+equality, and overflow-safe saturating millisecond arithmetic inside an immutable value type.
+
+Business Rules:
+- Timestamp arithmetic must always saturate cleanly at zero and u64::MAX without wrapping.
+- Internal millisecond representation remains private behind from_unix_millis and as_unix_millis.
+
+Key Aggregates:
+- Timestamp (value object): immutable whole UTC Unix epoch millisecond timestamp supporting
+  const construction, ordering, display formatting, and saturating deadline arithmetic.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -370,81 +826,410 @@ Related_tickets: N/A
 pub mod timestamp;
 
 pub use timestamp::Timestamp;
-"#
-            .into(),
+"####.into(),
         ),
         (
             "runtime/crates/clock/domain/src/models/timestamp.rs",
-            r#"/*
-Purpose: Immutable UTC millisecond timestamp value object encapsulating unsigned milliseconds
-since Unix epoch with saturating arithmetic and zero external dependencies for portable
-domain models and application workflows.
+            r####"//! Purpose: Defines the pure domain UTC Timestamp value object and saturating millisecond
+//! arithmetic so domain entities and application workflows compare and advance time without
+//! depending on operating-system clocks or third-party crates.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+use std::fmt;
+
+/*
+Purpose: Timestamp is the dedicated immutable pure domain value object representing whole
+UTC milliseconds elapsed since the Unix epoch (1970-01-01T00:00:00Z) across backend, SDK,
+and runtime workspaces that do not already share a workspace kernel Timestamp type.
+Encapsulating the private u64 millisecond count strictly behind explicit from_unix_millis
+and as_unix_millis methods enforces unit clarity at compile time, prevents accidental
+mixing of seconds and milliseconds, and provides overflow-safe saturating_add_millis and
+backward-clock-safe saturating_elapsed_since arithmetic with zero heap allocations, zero
+third-party crates, and total value-based ordering and hashing semantics across every layer.
+
+Aggregate Boundaries: Standalone immutable value object owned by the shared clock domain
+context; embedded by value inside domain aggregates, lease records, expiry tokens, and
+audit envelopes across bounded contexts without managing an independent aggregate lifecycle
+or identity, and freely copied across threads and application boundaries.
+
+Business Rules:
+- All timestamps represent whole UTC milliseconds elapsed since 1970-01-01T00:00:00Z.
+- Forward millisecond addition saturates cleanly at u64::MAX without overflowing or panicking.
+- Elapsed duration subtraction saturates safely at zero when comparing against a later instant.
+
+Invariants:
+- Value is immutable after construction and freely copyable across threads and layers.
+- Ordering (Ord/PartialOrd) and hashing (Hash/Eq) match exact unsigned millisecond chronology.
+
+Implements:
+Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, and fmt::Display.
+
+Fields:
+- unix_millis (private u64): stores the exact count of whole UTC milliseconds elapsed since
+  the Unix epoch (1970-01-01T00:00:00Z), kept private so all external construction, inspection,
+  and saturating arithmetic flows strictly through the published Timestamp methods.
+
+Methods:
+- from_unix_millis(u64) -> Self: constructs a Timestamp from whole UTC milliseconds.
+- as_unix_millis(self) -> u64: returns the stored UTC Unix epoch millisecond count.
+- saturating_add_millis(self, u64) -> Self: adds a duration clamped at u64::MAX.
+- saturating_elapsed_since(self, Self) -> u64: computes non-negative elapsed milliseconds.
+- fmt(&self, &mut Formatter) -> fmt::Result: renders whole milliseconds with an ms suffix.
+
+Generics:
+None - Timestamp declares no generic type parameters.
+
+Lifetimes:
+None - Timestamp is a Copy value object with no lifetime parameters.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
 Related_tickets: N/A
 */
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct Timestamp(u64);
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Timestamp {
+    unix_millis: u64,
+}
 
 impl Timestamp {
     /*
-    Purpose: Constructs a UTC millisecond Timestamp value object directly from an unsigned
-    64-bit count of milliseconds elapsed since the Unix epoch without allocation or runtime
-    overhead in portable domain code.
+    Purpose: Constructs an immutable Timestamp value object directly from a caller-supplied
+    whole UTC Unix epoch millisecond count without performing heap allocation, system clock
+    I/O, or fallible parsing. Exposing a const constructor preserves unit clarity at compile
+    time so pure domain entities, deterministic test fixtures, and infrastructure clock
+    adapters wrap raw unsigned millisecond counts consistently across backend, SDK, and
+    runtime workspaces.
 
     Parameters:
-    - millis: Unsigned 64-bit count of milliseconds elapsed since Unix epoch.
+    - unix_millis: Whole UTC milliseconds elapsed since the Unix epoch.
 
     Returns:
-    Self representing the constructed immutable UTC millisecond Timestamp value object.
+    Self representing the constructed immutable UTC Timestamp value object.
+
+    Business Rules Applied:
+    - Wraps whole UTC Unix epoch milliseconds without implicit unit scaling or timezone offset.
+
+    Business Impact:
+    Prevents seconds-versus-milliseconds confusion across domain deadlines and event stamps.
+
+    Domain Errors:
+    None - constructing a Timestamp from any u64 value is infallible.
+
+    Validation Steps:
+    1. Accept any valid u64 millisecond count directly into the private unix_millis field.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides whole UTC milliseconds since Unix epoch.
+    - Post: Returned Timestamp preserves the exact unix_millis value via as_unix_millis.
+
+    Side Effects:
+    None - pure const value construction with no state mutation.
+
+    Performance:
+    O(1) zero-cost const construction compiled to a single register move.
+
+    Thread Safety:
+    Pure value construction; safe to invoke concurrently from any thread or const context.
+
+    Generics:
+    None - from_unix_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - from_unix_millis introduces no lifetime parameters.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
+    #[must_use]
     #[inline]
-    pub const fn from_unix_millis(millis: u64) -> Self {
-        Self(millis)
+    pub const fn from_unix_millis(unix_millis: u64) -> Self {
+        Self { unix_millis }
     }
 
     /*
-    Purpose: Returns the raw unsigned 64-bit count of milliseconds elapsed since Unix epoch
-    stored inside this Timestamp value object for serialization, ordering, and wire-protocol
-    conversions across layers.
+    Purpose: Exposes the underlying whole UTC Unix epoch millisecond count stored inside
+    this immutable Timestamp value object so infrastructure adapters, wire serializers, and
+    audit loggers inspect raw millisecond time without breaking encapsulation or exposing a
+    public tuple field. Providing a const, inline accessor guarantees zero runtime overhead
+    across hot paths while preserving a stable domain contract across backend, SDK, and
+    runtime targets.
+
+    Parameters:
+    None - takes only the Copy value receiver (self) with no explicit arguments.
 
     Returns:
-    u64 holding the raw UTC Unix epoch millisecond count stored in this timestamp.
+    u64 holding the whole UTC milliseconds elapsed since the Unix epoch.
+
+    Business Rules Applied:
+    - Exposes canonical UTC millisecond units without timezone conversion or mutation.
+
+    Business Impact:
+    Ensures wire DTOs, storage columns, and tests serialize consistent millisecond chronology.
+
+    Domain Errors:
+    None - reading the stored u64 millisecond count is infallible.
+
+    Validation Steps:
+    1. Return the encapsulated unix_millis field verbatim.
+
+    Pre/Post Conditions:
+    - Pre: Self is a valid Timestamp value object.
+    - Post: Returns the exact unsigned millisecond value supplied at construction.
+
+    Side Effects:
+    None - pure const read with zero side effects.
+
+    Performance:
+    O(1) zero-cost inline register read with zero allocations.
+
+    Thread Safety:
+    Pure Copy value read; safe to invoke concurrently from any thread.
+
+    Generics:
+    None - as_unix_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - as_unix_millis introduces no lifetime parameters.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
+    #[must_use]
     #[inline]
     pub const fn as_unix_millis(self) -> u64 {
-        self.0
+        self.unix_millis
+    }
+
+    /*
+    Purpose: Advances this immutable Timestamp forward by a caller-supplied millisecond
+    duration using saturating unsigned 64-bit arithmetic, clamping cleanly at u64::MAX
+    instead of wrapping or panicking. This helper lets domain policies compute lease
+    expiries, retry deadlines, and cache TTL bounds safely across pure domain logic without
+    relying on checked-overflow boilerplate or risking arithmetic wrap-around vulnerabilities.
+
+    Parameters:
+    - delta_millis: Millisecond duration to add monotonically to this timestamp.
+
+    Returns:
+    Self representing the advanced Timestamp clamped cleanly at u64::MAX milliseconds.
+
+    Business Rules Applied:
+    - Deadlines and expiries advance monotonically and saturate at u64::MAX on overflow.
+
+    Business Impact:
+    Prevents integer wrap-around from turning far-future deadlines into expired timestamps.
+
+    Domain Errors:
+    None - saturating addition is total and infallible for all u64 inputs.
+
+    Validation Steps:
+    1. Compute self.unix_millis.saturating_add(delta_millis) without overflow panics.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides a non-negative millisecond offset.
+    - Post: Returned Timestamp is greater than or equal to self and at most u64::MAX.
+
+    Side Effects:
+    None - pure const arithmetic returning a new value without mutating self.
+
+    Performance:
+    O(1) single-instruction saturating integer addition with zero allocations.
+
+    Thread Safety:
+    Pure Copy value computation; safe for concurrent invocation from any thread.
+
+    Generics:
+    None - saturating_add_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - saturating_add_millis introduces no lifetime parameters.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    #[inline]
+    pub const fn saturating_add_millis(self, delta_millis: u64) -> Self {
+        Self {
+            unix_millis: self.unix_millis.saturating_add(delta_millis),
+        }
+    }
+
+    /*
+    Purpose: Computes the non-negative elapsed milliseconds between an earlier baseline
+    Timestamp and this Timestamp, saturating safely to zero whenever wall-clock NTP
+    adjustments move host time backwards. Using saturating subtraction ensures timeout
+    checks, rate-limit windows, and retry age measurements stay deterministic and completely
+    free of underflow panics in domain and application workflows.
+
+    Parameters:
+    - earlier: Baseline Timestamp subtracted from this Timestamp.
+
+    Returns:
+    u64 holding non-negative elapsed milliseconds saturated cleanly at zero.
+
+    Business Rules Applied:
+    - Backward wall-clock jumps yield zero elapsed milliseconds rather than underflowing.
+
+    Business Impact:
+    Keeps TTL expiration and latency age guards stable across host clock adjustments.
+
+    Domain Errors:
+    None - saturating subtraction is total and infallible for all Timestamp pairs.
+
+    Validation Steps:
+    1. Compute self.unix_millis.saturating_sub(earlier.unix_millis) clamped at zero.
+
+    Pre/Post Conditions:
+    - Pre: Both self and earlier are valid Timestamp value objects.
+    - Post: Returns zero if self <= earlier, otherwise exact difference in milliseconds.
+
+    Side Effects:
+    None - pure const calculation with zero state mutations.
+
+    Performance:
+    O(1) single-instruction saturating subtraction with zero allocations.
+
+    Thread Safety:
+    Pure Copy value computation; safe for concurrent invocation from any thread.
+
+    Generics:
+    None - saturating_elapsed_since declares no generic type parameters.
+
+    Lifetimes:
+    None - saturating_elapsed_since introduces no lifetime parameters.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    #[inline]
+    pub const fn saturating_elapsed_since(self, earlier: Self) -> u64 {
+        self.unix_millis.saturating_sub(earlier.unix_millis)
     }
 }
-"#
-            .into(),
+
+impl fmt::Display for Timestamp {
+    /*
+    Purpose: Formats this immutable Timestamp as its raw whole UTC millisecond count
+    followed by the literal `ms` suffix directly into the caller-supplied formatter without
+    allocating temporary heap strings or importing calendar formatting crates. Keeping
+    Display minimal, unambiguous, and deterministic ensures structured diagnostics and test
+    assertions remain consistent across backend, SDK, and runtime targets.
+
+    Parameters:
+    - f: Target mutable formatter receiving the rendered millisecond timestamp text.
+
+    Returns:
+    fmt::Result indicating whether writing the formatted millisecond representation succeeded.
+
+    Business Rules Applied:
+    - Renders canonical numeric UTC milliseconds with an explicit `ms` unit suffix.
+
+    Business Impact:
+    Prevents ambiguous unitless timestamps in diagnostic logs and assertion failures.
+
+    Domain Errors:
+    None - formatting failures propagate only fmt::Error from the destination sink.
+
+    Validation Steps:
+    1. Write self.unix_millis followed by `ms` directly into the formatter.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides a valid mutable std::fmt::Formatter target.
+    - Post: Writes decimal milliseconds plus `ms` without mutating self.
+
+    Side Effects:
+    - Writes UTF-8 characters into the caller-supplied formatter buffer.
+
+    Performance:
+    O(1) bounded integer formatting with zero heap allocations.
+
+    Thread Safety:
+    Takes an immutable &self reference; safe for concurrent formatting across threads.
+
+    Generics:
+    None - fmt declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the elided anonymous lifetime on the standard fmt::Formatter reference.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}ms", self.unix_millis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_arithmetic_is_monotonic_and_saturating() {
+        let t0 = Timestamp::from_unix_millis(1_700_000_000_000);
+        let t1 = t0.saturating_add_millis(250);
+        assert_eq!(t1.as_unix_millis(), 1_700_000_000_250);
+        assert_eq!(t1.saturating_elapsed_since(t0), 250);
+        assert_eq!(t0.saturating_elapsed_since(t1), 0);
+        assert_eq!(
+            Timestamp::from_unix_millis(u64::MAX).saturating_add_millis(10),
+            Timestamp::from_unix_millis(u64::MAX)
+        );
+    }
+}
+"####.into(),
         ),
         (
             "runtime/crates/clock/infrastructure/Cargo.toml",
@@ -460,19 +1245,68 @@ impl Timestamp {
         ),
         (
             "runtime/crates/clock/infrastructure/src/adapters/provider.rs",
-            r#"use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+            r####"//! Purpose: Implements raw operating-system and atomic fixed wall-clock millisecond
+//! primitives so consumer workspaces with an existing kernel Timestamp type can adapt
+//! wall-clock observation cleanly without introducing duplicate domain Timestamp types.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: 20th-Dec-2026
+//! Updated_by: Rusty
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+use std::fmt;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /*
-Purpose: Enumerates low-level host wall-clock failure modes reported by the zero-dependency
-standard-library clock provider when converting host `SystemTime` values into UTC millisecond
-integers across operating systems.
+Purpose: StdClockError is the dedicated low-level infrastructure error enum representing
+host operating-system wall-clock observation failures before an owning adapter translates
+them into a consumer workspace's domain ClockError or signed kernel timestamp fallback
+policy. Separating StdClockError cleanly from domain error vocabularies ensures raw
+std::time::SystemTimeError details never leak past the provider layer while preserving
+exact, exhaustive distinction between pre-epoch host system clocks and 64-bit millisecond
+capacity overflows with zero heap allocations, zero panics, and zero third-party
+dependencies across backend, SDK, and runtime targets.
+
+Error Categories:
+- Epoch Range Failures: host system time precedes 1970-01-01T00:00:00Z (BeforeUnixEpoch).
+- Numeric Overflow Failures: elapsed milliseconds exceed 64-bit integer range (TimestampOverflow).
+
+Business Implications:
+- Prevents silent epoch-zero fallback in unsigned adapters that would corrupt expiries and audit logs.
+- Preserves clean translation into consumer domain error vocabularies at the adapter boundary.
+
+Caller Implications:
+- Owning infrastructure facades must map StdClockError into the workspace's ClockError or signed fallback policy.
+- Domain and application crates must never import StdClockError directly.
+
+Recovery Guidance:
+- Epoch Range Failures: map to ClockError::BeforeUnixEpoch or use signed conversion when pre-epoch timestamps are valid.
+- Numeric Overflow Failures: map to ClockError::TimestampOverflow and alert host operators of clock skew.
+
+Usage Context: Returned by StdWallClock wall-clock observation methods and matched solely
+inside owning infrastructure clock facades.
+
+Variants:
+- BeforeUnixEpoch: host SystemTime precedes UNIX_EPOCH during unsigned conversion.
+- TimestampOverflow: elapsed or pre-epoch milliseconds exceed target 64-bit integer bounds.
+
+Generics:
+None - StdClockError declares no generic type parameters.
+
+Lifetimes:
+None - StdClockError is a Copy value enum with no lifetime parameters.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -484,16 +1318,149 @@ pub enum StdClockError {
     TimestampOverflow,
 }
 
+impl fmt::Display for StdClockError {
+    /*
+    Description: Formats this StdClockError variant into a deterministic static diagnostic
+    string written directly into the caller-supplied formatter without heap allocation or
+    exposure of std::time::SystemTimeError internals. Keeping provider diagnostics static
+    and concise ensures adapter logs and test assertions stay predictable across all Rust
+    targets.
+
+    Purpose: Formats this StdClockError variant into a human-readable diagnostic message
+    written directly to the supplied formatter without allocating temporary strings or
+    exposing low-level standard-library SystemTimeError types across infrastructure
+    boundaries in backend, SDK, and runtime workspaces.
+
+    Algorithm:
+    Straightforward implementation matching each StdClockError variant to its static string
+    literal via Formatter::write_str.
+
+    External Operations:
+    - Pure in-memory formatting operation; performs zero operating-system or network calls.
+
+    Data Serialization:
+    Plain UTF-8 diagnostic text written directly to the formatter stream without wire encoding.
+
+    Validation Steps:
+    1. Match the active StdClockError variant exhaustively.
+    2. Write the corresponding static diagnostic description to the formatter.
+
+    Parameters:
+    - f: Target mutable formatter receiving the diagnostic error message.
+
+    Returns:
+    fmt::Result indicating whether writing the error message succeeded.
+
+    Side Effects:
+    - Writes UTF-8 characters into the caller-supplied formatter buffer.
+
+    Technical Errors:
+    - std::fmt::Error: returned if the caller's formatter sink rejects the write.
+
+    Domain Errors:
+    None - Display formatting returns fmt::Result rather than domain errors.
+
+    Retry Handling:
+    None - formatting is deterministic and not retried by this method.
+
+    Pre/Post Conditions:
+    - Pre: Caller supplies a valid mutable std::fmt::Formatter sink.
+    - Post: Writes exact static diagnostic text without modifying self.
+
+    Performance:
+    O(1) time and zero heap allocations using static string slices.
+
+    Thread Safety:
+    Takes an immutable &self reference; safe for concurrent calls across threads.
+
+    Technical Standards:
+    Follows standard Rust std::fmt::Display conventions with zero allocations.
+
+    Generics:
+    None - fmt declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the elided anonymous lifetime on the standard fmt::Formatter reference.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeUnixEpoch => f.write_str("host clock precedes Unix epoch"),
+            Self::TimestampOverflow => f.write_str("host clock milliseconds overflowed u64"),
+        }
+    }
+}
+
+impl std::error::Error for StdClockError {}
+
 /*
-Purpose: Zero-sized standard-library wall-clock provider that converts `SystemTime::now()` into
-unsigned UTC milliseconds or lossless floor-rounded signed Unix milliseconds without requiring
-external runtime crates or global mutable state.
+Description: StdWallClock is the zero-sized live operating-system wall-clock primitive
+backed exclusively by std::time::SystemTime. It converts host wall-clock observations into
+either whole unsigned 64-bit Unix epoch milliseconds or lossless floor-rounded signed
+64-bit Unix epoch milliseconds without allocating heap memory, storing mutable state,
+opening persistent handles, or importing any external crate. Infrastructure clock facades
+wrap StdWallClock directly so backend, SDK, and runtime workspaces bridge host UTC time
+into their local domain or shared-kernel clock contracts with zero runtime overhead,
+deterministic pre-epoch rounding, and clean error boundaries across every supported platform.
+
+Purpose: Zero-sized live wall-clock primitive backed by std::time::SystemTime returning
+whole Unix epoch milliseconds so infrastructure facades can bridge host time into any
+target's domain or kernel clock port without heap allocation or foreign domain types.
+
+Implements:
+Inherent provider struct implementing Clone, Copy, Debug, and Default; wrapped by owning
+infrastructure ClockPort and shared_kernel_domain::Clock adapters.
+
+Technical Details:
+External Service: Host operating-system UTC wall clock via std::time::SystemTime.
+Client Library: Rust standard library (std::time) with zero third-party crates.
+Serialization: Integer Unix epoch milliseconds (u64 unsigned and i64 floor-rounded signed).
+Authentication: None - host wall-clock reads require no credentials.
+
+Integration Approach:
+- Invoke SystemTime::now() on demand at each observation without background polling threads.
+- Convert Duration relative to UNIX_EPOCH into checked u64 or floor-rounded i64 milliseconds.
+- Surface range violations via StdClockError instead of panicking.
+
+Performance Considerations:
+Connection pooling: None - stateless zero-sized handle with no open handles or pools.
+Timeout: Bounded by the host OS clock_gettime / vDSO syscall (sub-microsecond latency).
+Throughput: Lock-free and zero-allocation per observation.
+
+Error Handling:
+- SystemTimeError on unsigned reads mapped to StdClockError::BeforeUnixEpoch.
+- Integer narrowing failure on millisecond conversion mapped to StdClockError::TimestampOverflow.
+
+Fields:
+Zero-sized unit struct storing no runtime fields; all host time reads delegate directly to
+std::time::SystemTime::now() on demand.
+
+Methods:
+- new() -> Self: constructs a zero-sized StdWallClock handle.
+- now_unix_millis(&self) -> Result<u64, StdClockError>: reads unsigned Unix epoch milliseconds.
+- system_time_to_unix_millis_signed(SystemTime) -> Result<i64, StdClockError>: pure floor-rounded signed conversion.
+- now_unix_millis_signed(&self) -> Result<i64, StdClockError>: reads floor-rounded signed Unix epoch milliseconds.
+
+Generics:
+None - StdWallClock declares no generic type parameters.
+
+Lifetimes:
+None - StdWallClock is a zero-sized Copy unit struct with no lifetime parameters.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -504,44 +1471,153 @@ pub struct StdWallClock;
 
 impl StdWallClock {
     /*
-    Purpose: Creates a zero-sized standard-library wall-clock provider handle suitable for
-    const initialization inside infrastructure facades and dependency injection composition roots
-    across backend, SDK, and runtime targets.
+    Description: Constructs a zero-sized live StdWallClock provider handle ready to observe
+    host operating-system UTC time through std::time::SystemTime without allocating heap
+    memory, opening operating-system descriptors, or storing mutable state. Marking this
+    constructor const and inline allows infrastructure facades and composition roots across
+    all targets to initialize live clocks statically with zero runtime cost.
+
+    Purpose: Constructs a zero-sized live StdWallClock primitive ready to read host
+    operating-system time without allocating memory, caching mutable state, or opening
+    operating-system handles during composition-root assembly.
+
+    Algorithm:
+    Straightforward implementation returning the zero-sized Self unit value.
+
+    External Operations:
+    - Pure in-memory const construction; performs zero operating-system clock calls.
+
+    Data Serialization:
+    Native zero-sized unit handle construction requiring no wire or text serialization.
+
+    Validation Steps:
+    1. Return the stateless zero-sized StdWallClock unit handle.
+
+    Parameters:
+    None - this constructor takes no arguments.
 
     Returns:
-    Self representing the zero-sized standard-library wall-clock provider handle.
+    Self representing the constructed zero-sized live StdWallClock primitive.
+
+    Side Effects:
+    Pure const initialization with zero mutation to process, heap, or system state.
+
+    Technical Errors:
+    - Infallible const unit-struct construction; no technical failure modes exist.
+
+    Domain Errors:
+    None - this constructor is infallible and returns Self directly.
+
+    Retry Handling:
+    None - infallible zero-cost constructor requires no retry logic.
+
+    Pre/Post Conditions:
+    - Pre: None.
+    - Post: Returns a valid stateless StdWallClock handle ready for concurrent reads.
+
+    Performance:
+    O(1) zero-size, zero-instruction const initialization.
+
+    Thread Safety:
+    Stateless Copy type; safe to construct and share across any number of threads.
+
+    Technical Standards:
+    Uses Rust const fn and #[must_use] with zero external dependencies.
+
+    Generics:
+    None - new declares no generic type parameters.
+
+    Lifetimes:
+    None - new introduces no lifetime parameters.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
+    #[must_use]
     #[inline]
     pub const fn new() -> Self {
         Self
     }
 
     /*
-    Purpose: Reads the host wall clock and converts it into unsigned milliseconds since Unix
-    epoch, returning `BeforeUnixEpoch` for pre-1970 system clocks and `TimestampOverflow` when
-    milliseconds exceed 64-bit unsigned capacity.
+    Description: Reads the current host operating-system UTC wall clock via
+    std::time::SystemTime::now() and converts the elapsed duration since UNIX_EPOCH into
+    whole unsigned 64-bit milliseconds. Whenever the host clock sits before the Unix epoch
+    or exceeds unsigned 64-bit millisecond bounds, it returns an explicit StdClockError
+    variant instead of panicking so owning infrastructure adapters map failures cleanly.
+
+    Purpose: Reads the host operating-system wall clock via std::time::SystemTime and
+    converts the duration since UNIX_EPOCH into whole unsigned 64-bit milliseconds so
+    infrastructure adapters translate host time without panicking.
+
+    Algorithm:
+    1. Call SystemTime::now().duration_since(UNIX_EPOCH).
+    2. Map pre-epoch SystemTimeError to StdClockError::BeforeUnixEpoch.
+    3. Narrow elapsed.as_millis() via u64::try_from, mapping overflow to TimestampOverflow.
+
+    External Operations:
+    - Reads the host operating-system wall clock via std::time::SystemTime::now().
+
+    Data Serialization:
+    Returns a native u64 Unix epoch millisecond count directly without wire serialization.
+
+    Validation Steps:
+    1. Verify the host instant is at or after UNIX_EPOCH.
+    2. Verify whole milliseconds fit strictly within u64 bounds.
+
+    Parameters:
+    None - takes only the shared &self receiver reference.
 
     Returns:
-    Result<u64, StdClockError> holding unsigned UTC milliseconds since Unix epoch.
+    Result<u64, StdClockError> holding whole UTC Unix epoch milliseconds.
 
     Errors:
-    Returns StdClockError::BeforeUnixEpoch or StdClockError::TimestampOverflow when out of range.
+    Returns StdClockError::BeforeUnixEpoch or StdClockError::TimestampOverflow when the host clock is out of range.
+
+    Side Effects:
+    Read-only operating-system wall-clock query producing zero state mutations.
+
+    Technical Errors:
+    - StdClockError::BeforeUnixEpoch: host clock returned a SystemTime prior to UNIX_EPOCH.
+    - StdClockError::TimestampOverflow: elapsed milliseconds exceeded u64::MAX.
+
+    Domain Errors:
+    None - provider returns StdClockError; owning facades translate to domain ClockError.
+
+    Retry Handling:
+    None - caller or application boundary decides whether to retry after host clock sync.
+
+    Pre/Post Conditions:
+    - Pre: Host operating system provides a readable wall clock.
+    - Post: Returns whole UTC milliseconds since UNIX_EPOCH or an explicit StdClockError.
+
+    Performance:
+    O(1) time and zero heap allocations; single OS clock_gettime / vDSO read.
+
+    Thread Safety:
+    Stateless &self method; safe for concurrent invocation across threads.
+
+    Technical Standards:
+    Uses checked u64::try_from narrowing with zero unchecked casts or unwrap calls.
+
+    Generics:
+    None - now_unix_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
@@ -549,76 +1625,186 @@ impl StdWallClock {
     */
     #[inline]
     pub fn now_unix_millis(&self) -> Result<u64, StdClockError> {
-        let d = SystemTime::now()
+        let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| StdClockError::BeforeUnixEpoch)?;
-        u64::try_from(d.as_millis()).map_err(|_| StdClockError::TimestampOverflow)
+        u64::try_from(elapsed.as_millis()).map_err(|_| StdClockError::TimestampOverflow)
     }
 
     /*
-    Purpose: Converts an arbitrary `SystemTime` value into signed UTC milliseconds since Unix
-    epoch using exact floor rounding toward negative infinity for fractional pre-epoch instants
-    so pre-1970 timestamps remain lossless.
+    Description: Converts any std::time::SystemTime instant into signed 64-bit whole Unix
+    epoch milliseconds using exact floor rounding toward negative infinity. Post-epoch
+    instants truncate sub-millisecond nanoseconds downward toward zero as usual, while any
+    pre-epoch instant carrying non-zero sub-millisecond nanoseconds rounds down by one
+    millisecond so instants such as one nanosecond before UNIX_EPOCH evaluate cleanly to -1
+    rather than collapsing to 0.
+
+    Purpose: Converts a std::time::SystemTime instant into signed 64-bit whole Unix epoch
+    milliseconds rounded strictly toward negative infinity (floor), ensuring instants like
+    one nanosecond before UNIX_EPOCH produce -1 instead of truncating toward zero to 0.
+
+    Algorithm:
+    1. Measure instant.duration_since(UNIX_EPOCH).
+    2. For Ok(elapsed), narrow elapsed.as_millis() to i64 via checked try_from.
+    3. For Err(before), compute whole milliseconds plus 1 when subsec_nanos % 1_000_000 > 0.
+    4. Map exact i64::MAX + 1 magnitude to i64::MIN; otherwise negate checked i64 magnitude.
+
+    External Operations:
+    - Pure in-memory conversion over the caller-supplied SystemTime; performs zero OS calls.
+
+    Data Serialization:
+    Produces a native floor-rounded signed i64 Unix epoch millisecond count without wire encoding.
+
+    Validation Steps:
+    1. Check checked_add when adding the sub-millisecond floor carry on pre-epoch durations.
+    2. Check signed 64-bit range boundaries including exact i64::MIN representation.
 
     Parameters:
-    - now: Arbitrary host SystemTime instant to convert into signed Unix milliseconds.
+    - instant: Host SystemTime instant converted relative to UNIX_EPOCH.
 
     Returns:
-    Result<i64, StdClockError> holding floor-rounded signed UTC milliseconds since Unix epoch.
+    Result<i64, StdClockError> holding floor-rounded signed UTC Unix epoch milliseconds.
 
     Errors:
-    Returns StdClockError::TimestampOverflow when the instant exceeds signed 64-bit range.
+    Returns StdClockError::TimestampOverflow when the instant exceeds signed 64-bit millisecond range.
+
+    Side Effects:
+    Pure deterministic arithmetic conversion producing zero state changes or I/O.
+
+    Technical Errors:
+    - StdClockError::TimestampOverflow: instant falls outside representable i64 millisecond range.
+
+    Domain Errors:
+    None - provider returns StdClockError; owning facades handle kernel fallback policy.
+
+    Retry Handling:
+    None - pure deterministic function requires no retry handling.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides any valid std::time::SystemTime value.
+    - Post: Returns floor((instant - UNIX_EPOCH) / 1ms) as i64 or TimestampOverflow.
+
+    Performance:
+    O(1) arithmetic with zero heap allocations and zero system calls.
+
+    Thread Safety:
+    Pure stateless associated function; safe for concurrent calls from any thread.
+
+    Technical Standards:
+    Enforces exact floor-toward-negative-infinity rounding and checked i64 conversion.
+
+    Generics:
+    None - system_time_to_unix_millis_signed declares no generic type parameters.
+
+    Lifetimes:
+    None - system_time_to_unix_millis_signed introduces no lifetime parameters.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
     #[inline]
-    pub fn system_time_to_unix_millis_signed(now: SystemTime) -> Result<i64, StdClockError> {
-        match now.duration_since(UNIX_EPOCH) {
-            Ok(elapsed) => i64::try_from(elapsed.as_millis()).map_err(|_| StdClockError::TimestampOverflow),
-            Err(err) => {
-                let before = err.duration();
-                let whole_ms = before.as_millis();
-                let floored_abs = if before.subsec_nanos() % 1_000_000 != 0 {
-                    whole_ms.checked_add(1).ok_or(StdClockError::TimestampOverflow)?
+    pub fn system_time_to_unix_millis_signed(instant: SystemTime) -> Result<i64, StdClockError> {
+        match instant.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => {
+                i64::try_from(elapsed.as_millis()).map_err(|_| StdClockError::TimestampOverflow)
+            }
+            Err(before) => {
+                let dur: Duration = before.duration();
+                let whole_ms = dur.as_millis();
+                let extra_ns = dur.subsec_nanos() % 1_000_000;
+                // Floor toward -infinity: any sub-millisecond fraction before UNIX_EPOCH rounds down by 1 ms.
+                let mag = whole_ms
+                    .checked_add(u128::from(extra_ns > 0))
+                    .ok_or(StdClockError::TimestampOverflow)?;
+                if mag == (i64::MAX as u128) + 1 {
+                    Ok(i64::MIN)
                 } else {
-                    whole_ms
-                };
-                if floored_abs == 0 {
-                    return Ok(0);
+                    i64::try_from(mag)
+                        .map(|positive| -positive)
+                        .map_err(|_| StdClockError::TimestampOverflow)
                 }
-                if floored_abs == (i64::MAX as u128) + 1 {
-                    return Ok(i64::MIN);
-                }
-                let positive = i64::try_from(floored_abs).map_err(|_| StdClockError::TimestampOverflow)?;
-                Ok(-positive)
             }
         }
     }
 
     /*
-    Purpose: Reads the host wall clock as signed UTC milliseconds since Unix epoch, preserving
-    negative pre-epoch timestamps via floor rounding toward negative infinity for signed
-    shared-kernel domain timestamp consumers.
+    Description: Reads the host operating-system UTC wall clock via std::time::SystemTime::now()
+    and delegates conversion to system_time_to_unix_millis_signed so shared-kernel Timestamp(i64)
+    adapters receive exact floor-rounded signed Unix epoch milliseconds. Both post-epoch and
+    fractional pre-epoch instants remain lossless without truncating sub-millisecond negative
+    durations toward zero or leaking standard-library error types.
+
+    Purpose: Reads the host operating-system wall clock via std::time::SystemTime and
+    converts the signed duration relative to UNIX_EPOCH into floor-rounded signed 64-bit
+    Unix milliseconds so kernel Timestamp(i64) adapters preserve post-epoch and fractional
+    pre-epoch instants cleanly without truncating sub-millisecond negatives toward zero.
+
+    Algorithm:
+    Straightforward implementation delegating SystemTime::now() directly into
+    Self::system_time_to_unix_millis_signed.
+
+    External Operations:
+    - Reads the host operating-system wall clock via std::time::SystemTime::now().
+
+    Data Serialization:
+    Returns a native floor-rounded signed i64 Unix epoch millisecond value without wire encoding.
+
+    Validation Steps:
+    1. Read current host SystemTime.
+    2. Validate signed 64-bit millisecond range via system_time_to_unix_millis_signed.
+
+    Parameters:
+    None - takes only the shared &self receiver reference.
 
     Returns:
-    Result<i64, StdClockError> holding signed UTC milliseconds since Unix epoch.
+    Result<i64, StdClockError> holding floor-rounded signed UTC Unix epoch milliseconds.
 
     Errors:
-    Returns StdClockError::TimestampOverflow when the host clock exceeds signed 64-bit range.
+    Returns StdClockError::TimestampOverflow when the host clock exceeds signed 64-bit millisecond range.
+
+    Side Effects:
+    Read-only host wall-clock observation producing zero state mutations.
+
+    Technical Errors:
+    - StdClockError::TimestampOverflow: host clock lies outside representable i64 milliseconds.
+
+    Domain Errors:
+    None - provider returns StdClockError; owning facades apply target-specific mapping.
+
+    Retry Handling:
+    None - read-only wall-clock observation performs no automatic retries.
+
+    Pre/Post Conditions:
+    - Pre: Host operating system provides a readable wall clock.
+    - Post: Returns floor-rounded signed Unix epoch milliseconds or TimestampOverflow.
+
+    Performance:
+    O(1) time and zero heap allocations; single host OS wall-clock query.
+
+    Thread Safety:
+    Stateless &self method; safe for concurrent invocation across threads.
+
+    Technical Standards:
+    Uses checked signed floor conversion with zero panics or external crates.
+
+    Generics:
+    None - now_unix_millis_signed declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
@@ -631,15 +1817,61 @@ impl StdWallClock {
 }
 
 /*
-Purpose: Thread-safe atomic unsigned millisecond wall-clock primitive providing deterministic
-clock reads and saturating advancement for unit and integration tests without sleeping or
-relying on ambient operating-system time.
+Description: FixedWallClock is a thread-safe atomic deterministic unsigned wall-clock
+primitive engineered specifically for unit and integration testing across backend, SDK,
+and runtime workspaces. Backed by a single private AtomicU64 counter accessed strictly
+with sequentially consistent memory ordering, it delivers lock-free timestamp reads and
+saturating compare-and-exchange millisecond advancement so time-sensitive workflows,
+lease expiries, cache TTLs, and retry backoffs execute deterministically and reproducibly
+across concurrent threads without sleeping, mutating global test fixtures, allocating
+heap memory, importing third-party crates, or consulting ambient host system clocks.
+
+Purpose: Thread-safe atomic deterministic wall-clock primitive for unit and integration
+testing, exposing lock-free reads and saturating monotonic millisecond increments so
+time-sensitive workflows stay reproducible without sleeping or mutating global state.
+
+Implements:
+Inherent atomic test primitive implementing Debug, Send, and Sync; wrapped by owning
+infrastructure FixedClock adapters.
+
+Technical Details:
+External Service: None - pure in-memory atomic simulation primitive for deterministic tests.
+Client Library: Rust standard library (std::sync::atomic::AtomicU64) with zero external crates.
+Serialization: Unsigned 64-bit Unix epoch milliseconds held in memory.
+Authentication: None - in-memory test primitive requires no authentication.
+
+Integration Approach:
+- Seed an initial unsigned Unix epoch millisecond value at construction time.
+- Read simulated wall time lock-free via SeqCst atomic load.
+- Advance simulated time monotonically via a saturating compare-and-exchange loop.
+
+Performance Considerations:
+Connection pooling: None - single inline AtomicU64 word with zero heap allocation.
+Timeout: None - lock-free atomic operations complete in nanoseconds.
+Throughput: Contention-free reads and bounded CAS retries under concurrent test updates.
+
+Error Handling:
+- Arithmetic overflow on advance_millis saturates cleanly at u64::MAX without panicking.
+
+Fields:
+- current_millis: private AtomicU64 storing the current simulated UTC millisecond timestamp.
+
+Methods:
+- new(u64) -> Self: initializes the atomic unsigned clock at initial_millis.
+- now_unix_millis(&self) -> u64: loads the current simulated unsigned millisecond timestamp.
+- advance_millis(&self, u64) -> u64: atomically advances simulated time saturated at u64::MAX.
+
+Generics:
+None - FixedWallClock declares no generic type parameters.
+
+Lifetimes:
+None - FixedWallClock owns its AtomicU64 counter with no lifetime parameters.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -647,103 +1879,311 @@ Related_tickets: N/A
 */
 #[derive(Debug)]
 pub struct FixedWallClock {
-    millis: AtomicU64,
+    current_millis: AtomicU64,
 }
 
 impl FixedWallClock {
     /*
-    Purpose: Initializes a deterministic unsigned millisecond test clock seeded at the caller's
-    starting Unix millisecond value using an atomic 64-bit counter safe for concurrent test reads
-    and deterministic progression without host clock dependency.
+    Description: Constructs a deterministic atomic FixedWallClock primitive seeded at the
+    caller's exact unsigned Unix epoch millisecond value. Because initialization is const
+    and stores only a single AtomicU64 counter with zero heap allocations, test suites across
+    backend, SDK, and runtime crates can instantiate isolated deterministic clocks cheaply
+    without touching ambient operating-system time or sharing global fixtures.
+
+    Purpose: Constructs a deterministic atomic FixedWallClock primitive initialized to the
+    supplied Unix epoch millisecond count so test harnesses simulate monotonic time across
+    threads without touching host operating-system clocks.
+
+    Algorithm:
+    Straightforward implementation wrapping initial_millis inside AtomicU64::new.
+
+    External Operations:
+    - Pure in-memory AtomicU64 initialization; performs zero operating-system calls.
+
+    Data Serialization:
+    Stores raw unsigned u64 Unix epoch milliseconds directly in memory without wire encoding.
+
+    Validation Steps:
+    1. Accept any valid u64 initial timestamp without fallible checks.
 
     Parameters:
-    - initial: Starting unsigned Unix epoch millisecond timestamp for simulation.
+    - initial_millis: Starting UTC Unix epoch millisecond timestamp for simulation.
 
     Returns:
-    Self representing the initialized deterministic unsigned FixedWallClock primitive.
+    Self representing the initialized deterministic FixedWallClock primitive.
+
+    Side Effects:
+    Allocates no heap memory and initializes only the newly returned owned instance.
+
+    Technical Errors:
+    - Infallible in-memory const constructor; no technical failure modes exist.
+
+    Domain Errors:
+    None - infallible constructor returns Self directly.
+
+    Retry Handling:
+    None - infallible constructor requires no retries.
+
+    Pre/Post Conditions:
+    - Pre: Caller supplies the desired starting unsigned millisecond timestamp.
+    - Post: Immediate call to now_unix_millis returns initial_millis.
+
+    Performance:
+    O(1) const initialization with zero heap allocations.
+
+    Thread Safety:
+    Constructs an owned Send + Sync instance safe to share across threads via Arc.
+
+    Technical Standards:
+    Uses Rust std::sync::atomic::AtomicU64 with const fn and #[must_use].
+
+    Generics:
+    None - new declares no generic type parameters.
+
+    Lifetimes:
+    None - new introduces no lifetime parameters.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
+    #[must_use]
     #[inline]
-    pub const fn new(initial: u64) -> Self {
+    pub const fn new(initial_millis: u64) -> Self {
         Self {
-            millis: AtomicU64::new(initial),
+            current_millis: AtomicU64::new(initial_millis),
         }
     }
 
     /*
-    Purpose: Reads the current deterministic unsigned millisecond value stored in the atomic
-    test clock counter without mutating internal state or synchronizing with the host
-    operating system wall clock during unit test execution.
+    Description: Loads the current simulated unsigned UTC Unix epoch millisecond timestamp
+    from the internal AtomicU64 counter using sequentially consistent atomic ordering. Using
+    Ordering::SeqCst ensures every concurrent test thread observes a single global linear
+    progression of simulated wall-clock time immediately after another thread calls
+    advance_millis without locks or operating-system calls.
+
+    Purpose: Loads the current simulated UTC Unix epoch millisecond timestamp using
+    sequentially consistent atomic ordering so concurrent test threads observe a single
+    linear progression of simulated wall-clock time.
+
+    Algorithm:
+    Straightforward implementation calling self.current_millis.load(Ordering::SeqCst).
+
+    External Operations:
+    - Pure in-memory AtomicU64 read; performs zero operating-system or network calls.
+
+    Data Serialization:
+    Returns the raw unsigned u64 millisecond timestamp directly without wire encoding.
+
+    Validation Steps:
+    1. Perform a sequentially consistent atomic load of current_millis.
+
+    Parameters:
+    None - takes only the shared &self receiver reference.
 
     Returns:
-    u64 holding the current deterministic unsigned Unix millisecond timestamp.
+    u64 holding the current simulated UTC Unix epoch millisecond timestamp.
+
+    Side Effects:
+    Read-only atomic memory load producing zero state mutations.
+
+    Technical Errors:
+    - Infallible lock-free atomic load; no technical failure modes exist.
+
+    Domain Errors:
+    None - returns u64 directly without domain error states.
+
+    Retry Handling:
+    None - single lock-free atomic load requires no retries.
+
+    Pre/Post Conditions:
+    - Pre: Self is an initialized FixedWallClock instance.
+    - Post: Returns the latest committed simulated unsigned millisecond timestamp.
+
+    Performance:
+    O(1) single atomic load instruction with zero allocations.
+
+    Thread Safety:
+    Lock-free SeqCst load; safe for concurrent calls from any number of threads.
+
+    Technical Standards:
+    Uses Ordering::SeqCst for linearizable multi-threaded test observation.
+
+    Generics:
+    None - now_unix_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
+    #[must_use]
     #[inline]
     pub fn now_unix_millis(&self) -> u64 {
-        self.millis.load(Ordering::Relaxed)
+        self.current_millis.load(Ordering::SeqCst)
     }
 
     /*
-    Purpose: Atomically advances the deterministic unsigned millisecond counter by the supplied
-    unsigned millisecond delta with saturation at `u64::MAX` and returns the newly updated
-    unsigned timestamp value to the caller without wrapping.
+    Description: Atomically advances the simulated unsigned wall clock by a millisecond delta
+    using a compare-and-exchange loop with saturating unsigned addition. Unlike unchecked
+    fetch_add, saturating compare-and-exchange guarantees concurrent test increments clamp
+    cleanly at u64::MAX without ever wrapping around to zero or panicking under extreme
+    boundary tests across backend, SDK, and runtime suites.
+
+    Purpose: Atomically advances the simulated wall clock by a millisecond delta using a
+    saturating compare-and-exchange loop so concurrent test increments clamp cleanly at
+    u64::MAX without ever wrapping or panicking.
+
+    Algorithm:
+    1. Load prev with Ordering::SeqCst.
+    2. Compute next = prev.saturating_add(delta_millis).
+    3. Attempt compare_exchange(prev, next, SeqCst, SeqCst); retry with observed value on contention.
+
+    External Operations:
+    - Pure in-memory AtomicU64 compare-and-exchange; performs zero operating-system calls.
+
+    Data Serialization:
+    Returns the updated raw unsigned u64 millisecond timestamp directly without wire encoding.
+
+    Validation Steps:
+    1. Apply saturating_add so the counter never overflows or wraps past u64::MAX.
 
     Parameters:
-    - delta: Unsigned millisecond duration added monotonically to this simulated clock.
+    - delta_millis: Millisecond duration added monotonically to the simulated clock.
 
     Returns:
-    u64 holding the newly updated deterministic unsigned Unix millisecond timestamp.
+    u64 holding the newly updated simulated UTC Unix epoch millisecond timestamp.
+
+    Side Effects:
+    - Atomically advances self.current_millis forward by delta_millis (clamped at u64::MAX).
+
+    Technical Errors:
+    - Infallible saturating atomic CAS loop; no technical failure modes exist.
+
+    Domain Errors:
+    None - returns u64 directly without domain error states.
+
+    Retry Handling:
+    Loops strictly on compare_exchange contention until the atomic update succeeds.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides a non-negative millisecond duration.
+    - Post: Stored timestamp is monotonically >= prior value and <= u64::MAX.
+
+    Performance:
+    O(1) uncontended lock-free CAS with zero heap allocations.
+
+    Thread Safety:
+    Linearizable SeqCst compare-and-exchange; safe for concurrent mutation across threads.
+
+    Technical Standards:
+    Uses saturating compare_exchange to eliminate unsigned wrap-around hazards.
+
+    Generics:
+    None - advance_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
     #[inline]
-    pub fn advance_millis(&self, delta: u64) -> u64 {
-        self.millis
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                Some(c.saturating_add(delta))
-            })
-            .unwrap_or(0)
-            .saturating_add(delta)
+    pub fn advance_millis(&self, delta_millis: u64) -> u64 {
+        let mut prev = self.current_millis.load(Ordering::SeqCst);
+        loop {
+            let next = prev.saturating_add(delta_millis);
+            match self.current_millis.compare_exchange(
+                prev,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 }
 
 /*
-Purpose: Thread-safe atomic signed millisecond wall-clock primitive providing deterministic
-clock reads, negative pre-epoch timestamp preservation, and saturating advancement for
-shared-kernel domain consumers using signed `i64` Unix timestamps.
+Description: FixedSignedWallClock is a thread-safe atomic deterministic signed wall-clock
+primitive engineered specifically for consumer workspaces whose shared-kernel Timestamp
+stores signed 64-bit Unix epoch milliseconds. Backed by a single private AtomicI64
+counter accessed strictly with sequentially consistent memory ordering, it preserves
+negative pre-1970 timestamps losslessly while supporting saturating monotonic unsigned
+millisecond increments cleanly across the Unix epoch boundary so historical dates, lease
+expiries, and cross-epoch transitions execute reproducibly without locks, heap
+allocations, external crates, global fixtures, or ambient operating-system clock
+dependency across backend, SDK, and runtime test suites.
+
+Purpose: Thread-safe atomic signed deterministic wall-clock primitive for workspaces whose
+kernel Timestamp uses signed 64-bit Unix epoch milliseconds, preserving negative pre-epoch
+timestamps losslessly alongside saturating monotonic millisecond increments across threads.
+
+Implements:
+Inherent signed atomic test primitive implementing Debug, Send, and Sync; wrapped by
+owning shared-kernel infrastructure FixedClock adapters.
+
+Technical Details:
+External Service: None - pure in-memory atomic simulation primitive for deterministic tests.
+Client Library: Rust standard library (std::sync::atomic::AtomicI64) with zero external crates.
+Serialization: Signed 64-bit Unix epoch milliseconds held in memory.
+Authentication: None - in-memory test primitive requires no authentication.
+
+Integration Approach:
+- Seed any signed i64 Unix epoch millisecond value including negative pre-epoch instants.
+- Read simulated wall time lock-free via SeqCst atomic load.
+- Advance monotonically by unsigned milliseconds using saturating_add_unsigned in a CAS loop.
+
+Performance Considerations:
+Connection pooling: None - single inline AtomicI64 word with zero heap allocation.
+Timeout: None - lock-free atomic operations complete in nanoseconds.
+Throughput: Contention-free reads and bounded CAS retries under concurrent test updates.
+
+Error Handling:
+- Arithmetic overflow on advance_millis saturates cleanly at i64::MAX without wrapping or panicking.
+
+Fields:
+- current_millis: private AtomicI64 storing the current simulated signed UTC millisecond timestamp.
+
+Methods:
+- new(i64) -> Self: initializes the signed atomic clock at initial_millis.
+- now_unix_millis(&self) -> i64: loads the current simulated signed millisecond timestamp.
+- advance_millis(&self, u64) -> i64: atomically advances simulated time saturated at i64::MAX.
+
+Generics:
+None - FixedSignedWallClock declares no generic type parameters.
+
+Lifetimes:
+None - FixedSignedWallClock owns its AtomicI64 counter with no lifetime parameters.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 20th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tyler (Senior Domain Architect)
 Review_date: N/A
 Domain_expert: Sonny (Product Owner)
@@ -751,95 +2191,321 @@ Related_tickets: N/A
 */
 #[derive(Debug)]
 pub struct FixedSignedWallClock {
-    millis: AtomicI64,
+    current_millis: AtomicI64,
 }
 
 impl FixedSignedWallClock {
     /*
-    Purpose: Initializes a deterministic signed millisecond test clock seeded at any signed
-    64-bit Unix millisecond value including negative pre-1970 timestamps for lossless kernel
-    testing across backend targets without host wall-clock dependency.
+    Description: Constructs a deterministic signed atomic FixedSignedWallClock primitive
+    seeded at an exact signed 64-bit Unix epoch millisecond value. Because the counter stores
+    any i64 value verbatim without clamping negatives to zero, backend and kernel test suites
+    verify pre-epoch historical timestamps, epoch crossings, and post-epoch deadlines
+    deterministically with zero heap allocations and zero host clock calls.
+
+    Purpose: Constructs a deterministic signed atomic FixedSignedWallClock primitive
+    initialized to an exact signed 64-bit Unix epoch millisecond value, preserving both
+    negative pre-epoch and positive post-epoch timestamps cleanly for kernel tests.
+
+    Algorithm:
+    Straightforward implementation wrapping initial_millis inside AtomicI64::new.
+
+    External Operations:
+    - Pure in-memory AtomicI64 initialization; performs zero operating-system calls.
+
+    Data Serialization:
+    Stores raw signed i64 Unix epoch milliseconds directly in memory without wire encoding.
+
+    Validation Steps:
+    1. Accept any valid i64 initial timestamp including negative pre-epoch instants.
 
     Parameters:
-    - initial: Starting signed Unix epoch millisecond timestamp including negative pre-epoch values.
+    - initial_millis: Exact signed UTC Unix epoch millisecond timestamp for simulation.
 
     Returns:
-    Self representing the initialized deterministic signed FixedSignedWallClock primitive.
+    Self representing the initialized deterministic FixedSignedWallClock primitive.
+
+    Side Effects:
+    Allocates no heap memory and initializes only the newly returned owned instance.
+
+    Technical Errors:
+    - Infallible in-memory const constructor; no technical failure modes exist.
+
+    Domain Errors:
+    None - infallible constructor returns Self directly.
+
+    Retry Handling:
+    None - infallible constructor requires no retries.
+
+    Pre/Post Conditions:
+    - Pre: Caller supplies any starting signed i64 Unix epoch millisecond value.
+    - Post: Immediate call to now_unix_millis returns initial_millis verbatim.
+
+    Performance:
+    O(1) const initialization with zero heap allocations.
+
+    Thread Safety:
+    Constructs an owned Send + Sync instance safe to share across threads via Arc.
+
+    Technical Standards:
+    Uses Rust std::sync::atomic::AtomicI64 with const fn and #[must_use].
+
+    Generics:
+    None - new declares no generic type parameters.
+
+    Lifetimes:
+    None - new introduces no lifetime parameters.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
+    #[must_use]
     #[inline]
-    pub const fn new(initial: i64) -> Self {
+    pub const fn new(initial_millis: i64) -> Self {
         Self {
-            millis: AtomicI64::new(initial),
+            current_millis: AtomicI64::new(initial_millis),
         }
     }
 
     /*
-    Purpose: Reads the current deterministic signed millisecond value stored in the atomic
-    counter without clamping pre-epoch negative timestamps or consulting the host operating
-    system wall clock during concurrent test execution.
+    Description: Loads the current simulated signed UTC Unix epoch millisecond timestamp
+    from the internal AtomicI64 counter using sequentially consistent atomic ordering. Using
+    Ordering::SeqCst guarantees all concurrent kernel test threads observe a single coherent
+    signed timeline including negative pre-epoch timestamps immediately after updates via
+    advance_millis without locks or operating-system calls.
+
+    Purpose: Loads the current simulated signed UTC Unix epoch millisecond timestamp using
+    sequentially consistent atomic ordering so concurrent test threads observe a single
+    linear progression of simulated kernel wall-clock timestamps without race conditions.
+
+    Algorithm:
+    Straightforward implementation calling self.current_millis.load(Ordering::SeqCst).
+
+    External Operations:
+    - Pure in-memory AtomicI64 read; performs zero operating-system or network calls.
+
+    Data Serialization:
+    Returns the raw signed i64 millisecond timestamp directly without wire encoding.
+
+    Validation Steps:
+    1. Perform a sequentially consistent atomic load of current_millis.
+
+    Parameters:
+    None - takes only the shared &self receiver reference.
 
     Returns:
-    i64 holding the current deterministic signed Unix millisecond timestamp.
+    i64 holding the current simulated signed UTC Unix epoch millisecond timestamp.
+
+    Side Effects:
+    Read-only atomic memory load producing zero state mutations.
+
+    Technical Errors:
+    - Infallible lock-free atomic load; no technical failure modes exist.
+
+    Domain Errors:
+    None - returns i64 directly without domain error states.
+
+    Retry Handling:
+    None - single lock-free atomic load requires no retries.
+
+    Pre/Post Conditions:
+    - Pre: Self is an initialized FixedSignedWallClock instance.
+    - Post: Returns the latest committed signed millisecond timestamp verbatim.
+
+    Performance:
+    O(1) single atomic load instruction with zero allocations.
+
+    Thread Safety:
+    Lock-free SeqCst load; safe for concurrent calls from any number of threads.
+
+    Technical Standards:
+    Uses Ordering::SeqCst for linearizable multi-threaded test observation.
+
+    Generics:
+    None - now_unix_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
+    #[must_use]
     #[inline]
     pub fn now_unix_millis(&self) -> i64 {
-        self.millis.load(Ordering::Relaxed)
+        self.current_millis.load(Ordering::SeqCst)
     }
 
     /*
-    Purpose: Atomically advances the deterministic signed millisecond counter monotonically by
-    an unsigned millisecond duration using saturating signed arithmetic at `i64::MAX` and
-    returns the newly updated signed timestamp value cleanly across epoch boundaries.
+    Description: Atomically advances this signed deterministic wall clock monotonically by
+    an unsigned millisecond duration using Rust's saturating_add_unsigned inside a
+    compare-and-exchange loop. Concurrent increments cross from negative pre-epoch instants
+    through zero into positive post-epoch timestamps cleanly and clamp safely at i64::MAX
+    without signed overflow, wrap-around, or panics in boundary tests.
+
+    Purpose: Atomically advances this signed deterministic wall clock by an unsigned
+    millisecond delta using saturating signed arithmetic so concurrent increments cross
+    the Unix epoch smoothly and clamp cleanly at i64::MAX without overflow or panics.
+
+    Algorithm:
+    1. Load prev with Ordering::SeqCst.
+    2. Compute next = prev.saturating_add_unsigned(delta_millis).
+    3. Attempt compare_exchange(prev, next, SeqCst, SeqCst); retry with observed value on contention.
+
+    External Operations:
+    - Pure in-memory AtomicI64 compare-and-exchange; performs zero operating-system calls.
+
+    Data Serialization:
+    Returns the updated raw signed i64 millisecond timestamp directly without wire encoding.
+
+    Validation Steps:
+    1. Apply saturating_add_unsigned so signed timestamps never overflow past i64::MAX.
 
     Parameters:
-    - delta: Unsigned millisecond duration added monotonically to this simulated signed clock.
+    - delta_millis: Unsigned millisecond duration added monotonically to this simulated clock.
 
     Returns:
-    i64 holding the newly updated deterministic signed Unix millisecond timestamp.
+    i64 holding the newly updated simulated signed UTC Unix epoch millisecond timestamp.
+
+    Side Effects:
+    - Atomically advances self.current_millis forward by delta_millis (clamped at i64::MAX).
+
+    Technical Errors:
+    - Infallible saturating atomic CAS loop; no technical failure modes exist.
+
+    Domain Errors:
+    None - returns i64 directly without domain error states.
+
+    Retry Handling:
+    Loops strictly on compare_exchange contention until the atomic update succeeds.
+
+    Pre/Post Conditions:
+    - Pre: Caller provides an unsigned millisecond delta.
+    - Post: Stored timestamp is monotonically >= prior value and <= i64::MAX.
+
+    Performance:
+    O(1) uncontended lock-free CAS with zero heap allocations.
+
+    Thread Safety:
+    Linearizable SeqCst compare-and-exchange; safe for concurrent mutation across threads.
+
+    Technical Standards:
+    Uses saturating_add_unsigned inside compare_exchange for overflow-safe epoch crossing.
+
+    Generics:
+    None - advance_millis declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
 
     Stakeholders:
     Created_on: 20th-Dec-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 20th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tyler (Senior Domain Architect)
     Review_date: N/A
     Domain_expert: Sonny (Product Owner)
     Related_tickets: N/A
     */
     #[inline]
-    pub fn advance_millis(&self, delta: u64) -> i64 {
-        let step = i64::try_from(delta).unwrap_or(i64::MAX);
-        self.millis
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                Some(c.saturating_add(step))
-            })
-            .unwrap_or(0)
-            .saturating_add(step)
+    pub fn advance_millis(&self, delta_millis: u64) -> i64 {
+        let mut prev = self.current_millis.load(Ordering::SeqCst);
+        loop {
+            let next = prev.saturating_add_unsigned(delta_millis);
+            match self.current_millis.compare_exchange(
+                prev,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 }
-"#
-            .into(),
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_primitive_returns_post_2020_millis() {
+        let now = StdWallClock::new().now_unix_millis().expect("system time");
+        assert!(now > 1_577_836_800_000);
+        let signed = StdWallClock::new()
+            .now_unix_millis_signed()
+            .expect("signed system time");
+        assert!(signed > 1_577_836_800_000);
+    }
+
+    #[test]
+    fn fixed_primitive_advances_atomically_and_saturates() {
+        let clock = FixedWallClock::new(1_000);
+        assert_eq!(clock.now_unix_millis(), 1_000);
+        assert_eq!(clock.advance_millis(500), 1_500);
+        assert_eq!(clock.now_unix_millis(), 1_500);
+        let max_clock = FixedWallClock::new(u64::MAX - 5);
+        assert_eq!(max_clock.advance_millis(100), u64::MAX);
+    }
+
+    #[test]
+    fn signed_conversion_floors_fractional_pre_epoch_instants_toward_negative_infinity() {
+        assert_eq!(
+            StdWallClock::system_time_to_unix_millis_signed(UNIX_EPOCH),
+            Ok(0)
+        );
+        assert_eq!(
+            StdWallClock::system_time_to_unix_millis_signed(UNIX_EPOCH + Duration::from_nanos(1)),
+            Ok(0)
+        );
+        assert_eq!(
+            StdWallClock::system_time_to_unix_millis_signed(UNIX_EPOCH - Duration::from_nanos(1)),
+            Ok(-1)
+        );
+        assert_eq!(
+            StdWallClock::system_time_to_unix_millis_signed(UNIX_EPOCH - Duration::from_millis(1)),
+            Ok(-1)
+        );
+        assert_eq!(
+            StdWallClock::system_time_to_unix_millis_signed(
+                UNIX_EPOCH - Duration::from_millis(1) - Duration::from_nanos(1)
+            ),
+            Ok(-2)
+        );
+        assert_eq!(
+            StdWallClock::system_time_to_unix_millis_signed(
+                UNIX_EPOCH - Duration::from_millis(1500)
+            ),
+            Ok(-1500)
+        );
+    }
+
+    #[test]
+    fn fixed_signed_primitive_preserves_negative_pre_epoch_timestamps() {
+        let clock = FixedSignedWallClock::new(-5_000);
+        assert_eq!(clock.now_unix_millis(), -5_000);
+        assert_eq!(clock.advance_millis(2_000), -3_000);
+        assert_eq!(clock.advance_millis(4_000), 1_000);
+        let max_clock = FixedSignedWallClock::new(i64::MAX - 5);
+        assert_eq!(max_clock.advance_millis(100), i64::MAX);
+    }
+}
+"####.into(),
         ),
     ];
 
@@ -3811,4 +5477,409 @@ fn portable_hachi_export_clean_distribution_roundtrip() {
         );
         write_file(&facade, &orig_facade);
     }
+}
+
+#[test]
+fn all_advertised_rust_targets_pass_strict_audit_and_tests_in_copy_and_reference() {
+    // Verifies zero audit findings (`--fail-on warning`) with ZERO exemptions across ALL THREE
+    // advertised Rust targets (`rust-runtime`, `rust-sdk`, `rust-backend` with and without
+    // shared-kernel-domain) in BOTH `copy` AND `reference` modes!
+    let tmp = TempDir::new("all-targets-audit");
+    let (dist_repo, rev, dist_digests, dist_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &dist_repo,
+        &rev,
+        &dist_digests,
+        &dist_tree,
+    );
+
+    let matrix: [(&str, &str, &str, bool); 8] = [
+        ("rust-runtime", "runtime", "copy", false),
+        ("rust-runtime", "runtime", "reference", false),
+        ("rust-sdk", "sdk", "copy", false),
+        ("rust-sdk", "sdk", "reference", false),
+        ("rust-backend", "backend", "copy", false),
+        ("rust-backend", "backend", "reference", false),
+        ("rust-backend", "backend", "copy", true),
+        ("rust-backend", "backend", "reference", true),
+    ];
+
+    for (target, ws, mode, with_kernel) in matrix {
+        let consumer = tmp.path().join(format!(
+            "{target}-{mode}-{}",
+            if with_kernel { "kernel" } else { "standalone" }
+        ));
+        init_consumer_repo(&consumer, &["_cross_target", target]);
+
+        let mut ws_toml = "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_string();
+        if with_kernel {
+            write_file(
+                &consumer.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+                "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            write_file(
+                &consumer.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+                "pub mod clock;\npub use clock::{Clock, Timestamp};\n",
+            );
+            write_file(
+                &consumer.join("contracts/crates/shared/kernel/domain/src/clock.rs"),
+                "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct Timestamp(i64);\nimpl Timestamp {\n    pub fn from_unix_millis(m: i64) -> Self { Self(m) }\n    pub fn as_unix_millis(&self) -> i64 { self.0 }\n}\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }\n",
+            );
+            ws_toml.push_str("\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n");
+        }
+        write_file(&consumer.join(format!("{ws}/Cargo.toml")), &ws_toml);
+
+        let (ok, out, err) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                target,
+                "--mode",
+                mode,
+                "--approve",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok,
+            "{target}/{mode}/kernel={with_kernel} install failed:\n{out}\n{err}"
+        );
+
+        let cargo_out = Command::new("cargo")
+            .current_dir(consumer.join(ws))
+            .args(["test", "--workspace"])
+            .output()
+            .expect("cargo test matrix");
+        assert!(
+            cargo_out.status.success(),
+            "{target}/{mode}/kernel={with_kernel} cargo test failed:\n{}\n{}",
+            String::from_utf8_lossy(&cargo_out.stdout),
+            String::from_utf8_lossy(&cargo_out.stderr)
+        );
+
+        git_track_all(&consumer);
+        let (ok_b, out_b, err_b) = run_hachi(&consumer, &["boundaries"]);
+        assert!(
+            ok_b,
+            "{target}/{mode}/kernel={with_kernel} boundaries failed:\n{out_b}\n{err_b}"
+        );
+        let (ok_m, out_m, err_m) = run_hachi(&consumer, &["module-files"]);
+        assert!(
+            ok_m,
+            "{target}/{mode}/kernel={with_kernel} module-files failed:\n{out_m}\n{err_m}"
+        );
+
+        let (ok_v, out_v, err_v) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_v,
+            "{target}/{mode}/kernel={with_kernel} verify failed:\n{out_v}\n{err_v}"
+        );
+        let vr: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(vr["ok"], true);
+        assert_eq!(vr["wiring_drift_count"], 0);
+
+        let (ok_a, out_a, err_a) = run_hachi(
+            &consumer,
+            &[
+                "audit",
+                "--scope",
+                "target",
+                "--target",
+                target,
+                "--format",
+                "json",
+                "--fail-on",
+                "warning",
+            ],
+        );
+        assert!(
+            ok_a,
+            "{target}/{mode}/kernel={with_kernel} strict audit failed:\n{out_a}\n{err_a}"
+        );
+        let audit: Value = serde_json::from_str(&out_a).unwrap();
+        assert_eq!(
+            audit["summary"]["total"], 0,
+            "{target}/{mode}/kernel={with_kernel} audit had findings: {audit}"
+        );
+    }
+}
+
+#[test]
+fn verify_rejects_wrong_local_workspace_paths_extra_owns_external_and_tampered_partial_locks() {
+    let tmp = TempDir::new("verify-zero-trust");
+    let (dist_repo, rev, dist_digests, dist_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &dist_repo,
+        &rev,
+        &dist_digests,
+        &dist_tree,
+    );
+
+    let run_verify = |consumer: &Path| -> (bool, Value) {
+        let (ok, out, _) = run_hachi(
+            consumer,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        let val: Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("bad json ({e}): {out}"));
+        (ok, val)
+    };
+
+    for mode in ["copy", "reference"] {
+        let consumer = tmp.path().join(format!("runtime-{mode}"));
+        init_consumer_repo(&consumer, &["rust-runtime"]);
+        write_file(
+            &consumer.join("runtime/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let (ok, out, err) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                mode,
+                "--approve",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "{mode} install failed:\n{out}\n{err}");
+
+        let ws_path = consumer.join("runtime/Cargo.toml");
+        let clean_ws = fs::read_to_string(&ws_path).unwrap();
+        let owners_path = consumer.join("runtime/dependency-owners.toml");
+        let clean_owners = fs::read_to_string(&owners_path).unwrap();
+        let lock_path = consumer.join(".hachi/blocks.lock.toml");
+        let clean_lock = fs::read_to_string(&lock_path).unwrap();
+
+        // 1. Mutate `[workspace.dependencies].shared-clock-domain.path` to `crates/shared/clock/wrong` -> MUST FAIL!
+        let bad_dom_path = clean_ws.replace(
+            "shared-clock-domain = { path = \"crates/shared/clock/domain\" }",
+            "shared-clock-domain = { path = \"crates/shared/clock/wrong\" }",
+        );
+        assert_ne!(bad_dom_path, clean_ws);
+        write_file(&ws_path, &bad_dom_path);
+        let (ok_d, vd) = run_verify(&consumer);
+        assert!(
+            !ok_d,
+            "{mode}: wrong shared-clock-domain path MUST fail verify: {vd}"
+        );
+        assert!(vd["wiring_drift_count"].as_u64().unwrap() >= 1, "{vd}");
+
+        // 2. Mutate `shared-clock-infrastructure` path / alias -> MUST FAIL!
+        let bad_inf_path = clean_ws.replace(
+            "shared-clock-infrastructure = { path = \"crates/shared/clock/infrastructure\" }",
+            "shared-clock-infrastructure = { path = \"crates/shared/clock/infrastructure\", package = \"spoof\" }",
+        );
+        assert_ne!(bad_inf_path, clean_ws);
+        write_file(&ws_path, &bad_inf_path);
+        let (ok_i, vi) = run_verify(&consumer);
+        assert!(
+            !ok_i,
+            "{mode}: aliased shared-clock-infrastructure MUST fail verify: {vi}"
+        );
+        write_file(&ws_path, &clean_ws);
+
+        // 3. Adding an UNRELATED `[owners.custom-http]` MUST still pass, while appending
+        //    `"unrelated-dep"` to the managed slot's `owns_external` MUST FAIL in BOTH modes!
+        let with_unrelated_owner = format!(
+            "{clean_owners}\n[owners.custom-http]\ncrate_path = \"crates/shared/http/infrastructure\"\npackage = \"shared-http-infrastructure\"\nowns_external = [\"reqwest\"]\n"
+        );
+        write_file(&owners_path, &with_unrelated_owner);
+        let (ok_u, vu) = run_verify(&consumer);
+        assert!(
+            ok_u,
+            "{mode}: unrelated [owners.custom-http] must be preserved: {vu}"
+        );
+
+        let extra_managed_ext = if mode == "copy" {
+            clean_owners.replace("owns_external = []", "owns_external = [\"unrelated-dep\"]")
+        } else {
+            clean_owners.replace(
+                "owns_external = [\"hachi-clock\"]",
+                "owns_external = [\"hachi-clock\", \"unrelated-dep\"]",
+            )
+        };
+        assert_ne!(extra_managed_ext, clean_owners);
+        write_file(&owners_path, &extra_managed_ext);
+        let (ok_e, ve) = run_verify(&consumer);
+        assert!(
+            !ok_e,
+            "{mode}: appending unrelated-dep to managed owns_external MUST fail verify: {ve}"
+        );
+        assert!(ve["wiring_drift_count"].as_u64().unwrap() >= 1, "{ve}");
+        write_file(&owners_path, &clean_owners);
+
+        // 4a. Mixed lock version (`0.2.0` vs catalog `0.1.0`) -> MUST FAIL!
+        let bad_ver_lock = clean_lock.replacen("version = \"0.1.0\"", "version = \"0.2.0\"", 1);
+        assert_ne!(bad_ver_lock, clean_lock);
+        write_file(&lock_path, &bad_ver_lock);
+        let (ok_mv, vmv) = run_verify(&consumer);
+        assert!(
+            !ok_mv,
+            "{mode}: mixed lock version 0.2.0 vs catalog 0.1.0 MUST fail verify: {vmv}"
+        );
+        assert_eq!(vmv["blocks"][0]["catalog_integrity_ok"], false);
+
+        // 4b. Zeroed `notice_sha256` -> MUST FAIL!
+        let bad_notice_lock = clean_lock
+            .lines()
+            .map(|l| {
+                if l.starts_with("notice_sha256 = ") {
+                    format!("notice_sha256 = \"{}\"", "0".repeat(64))
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert_ne!(bad_notice_lock, clean_lock);
+        write_file(&lock_path, &bad_notice_lock);
+        let (ok_bn, vbn) = run_verify(&consumer);
+        assert!(
+            !ok_bn,
+            "{mode}: zeroed notice_sha256 MUST fail verify: {vbn}"
+        );
+        assert_eq!(vbn["blocks"][0]["catalog_integrity_ok"], false);
+
+        // 4c. Partial lock: removing the last `[[blocks.*.files]]` record -> MUST FAIL!
+        let marker = "[[blocks.\"rust-runtime::rust-clock\".files]]";
+        let last_idx = clean_lock.rfind(marker).expect("at least one files entry");
+        let partial_lock = clean_lock[..last_idx].to_string();
+        write_file(&lock_path, &partial_lock);
+        let (ok_pl, vpl) = run_verify(&consumer);
+        assert!(
+            !ok_pl,
+            "{mode}: partial lock missing last [[blocks.*.files]] entry MUST fail verify: {vpl}"
+        );
+        assert!(vpl["wiring_drift_count"].as_u64().unwrap() >= 1, "{vpl}");
+
+        // 4d. Unexpected / bogus file path in lock -> MUST FAIL!
+        let extra_file_lock = format!(
+            "{clean_lock}\n{marker}\npath = \"runtime/bogus.rs\"\nbase_sha256 = \"{}\"\n",
+            "a".repeat(64)
+        );
+        write_file(&lock_path, &extra_file_lock);
+        let (ok_ef, vef) = run_verify(&consumer);
+        assert!(
+            !ok_ef,
+            "{mode}: unexpected managed file path in lock MUST fail verify: {vef}"
+        );
+
+        // 4e. Duplicate file entry in lock -> MUST FAIL!
+        let dup_entry = &clean_lock[last_idx..];
+        let dup_lock = format!("{clean_lock}\n{dup_entry}");
+        write_file(&lock_path, &dup_lock);
+        let (ok_df, vdf) = run_verify(&consumer);
+        assert!(
+            !ok_df,
+            "{mode}: duplicate managed file entry in lock MUST fail verify: {vdf}"
+        );
+
+        write_file(&lock_path, &clean_lock);
+        let (ok_clean, vclean) = run_verify(&consumer);
+        assert!(
+            ok_clean,
+            "{mode}: restored clean workspace must pass verify: {vclean}"
+        );
+    }
+
+    // 5. Reused `shared-kernel-domain` path tamper on `rust-backend` -> MUST FAIL!
+    let backend = tmp.path().join("backend-kernel-tamper");
+    init_consumer_repo(&backend, &["_cross_target", "rust-backend"]);
+    write_file(
+        &backend.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &backend.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "pub mod clock;\npub use clock::{Clock, Timestamp};\n",
+    );
+    write_file(
+        &backend.join("contracts/crates/shared/kernel/domain/src/clock.rs"),
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }\n",
+    );
+    write_file(
+        &backend.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n",
+    );
+    let (ok_bi, out_bi, err_bi) = run_hachi(
+        &backend,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-backend",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_bi, "backend kernel install failed:\n{out_bi}\n{err_bi}");
+
+    let b_ws_path = backend.join("backend/Cargo.toml");
+    let clean_b_ws = fs::read_to_string(&b_ws_path).unwrap();
+    let bad_k_ws = clean_b_ws.replace(
+        "../contracts/crates/shared/kernel/domain",
+        "../contracts/crates/shared/wrong/domain",
+    );
+    assert_ne!(bad_k_ws, clean_b_ws);
+    write_file(&b_ws_path, &bad_k_ws);
+    let (ok_bk, vbk) = run_verify(&backend);
+    assert!(
+        !ok_bk,
+        "tampered shared-kernel-domain path MUST fail verify: {vbk}"
+    );
+    assert!(vbk["wiring_drift_count"].as_u64().unwrap() >= 1, "{vbk}");
 }
