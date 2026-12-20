@@ -213,9 +213,15 @@ fn sdk_layers_and_worker_isolation() {
     );
     pair(
         "ts-sdk/src/modules/books/infrastructure/index.ts",
-        "../domain/index.js",
         "../application/index.js",
-        "infrastructure -> application",
+        "../api/index.js",
+        "infrastructure -> api",
+    );
+    pair(
+        "wasm/worker/src/infrastructure/index.ts",
+        "../application/index.js",
+        "../presentation/index.js",
+        "infrastructure -> presentation",
     );
     let results = check([
         ("ts-sdk/package.json", r#"{"name":"@company/mobile"}"#),

@@ -1,0 +1,169 @@
+//! Native replay of 2b7cbd2e's repository checks. Each `.cases` line is one
+//! JSON fixture. IDs preserve the source run's ordering. Success requires no
+//! violations. Rejected inputs retain a diagnostic or an exact finding list.
+//!
+//! The original 3,457 self-tests comprised 745 repository fixtures here,
+//! 2,706 shared lexer cases, a path normalization check and five shell harness
+//! controls. We test scope, cancellation and setup failures on the native API.
+//! The 2,703 Python lexer checks reused 2,681 of those inputs. Their stronger
+//! count assertions stay with the shared cases, leaving 22 additional inputs.
+//! The Python repository suite adds 88 fixtures and 12 layer directions.
+#[path = "repository_parity/controls.rs"]
+mod controls;
+#[path = "repository_parity/fixture.rs"]
+mod fixture;
+#[path = "repository_parity/matrix.rs"]
+mod matrix;
+
+use boundaries_infrastructure::{
+    inspect::{self, Snapshot},
+    registry, repository,
+};
+use fixture::{Case, Files, Repo, read, stack};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
+
+fn reader() -> impl Fn(&Files) -> Vec<String> {
+    let source = |path| fs::read_to_string(stack().join(path)).unwrap();
+    let rules = registry::parse(&source(registry::REPO), &source(registry::LAYOUT)).unwrap();
+    move |files| {
+        let paths = files.keys().cloned().collect::<BTreeSet<_>>();
+        let reserved = rules
+            .reserved
+            .iter()
+            .filter(|p| paths.iter().any(|f| f.starts_with(p.as_str())))
+            .cloned()
+            .collect();
+        inspect::check(
+            &Snapshot {
+                root: "/repo",
+                paths: &paths,
+                missing: &BTreeSet::new(),
+                reserved: &reserved,
+                sources: files,
+                links: &BTreeMap::new(),
+            },
+            &rules,
+        )
+        .violations
+    }
+}
+
+fn boundaries(cases: Vec<Case>) {
+    let check = reader();
+    for case in cases {
+        if !case.supported() {
+            continue;
+        }
+        let label = format!("boundary {} {}", case.id, case.test);
+        let mut findings = if case.needs_git() {
+            let repo = Repo::new(&case);
+            let absent = repo.0.join("absent-stack");
+            let actual =
+                repository::run(&repo.0, if case.absent_stack { &absent } else { stack() });
+            if let Some(expected) = &case.error {
+                let err = actual.unwrap_err().to_string();
+                assert!(err.contains(expected), "{label}: {err}");
+                continue;
+            }
+            actual.unwrap().violations
+        } else {
+            assert!(case.error.is_none());
+            check(&case.files)
+        };
+        if let Some(expected) = &case.contains {
+            assert!(
+                !expected.is_empty() && findings.iter().any(|s| s.contains(expected)),
+                "{label}: expected {expected:?}, got {findings:?}"
+            );
+            if let Some(n) = case.count {
+                assert_eq!(findings.len(), n, "{label}: {findings:?}")
+            }
+        } else {
+            findings.sort();
+            assert_eq!(findings, case.findings, "{label}");
+        }
+    }
+}
+
+#[test]
+fn self_test_repositories() {
+    boundaries(read(
+        include_str!("repository_parity/boundaries.cases"),
+        745,
+    ));
+}
+
+#[test]
+fn shared_lexer_and_additional_expressions() {
+    matrix::lexer(reader());
+    boundaries(read(include_str!("repository_parity/lexer.cases"), 22));
+}
+
+#[test]
+fn repository_boundaries() {
+    matrix::layers(reader());
+    boundaries(read(
+        include_str!("repository_parity/repositories.cases"),
+        88,
+    ));
+}
+
+#[test]
+fn module_declarations() {
+    for case in read(include_str!("repository_parity/module.cases"), 62) {
+        if !case.supported() {
+            continue;
+        }
+        let actual = if case.needs_git() {
+            let repo = Repo::new(&case);
+            module_files_infrastructure::repository::run(&repo.0)
+        } else {
+            Ok(module_files_infrastructure::check(
+                case.files.iter().map(|(p, s)| (p.as_str(), s.as_str())),
+            ))
+        };
+        if let Some(expected) = case.error {
+            let err = actual.unwrap_err().to_string();
+            assert!(err.contains(&expected), "module {}: {err}", case.id);
+        } else {
+            assert_eq!(
+                actual.unwrap(),
+                case.findings,
+                "module {} {}",
+                case.id,
+                case.test
+            );
+        }
+    }
+}
+
+#[test]
+fn identity_scan() {
+    for case in read(include_str!("repository_parity/rename.cases"), 92) {
+        if !case.supported() {
+            continue;
+        }
+        let repo = Repo::new(&case);
+        let result = rename_infrastructure::run(&repo.0, stack(), true, false).unwrap();
+        let label = format!("rename {} {}", case.id, case.test);
+        if let Some(expected) = case.error {
+            assert_eq!(result.code, 2, "{label}");
+            assert!(
+                result.stdout.is_empty() && result.stderr.contains(&expected),
+                "{label}: {}",
+                result.stderr
+            );
+        } else {
+            assert_eq!(result.code, i32::from(case.stdout.is_some()), "{label}");
+            assert_eq!(
+                result.stdout,
+                case.stdout.as_deref().unwrap_or("rename-check: OK\n"),
+                "{label}"
+            );
+            assert_eq!(result.stderr, case.stderr, "{label}");
+        }
+    }
+}

@@ -1,4 +1,5 @@
 //! Web package, React slice, extension context and SDK/worker dependency policy.
+use shared_architecture_domain::layers::Layer;
 
 /// Default cross-target source dependency. The active registry may tighten it.
 pub fn default_edge(source: &str, target: &str) -> bool {
@@ -299,12 +300,11 @@ pub fn sdk_problem(file: &str, target: &str, spec: &str, directory: bool) -> Opt
         return None;
     }
     let (src, source) = layer(file).unwrap_or_default();
-    if !matches!(
-        (src, dst),
-        ("" | "composition", _)
-            | ("application" | "infrastructure", "domain")
-            | ("api" | "presentation", "application")
-    ) && src != dst
+    if !matches!(src, "" | "composition")
+        && src != dst
+        && !Layer::parse(src)
+            .zip(Layer::parse(dst))
+            .is_some_and(|(from, to)| from.allows(to))
     {
         return Some(format!(
             "forbidden S-68/S-71/S-72 layer edge {src} -> {dst} via '{spec}'"
