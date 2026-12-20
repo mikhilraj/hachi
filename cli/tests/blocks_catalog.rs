@@ -10097,3 +10097,283 @@ pub use bad_bridge::*;
     );
     assert_eq!(snapshot_tree_digests(&bad), before);
 }
+
+#[test]
+fn round8_overlapping_wildcards_same_def_and_conflict_refusals() {
+    let tmp = TempDir::new("round8-overlapping-wildcards");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+
+    let valid_cargo =
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+    let assert_valid_compiles = |label: &str, lib_src: &str| {
+        let dir = tmp.path().join(format!("r8-ok-{label}"));
+        init_consumer_repo(&dir, &["rust-backend"]);
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            valid_cargo,
+        );
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            lib_src,
+        );
+        write_file(
+            &dir.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let (ok, out, err) = run_hachi(
+            &dir,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "r8 valid '{label}' install failed:\n{out}\n{err}");
+        let (ok_v, out_v, err_v) = run_hachi(
+            &dir,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_v, "r8 valid '{label}' verify failed:\n{out_v}\n{err_v}");
+        assert!(
+            Command::new("cargo")
+                .current_dir(dir.join("backend"))
+                .args(["test", "--workspace"])
+                .status()
+                .expect("cargo test r8 valid")
+                .success(),
+            "r8 valid '{label}' cargo test failed"
+        );
+    };
+
+    // 1. Exact Round-8 repro: overlapping `pub use crate::primary::*; pub use ports::*;` at root
+    // where `ports` re-exports `bridge::Timestamp` -> `primary::Timestamp` (same DefId!).
+    assert_valid_compiles(
+        "overlapping-root-wildcards-same-def",
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod bridge {
+    pub use crate::primary::Timestamp;
+}
+mod ports {
+    pub use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+pub use crate::primary::*;
+pub use ports::*;
+"#,
+    );
+
+    // 2. Intermediate module with overlapping wildcards + explicit root `pub use mid::Timestamp;`.
+    assert_valid_compiles(
+        "overlapping-mid-wildcards-explicit-root",
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod bridge {
+    pub use crate::primary::Timestamp;
+}
+mod ports {
+    pub use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+mod mid {
+    pub use crate::primary::*;
+    pub use crate::ports::*;
+}
+pub use mid::Clock;
+pub use mid::Timestamp;
+"#,
+    );
+
+    // 3. Overlapping private `use super::*;` + `use crate::primary::*;` resolving to same DefId.
+    assert_valid_compiles(
+        "overlapping-private-super-and-primary-wildcards",
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod holder {
+    use crate::primary::Timestamp;
+    pub mod mid {
+        use super::Timestamp;
+        pub mod child {
+            use crate::primary::*;
+            use super::*;
+            pub trait Clock: Send + Sync {
+                fn now(&self) -> Timestamp;
+            }
+        }
+    }
+}
+pub use holder::mid::child::Clock;
+pub use primary::Timestamp;
+"#,
+    );
+
+    // 4. Negative control: swapping `bridge` to `std::time::Instant as Timestamp` MUST STILL FAIL
+    // cleanly without claiming false E0659 when opaque!
+    let bad_instant = tmp.path().join("r8-bad-swapped-instant");
+    init_consumer_repo(&bad_instant, &["rust-backend"]);
+    write_file(
+        &bad_instant.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &bad_instant.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod bridge {
+    pub use std::time::Instant as Timestamp;
+}
+mod ports {
+    pub use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+pub use crate::primary::*;
+pub use ports::*;
+"#,
+    );
+    write_file(
+        &bad_instant.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let (ok_bi, out_bi, _) = run_hachi(
+        &bad_instant,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_bi,
+        "overlapping wildcards with swapped Instant MUST fail:\n{out_bi}"
+    );
+    assert!(
+        !out_bi.contains("E0659"),
+        "diagnostic should not hardcode E0659 on opaque/unprovable overlap:\n{out_bi}"
+    );
+
+    // 5. Negative control: overlapping wildcards pointing to two DIFFERENT local structs MUST FAIL!
+    let bad_local = tmp.path().join("r8-bad-two-local-structs");
+    init_consumer_repo(&bad_local, &["rust-backend"]);
+    write_file(
+        &bad_local.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &bad_local.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod other {
+    pub struct FakeTimestamp(i64);
+}
+mod bridge {
+    pub use crate::other::FakeTimestamp as Timestamp;
+}
+mod ports {
+    pub use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> crate::primary::Timestamp;
+    }
+}
+pub use crate::primary::*;
+pub use ports::*;
+"#,
+    );
+    write_file(
+        &bad_local.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let (ok_bl, out_bl, _) = run_hachi(
+        &bad_local,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_bl,
+        "overlapping wildcards resolving to two distinct local structs MUST fail:\n{out_bl}"
+    );
+}

@@ -806,6 +806,148 @@ fn insert_bounded_round_delta<'a, V>(
     Ok(())
 }
 
+fn recompute_pub_glob_slot<'a>(
+    mod_idx: usize,
+    name: &'a str,
+    mod_apis: &[&'a KernelModuleApi],
+    pub_use_targets: &[Vec<Option<usize>>],
+    pub_exports: &[BTreeMap<&'a str, ExportSlot<'a>>],
+    edge_visits: &mut usize,
+) -> std::result::Result<Option<ExportSlot<'a>>, String> {
+    let m = mod_apis[mod_idx];
+    if m.private_names.contains(name) {
+        return Ok(Some(ExportSlot::ShadowedByPrivate));
+    }
+    let mut acc: Option<ExportSlot<'a>> = None;
+    for (g_edge_i, g_edge) in m.pub_uses.iter().enumerate() {
+        if !matches!(g_edge.target, KernelUseTarget::Glob) {
+            continue;
+        }
+        let Some(g_target_idx) = pub_use_targets[mod_idx][g_edge_i] else {
+            continue;
+        };
+        *edge_visits += 1;
+        if *edge_visits > MAX_RESOLUTION_EDGE_VISITS {
+            return Err(format!(
+                "canonical '{CANONICAL_KERNEL_PKG}' public glob resolution exceeded work cap ({MAX_RESOLUTION_EDGE_VISITS} evaluations)"
+            ));
+        }
+        let Some(&slot) = pub_exports[g_target_idx].get(name) else {
+            continue;
+        };
+        let incoming = match slot {
+            ExportSlot::Ambiguous => ExportSlot::Ambiguous,
+            ExportSlot::AmbiguousGlob => ExportSlot::AmbiguousGlob,
+            ExportSlot::ExternalOpaque { .. } | ExportSlot::GlobOpaque { .. } => {
+                ExportSlot::GlobOpaque {
+                    source_edge: g_edge_i,
+                }
+            }
+            ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
+            other => match other.resolved_def() {
+                Some(def_id) => ExportSlot::Glob {
+                    def: def_id,
+                    source_edge: g_edge_i,
+                },
+                None => continue,
+            },
+        };
+        if let Some(next_slot) = merge_export_slot(acc, incoming) {
+            acc = Some(next_slot);
+        }
+    }
+    Ok(acc)
+}
+
+struct LexGlobRecomputeCtx<'r, 'a> {
+    mod_paths: &'r [&'a [String]],
+    mod_apis: &'r [&'a KernelModuleApi],
+    local_use_targets: &'r [Vec<Option<usize>>],
+    pub_exports: &'r [BTreeMap<&'a str, ExportSlot<'a>>],
+    lexical_scope: &'r [BTreeMap<&'a str, LexSlot<'a>>],
+}
+
+fn recompute_lex_glob_slot<'a>(
+    ctx: &LexGlobRecomputeCtx<'_, 'a>,
+    mod_idx: usize,
+    name: &'a str,
+    edge_visits: &mut usize,
+) -> std::result::Result<Option<LexSlot<'a>>, String> {
+    let mut acc: Option<LexSlot<'a>> =
+        ctx.pub_exports[mod_idx]
+            .get(name)
+            .copied()
+            .and_then(|slot| match slot {
+                ExportSlot::Glob { def, .. } => Some(LexSlot::Glob {
+                    def,
+                    source_edge: None,
+                }),
+                ExportSlot::GlobOpaque { .. } => Some(LexSlot::GlobOpaque { source_edge: None }),
+                ExportSlot::AmbiguousGlob => Some(LexSlot::AmbiguousGlob),
+                _ => None,
+            });
+    let m = ctx.mod_apis[mod_idx];
+    for (g_edge_i, g_edge) in m.local_uses.iter().enumerate() {
+        if !matches!(g_edge.target, KernelUseTarget::Glob) {
+            continue;
+        }
+        let Some(g_target_idx) = ctx.local_use_targets[mod_idx][g_edge_i] else {
+            continue;
+        };
+        *edge_visits += 1;
+        if *edge_visits > MAX_RESOLUTION_EDGE_VISITS {
+            return Err(format!(
+                "canonical '{CANONICAL_KERNEL_PKG}' local glob resolution exceeded work cap ({MAX_RESOLUTION_EDGE_VISITS} evaluations)"
+            ));
+        }
+        let incoming = if is_same_or_ancestor(ctx.mod_paths[g_target_idx], ctx.mod_paths[mod_idx]) {
+            let Some(&slot) = ctx.lexical_scope[g_target_idx].get(name) else {
+                continue;
+            };
+            match slot {
+                LexSlot::Direct(d)
+                | LexSlot::ExplicitUse { def: d, .. }
+                | LexSlot::Glob { def: d, .. } => LexSlot::Glob {
+                    def: d,
+                    source_edge: Some(g_edge_i),
+                },
+                LexSlot::ExternalOpaque { .. } | LexSlot::GlobOpaque { .. } => {
+                    LexSlot::GlobOpaque {
+                        source_edge: Some(g_edge_i),
+                    }
+                }
+                LexSlot::Ambiguous => LexSlot::Ambiguous,
+                LexSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
+            }
+        } else {
+            let Some(&slot) = ctx.pub_exports[g_target_idx].get(name) else {
+                continue;
+            };
+            match slot {
+                ExportSlot::Ambiguous => LexSlot::Ambiguous,
+                ExportSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
+                ExportSlot::ExternalOpaque { .. } | ExportSlot::GlobOpaque { .. } => {
+                    LexSlot::GlobOpaque {
+                        source_edge: Some(g_edge_i),
+                    }
+                }
+                ExportSlot::ShadowedByPrivate => continue,
+                other => match other.resolved_def() {
+                    Some(def_id) => LexSlot::Glob {
+                        def: def_id,
+                        source_edge: Some(g_edge_i),
+                    },
+                    None => continue,
+                },
+            }
+        };
+        if let Some(next_slot) = merge_lex_slot(acc, incoming) {
+            acc = Some(next_slot);
+        }
+    }
+    Ok(acc)
+}
+
 fn resolve_crate_symbols<'a>(
     api: &'a KernelCrateApi,
 ) -> std::result::Result<ResolvedCrate<'a>, String> {
@@ -985,6 +1127,7 @@ fn resolve_crate_symbols<'a>(
 
         for mod_idx in 0..n {
             let m = mod_apis[mod_idx];
+            let mut recomputed_pub_ambig: BTreeSet<&'a str> = BTreeSet::new();
             for (edge_i, edge) in m.pub_uses.iter().enumerate() {
                 let Some(target_mod_idx) = pub_use_targets[mod_idx][edge_i] else {
                     match &edge.target {
@@ -1039,10 +1182,9 @@ fn resolve_crate_symbols<'a>(
                                 modules_with_module_alias[mod_idx] = true;
                             }
                             match slot {
-                                ExportSlot::Ambiguous | ExportSlot::AmbiguousGlob => {
-                                    ExportSlot::Ambiguous
-                                }
-                                ExportSlot::ExternalOpaque { .. }
+                                ExportSlot::Ambiguous => ExportSlot::Ambiguous,
+                                ExportSlot::AmbiguousGlob
+                                | ExportSlot::ExternalOpaque { .. }
                                 | ExportSlot::GlobOpaque { .. } => ExportSlot::ExternalOpaque {
                                     source_edge: Some(edge_i),
                                 },
@@ -1090,6 +1232,31 @@ fn resolve_crate_symbols<'a>(
                             }
                             if is_reserved_contract_name(name) {
                                 glob_shadowed_reserved[mod_idx].insert(name);
+                            }
+                            if pub_exports[mod_idx].get(name) == Some(&ExportSlot::AmbiguousGlob)
+                                && !pub_round_deltas[mod_idx].contains_key(name)
+                                && recomputed_pub_ambig.insert(name)
+                            {
+                                if let Some(recomputed) = recompute_pub_glob_slot(
+                                    mod_idx,
+                                    name,
+                                    &mod_apis,
+                                    &pub_use_targets,
+                                    &pub_exports,
+                                    &mut edge_visits,
+                                )? && recomputed != ExportSlot::AmbiguousGlob
+                                {
+                                    insert_bounded_round_delta(
+                                        &pub_exports[mod_idx],
+                                        &mut pub_round_deltas[mod_idx],
+                                        name,
+                                        recomputed,
+                                        total_pub_slots,
+                                        &mut round_new_pub_slots,
+                                        "public slot",
+                                    )?;
+                                }
+                                continue;
                             }
                             let incoming = if m.private_names.contains(name) {
                                 ExportSlot::ShadowedByPrivate
@@ -1228,6 +1395,7 @@ fn resolve_crate_symbols<'a>(
 
         for mod_idx in 0..n {
             let m = mod_apis[mod_idx];
+            let mut recomputed_lex_ambig: BTreeSet<&'a str> = BTreeSet::new();
             for (edge_i, edge) in m.local_uses.iter().enumerate() {
                 let Some(target_mod_idx) = local_use_targets[mod_idx][edge_i] else {
                     match &edge.target {
@@ -1316,12 +1484,12 @@ fn resolve_crate_symbols<'a>(
                                         source_edge: Some(edge_i),
                                     }
                                 }
-                                LexSlot::ExternalOpaque { .. } | LexSlot::GlobOpaque { .. } => {
-                                    LexSlot::ExternalOpaque {
-                                        source_edge: Some(edge_i),
-                                    }
-                                }
-                                LexSlot::Ambiguous | LexSlot::AmbiguousGlob => LexSlot::Ambiguous,
+                                LexSlot::ExternalOpaque { .. }
+                                | LexSlot::GlobOpaque { .. }
+                                | LexSlot::AmbiguousGlob => LexSlot::ExternalOpaque {
+                                    source_edge: Some(edge_i),
+                                },
+                                LexSlot::Ambiguous => LexSlot::Ambiguous,
                             }
                         } else {
                             if direct_private_items[target_mod_idx]
@@ -1386,6 +1554,36 @@ fn resolve_crate_symbols<'a>(
                                 {
                                     shadow_propagated[mod_idx] = true;
                                 }
+                                if lexical_scope[mod_idx].get(name) == Some(&LexSlot::AmbiguousGlob)
+                                    && !lex_round_deltas[mod_idx].contains_key(name)
+                                    && recomputed_lex_ambig.insert(name)
+                                {
+                                    let ctx = LexGlobRecomputeCtx {
+                                        mod_paths: &mod_paths,
+                                        mod_apis: &mod_apis,
+                                        local_use_targets: &local_use_targets,
+                                        pub_exports: &pub_exports,
+                                        lexical_scope: &lexical_scope,
+                                    };
+                                    if let Some(recomputed) = recompute_lex_glob_slot(
+                                        &ctx,
+                                        mod_idx,
+                                        name,
+                                        &mut edge_visits,
+                                    )? && recomputed != LexSlot::AmbiguousGlob
+                                    {
+                                        insert_bounded_round_delta(
+                                            &lexical_scope[mod_idx],
+                                            &mut lex_round_deltas[mod_idx],
+                                            name,
+                                            recomputed,
+                                            total_lex_slots,
+                                            &mut round_new_lex_slots,
+                                            "lexical slot",
+                                        )?;
+                                    }
+                                    continue;
+                                }
                                 let incoming = match slot {
                                     LexSlot::Direct(d)
                                     | LexSlot::ExplicitUse { def: d, .. }
@@ -1432,6 +1630,36 @@ fn resolve_crate_symbols<'a>(
                                     && glob_shadowed_reserved[mod_idx].insert(name)
                                 {
                                     shadow_propagated[mod_idx] = true;
+                                }
+                                if lexical_scope[mod_idx].get(name) == Some(&LexSlot::AmbiguousGlob)
+                                    && !lex_round_deltas[mod_idx].contains_key(name)
+                                    && recomputed_lex_ambig.insert(name)
+                                {
+                                    let ctx = LexGlobRecomputeCtx {
+                                        mod_paths: &mod_paths,
+                                        mod_apis: &mod_apis,
+                                        local_use_targets: &local_use_targets,
+                                        pub_exports: &pub_exports,
+                                        lexical_scope: &lexical_scope,
+                                    };
+                                    if let Some(recomputed) = recompute_lex_glob_slot(
+                                        &ctx,
+                                        mod_idx,
+                                        name,
+                                        &mut edge_visits,
+                                    )? && recomputed != LexSlot::AmbiguousGlob
+                                    {
+                                        insert_bounded_round_delta(
+                                            &lexical_scope[mod_idx],
+                                            &mut lex_round_deltas[mod_idx],
+                                            name,
+                                            recomputed,
+                                            total_lex_slots,
+                                            &mut round_new_lex_slots,
+                                            "lexical slot",
+                                        )?;
+                                    }
+                                    continue;
                                 }
                                 let incoming = match slot {
                                     ExportSlot::Ambiguous => LexSlot::Ambiguous,
@@ -1739,7 +1967,7 @@ fn resolve_root_export<'a>(
             "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` refers to an external, conditional, or unresolvable item outside the supported verification subset"
         )),
         ExportSlot::AmbiguousGlob => Err(format!(
-            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is ambiguous across competing `pub use ...::*` glob re-exports (E0659)"
+            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is ambiguous or unprovably overlapping across competing `pub use ...::*` glob re-exports"
         )),
         ExportSlot::Ambiguous => Err(format!(
             "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is ambiguous across duplicate public definitions or re-exports"
