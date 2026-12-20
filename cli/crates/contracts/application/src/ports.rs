@@ -29,7 +29,7 @@ pub trait Repository {
         lock: Option<NeutralContractsLock>,
     ) -> Result<()>;
     fn canonical_root(&self) -> Result<PathBuf>;
-    fn observe(&self, root: &Path, file: &Path) -> drift::Observation;
+    fn observe(&self, root: &Path, file: &Path) -> Result<drift::Observation>;
     fn fixtures(&self, dir: &Path) -> Result<FixturesManifestFile>;
     fn receipt(&self, path: &Path) -> Result<ConformanceReceipt>;
 }

@@ -5,6 +5,31 @@ use super::*;
 const CARGO: &str =
     "cargo fmt --check\ncargo clippy --all-targets -- -D warnings\ncargo test --workspace";
 
+const VERIFY_CONTRACTS: &str = r#"(
+  build=$(mktemp -d) || exit 1
+  trap 'rm -rf "$build"' EXIT
+  CARGO_TARGET_DIR="$build" cargo run --locked --manifest-path .github/contract-verifier/Cargo.toml
+)"#;
+
+fn verifier_files() -> [(&'static str, String); 3] {
+    [
+        (
+            ".github/contract-verifier/Cargo.toml",
+            include_str!("contract-verifier/Cargo.toml.in").into(),
+        ),
+        (
+            ".github/contract-verifier/Cargo.lock",
+            include_str!("contract-verifier/Cargo.lock.in").into(),
+        ),
+        (
+            ".github/contract-verifier/src/main.rs",
+            shared_archive_infrastructure::render_verifier(include_str!(
+                "contract-verifier/main.rs.in"
+            )),
+        ),
+    ]
+}
+
 fn checks(
     targets: &BTreeSet<String>,
     name: &str,
@@ -136,14 +161,19 @@ jobs:
           persist-credentials: false
 "
     );
+    let mut local = String::from("Run these commands from the repository root.\n\n");
     if has_neutral_contracts_lock {
-        ci.push_str("      - name: Fetch and verify pinned contract artifacts\n        run: |\n          python3 - <<'PY'\n");
-        for line in include_str!("verify_contracts.py").lines() {
+        local.push_str("Start with a fresh checkout and install Rust 1.85 or newer, Cargo and curl. The verifier downloads the locked crates and release archives, checks their digests and creates `.contracts-cache/`. It refuses to overwrite an existing cache.\n\n");
+    }
+    local.push_str("```sh\n");
+    if has_neutral_contracts_lock {
+        ci.push_str("      - name: Fetch and verify pinned contract artifacts\n        run: |\n");
+        for line in VERIFY_CONTRACTS.lines() {
             ci.push_str(&format!("          {line}\n"));
         }
-        ci.push_str("          PY\n");
+        local.push_str(VERIFY_CONTRACTS);
+        local.push('\n');
     }
-    let mut local = String::from("Run these commands from the repository root.\n\n```sh\n");
     for (dir, commands, checks) in steps {
         let dir = dir.replace("{project}", name);
         let commands = commands
@@ -509,6 +539,19 @@ Report suspected vulnerabilities in {display} privately to <{email}>. Include th
             ("SECURITY.md".into(), security),
             (".github/workflows/ci.yml".into(), ci),
         ];
+        if has_neutral_contracts_lock {
+            for (path, content) in verifier_files() {
+                if self.existing(path)?.is_some_and(|old| old != content) {
+                    self.plan.issue(
+                        "conflicting_file",
+                        path,
+                        "Resolve the existing contract verifier file before generating release files",
+                    );
+                    return plan::finish(&mut self.plan);
+                }
+                files.push((path.into(), content));
+            }
+        }
         if license == "Apache-2.0" {
             let notice = format!(
                 "{display}\n\
@@ -566,7 +609,7 @@ mod tests {
             .map(str::to_string)
             .into();
         let (local, ci) = checks(&targets, "demo", false, true).unwrap();
-        for commands in [local, ci.clone()] {
+        for commands in [&local, &ci] {
             for command in [
                 "cargo fmt --all --check",
                 "cargo clippy --workspace --all-targets -- -D warnings",
@@ -583,15 +626,15 @@ mod tests {
             );
         }
         assert!(!ci.contains("working-directory: contracts"));
-        let (_, script) = ci.split_once("python3 - <<'PY'\n").unwrap();
-        let script = script
-            .split_once("          PY\n")
-            .unwrap()
-            .0
+        let verifier = VERIFY_CONTRACTS
             .lines()
-            .map(|line| line.strip_prefix("          ").unwrap())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(script, include_str!("verify_contracts.py").trim_end());
+            .map(|line| format!("          {line}\n"))
+            .collect::<String>();
+        assert!(ci.contains(&verifier));
+        assert!(local.contains(VERIFY_CONTRACTS));
+        let (local, ci) = checks(&targets, "demo", false, false).unwrap();
+        for text in [local, ci] {
+            assert!(!text.contains("contract-verifier"));
+        }
     }
 }

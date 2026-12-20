@@ -113,6 +113,7 @@ fn external(from: &str, dep: &Dependency) -> bool {
             "shared-syntax-infrastructure"
         }
         "regex" | "fancy-regex" | "unicode-normalization" => "shared-text-infrastructure",
+        "tar" | "flate2" => "shared-archive-infrastructure",
         "sha2" => "shared-digest-infrastructure",
         "toml" | "toml_edit" | "serde_json" => "shared-serialization-infrastructure",
         "clap" => "shared-cli-presentation",

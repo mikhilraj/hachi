@@ -527,3 +527,77 @@ fn commit_history_checks_range_count_and_author() {
     );
     s.finish();
 }
+
+#[test]
+fn oss_neutral_lock_uses_a_create_only_standalone_verifier() {
+    let tmp = TempDir::new("oss-contract-verifier");
+    let repo = tmp.path();
+    copy_dir_recursive(
+        &real_stack_root().join("examples/library"),
+        &repo.join(".hachi"),
+    );
+    write_file(&repo.join("contracts.lock.json"), "{}\n");
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    let args = json!({"repo_dir":repo,"kind":"oss"});
+    let plan = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    assert_eq!(plan["summary"]["create"], 10);
+    let operations = plan["operations"].as_array().unwrap();
+    for op in operations {
+        assert!(
+            !op["content"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("hachi")
+        );
+    }
+    let applied = tool_payload(&session.call(
+        "hachi_apply_plan",
+        json!({"repo_dir":repo,"plan":plan,"approve":true}),
+    ));
+    assert_eq!(applied["status"], "applied");
+    let verifier = shared_archive_infrastructure::render_verifier(include_str!(
+        "../../crates/catalog/infrastructure/src/compile/scaffold/contract-verifier/main.rs.in"
+    ));
+    for (path, template) in [
+        (
+            "Cargo.toml",
+            include_str!(
+                "../../crates/catalog/infrastructure/src/compile/scaffold/contract-verifier/Cargo.toml.in"
+            ),
+        ),
+        (
+            "Cargo.lock",
+            include_str!(
+                "../../crates/catalog/infrastructure/src/compile/scaffold/contract-verifier/Cargo.lock.in"
+            ),
+        ),
+        ("src/main.rs", verifier.as_str()),
+    ] {
+        assert_eq!(
+            fs::read_to_string(repo.join(".github/contract-verifier").join(path)).unwrap(),
+            template
+        );
+    }
+    for file in [".github/workflows/ci.yml", "CONTRIBUTING.md", "README.md"] {
+        let contents = fs::read_to_string(repo.join(file)).unwrap();
+        assert!(
+            contents.contains(
+                "cargo run --locked --manifest-path .github/contract-verifier/Cargo.toml"
+            )
+        );
+        assert!(contents.contains("CARGO_TARGET_DIR="));
+        assert!(!contents.contains("python3 - <<"));
+    }
+    let again = tool_payload(&session.call("hachi_scaffold", args.clone()));
+    assert_eq!(again["summary"]["noop"], 10);
+    let path = ".github/contract-verifier/src/main.rs";
+    write_file(&repo.join(path), "// existing consumer file\n");
+    let conflict = tool_payload(&session.call("hachi_scaffold", args));
+    assert_eq!(conflict["next_questions"][0]["source"], path);
+    assert_eq!(conflict["next_questions"][0]["kind"], "conflicting_file");
+    assert!(conflict["operations"].as_array().unwrap().is_empty());
+    session.finish();
+}

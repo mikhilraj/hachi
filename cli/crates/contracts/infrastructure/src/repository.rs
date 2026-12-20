@@ -153,19 +153,20 @@ impl Repository for Local {
             .canonicalize()
             .map_err(|e| HachiError::io(&self.0, e))
     }
-    fn observe(&self, root: &Path, file: &Path) -> Observation {
+    fn observe(&self, root: &Path, file: &Path) -> Result<Observation> {
         let local_abs = root.join(file);
         if !local_abs.is_file() {
-            return Observation::Missing;
+            return Ok(Observation::Missing);
         }
         if !local_abs.canonicalize().is_ok_and(|path| {
             path.starts_with(root) && !path.starts_with(root.join(NEUTRAL_CACHE_DIR))
         }) {
-            return Observation::OutsideRepository;
+            return Ok(Observation::OutsideRepository);
         }
         match self.digest(&local_abs) {
-            Ok(value) => Observation::Digest(value),
-            Err(e) => Observation::Unreadable(e.to_string()),
+            Ok(value) => Ok(Observation::Digest(value)),
+            Err(HachiError::Cancelled) => Err(HachiError::Cancelled),
+            Err(e) => Ok(Observation::Unreadable(e.to_string())),
         }
     }
     fn fixtures(&self, dir: &Path) -> Result<domain::FixturesManifestFile> {

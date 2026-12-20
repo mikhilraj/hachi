@@ -1,0 +1,335 @@
+// Verify a fresh checkout against contracts.lock.json. No sibling checkout is required.
+use archive::{relative, MAX_STREAM};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+    process::{ExitCode, Stdio},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const CACHE: &str = ".contracts-cache";
+const SEAMS: [(&str, &str); 3] = [
+    ("uniffi", "uniffi_api_version"),
+    ("c-abi", "c_abi_version"),
+    ("wasm-runtime", "wasm_runtime_api_version"),
+];
+
+fn require(ok: bool, message: impl Into<String>) -> Result<()> {
+    if !ok {
+        return Err(message.into().into());
+    }
+    Ok(())
+}
+
+fn field<'a>(object: &'a Value, key: &str) -> Result<&'a Value> {
+    object
+        .get(key)
+        .ok_or_else(|| format!("missing field: {key}").into())
+}
+
+fn text<'a>(object: &'a Value, key: &str) -> Result<&'a str> {
+    field(object, key)?
+        .as_str()
+        .ok_or_else(|| format!("invalid string: {key}").into())
+}
+
+fn object<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Map<String, Value>>> {
+    value
+        .get(key)
+        .map(|v| {
+            v.as_object()
+                .ok_or_else(|| format!("invalid object: {key}").into())
+        })
+        .transpose()
+}
+
+fn uint(value: &Value) -> Result<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| "invalid protocol version".into())
+}
+
+fn optional_uint(value: &Value) -> Result<Option<u32>> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        uint(value).map(Some)
+    }
+}
+
+fn strings(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn digest(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .is_some_and(|s| hex(s, 64))
+}
+
+fn verify(path: &Path, expected: &Value) -> Result<()> {
+    let mut input = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hash = Sha256::new();
+    io::copy(&mut input, &mut hash)?;
+    require(
+        expected == &format!("sha256:{:x}", hash.finalize()),
+        format!("digest mismatch: {}", path.display()),
+    )
+}
+
+fn download(url: &str, path: &Path) -> Result<()> {
+    let mut file = File::create_new(path)?;
+    let mut child = archive::curl(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    // Also enforce the bound for chunked downloads on older curl versions.
+    let bytes = io::copy(
+        &mut child.stdout.take().unwrap().take(MAX_STREAM + 1),
+        &mut file,
+    );
+    if !matches!(bytes, Ok(n) if n <= MAX_STREAM) {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    require(bytes? <= MAX_STREAM, "archive limit exceeded")?;
+    require(status.success(), "bundle download failed")
+}
+
+fn fetch(
+    pin: &Value,
+    parent: &Path,
+    upstream: bool,
+    transport: &impl Fn(&str, &Path) -> Result<()>,
+) -> Result<Value> {
+    let id = text(pin, "id")?;
+    require(
+        relative(id)?.to_str() == Some(id) && !id.contains('/'),
+        "invalid artifact id",
+    )?;
+    let version = text(pin, "version")?;
+    require(
+        version.split('.').count() == 3
+            && version.split('.').all(|part| {
+                !part.is_empty()
+                    && (part == "0" || !part.starts_with('0'))
+                    && part.bytes().all(|c| c.is_ascii_digit())
+                    && part.parse::<u64>().is_ok()
+            }),
+        "invalid version",
+    )?;
+    require(hex(text(pin, "git_commit")?, 40), "invalid commit")?;
+    let url = text(pin, "bundle_url")?;
+    require(
+        url.strip_prefix("https://")
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(host, path)| !host.is_empty() && !path.is_empty())
+            && !url.contains(['@', '?', '#', '\0'])
+            && !url.contains(char::is_whitespace),
+        "invalid bundle URL",
+    )?;
+    let (dest, manifest, payload) = if upstream {
+        (
+            parent.join(id),
+            "upstream-artifact-manifest.json",
+            "bindings",
+        )
+    } else {
+        (parent.join("contract"), "contract-manifest.json", "files")
+    };
+    require(!dest.try_exists()?, format!("duplicate artifact: {id}"))?;
+    let archive = Path::new(CACHE).join("download.tar.gz");
+    transport(url, &archive)?;
+    verify(&archive, field(pin, "bundle_sha256")?)?;
+    archive::extract(&archive, &dest, || false)?;
+    fs::remove_file(archive)?;
+    let manifest = dest.join(manifest);
+    verify(&manifest, field(pin, "manifest_sha256")?)?;
+    let data: Value = serde_json::from_slice(&fs::read(manifest)?)?;
+    require(uint(&data["schema_version"])? == 1, "unsupported manifest")?;
+    for key in ["id", "version", "git_commit"] {
+        require(data[key] == pin[key], format!("{id}: {key} mismatch"))?;
+    }
+    if let Some(files) = object(&data, payload)? {
+        for (key, hash) in files {
+            verify(&dest.join(relative(key)?), hash)?;
+        }
+    }
+    Ok(data)
+}
+
+fn generated(pin: &Value, data: &Value, payload: &str) -> Result<()> {
+    let Some(mapping) = object(pin, "generated_files")? else {
+        return Ok(());
+    };
+    let root = fs::canonicalize(".")?;
+    let cache = root.join(CACHE);
+    for (name, key) in mapping {
+        let path = relative(name)?;
+        require(
+            !path.starts_with(CACHE),
+            format!("generated file inside cache: {name}"),
+        )?;
+        let resolved = path.canonicalize().map_err(|e| format!("{name}: {e}"))?;
+        require(
+            resolved.starts_with(&root),
+            format!("external file: {name}"),
+        )?;
+        require(
+            !resolved.starts_with(&cache),
+            format!("generated file inside cache: {name}"),
+        )?;
+        let key = key.as_str().ok_or("invalid generated file mapping")?;
+        verify(&path, field(&data[payload], key)?)?;
+    }
+    Ok(())
+}
+
+fn binaries(data: &Value) -> Result<()> {
+    if let Some(entries) = object(data, "binaries")? {
+        for (name, binary) in entries {
+            require(digest(&binary["sha256"]), format!("{name}: binary digest"))?;
+            let size = binary["size_bytes"]
+                .as_u64()
+                .ok_or_else(|| format!("{name}: binary size"))?;
+            let limit = &binary["max_budget_bytes"];
+            require(
+                limit.is_null() || limit.as_u64().is_some_and(|n| size <= n),
+                format!("{name}: over size budget"),
+            )?;
+            let align = &binary["page_alignment_bytes"];
+            require(
+                align.is_null() || uint(align)? == 16384,
+                format!("{name}: page alignment"),
+            )?;
+            let debug = &binary["debug_assertions"];
+            require(
+                debug.is_null() || debug == false,
+                format!("{name}: debug assertions"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_lock(transport: impl Fn(&str, &Path) -> Result<()>) -> Result<()> {
+    let lock: Value = serde_json::from_slice(&fs::read("contracts.lock.json")?)?;
+    require(uint(&lock["schema_version"])? == 1, "unsupported lock")?;
+    object(&lock, "compatibility")?;
+    let compat = &lock["compatibility"];
+    for (_, key) in SEAMS {
+        optional_uint(&compat[key])?;
+    }
+    object(&lock, "fixtures")?;
+    let fixtures = &lock["fixtures"];
+    let language = &fixtures["language"];
+    require(
+        language.is_null() || language.is_string(),
+        "invalid fixture language",
+    )?;
+    require(
+        fixtures.get("required_suites").is_none_or(strings),
+        "invalid required suites",
+    )?;
+    let expected = &fixtures["fixtures_sha256"];
+    require(
+        expected.is_null() || digest(expected),
+        "invalid fixture digest",
+    )?;
+
+    let cache = Path::new(CACHE);
+    fs::create_dir(cache).map_err(|e| format!("{CACHE}: {e}"))?;
+    let contract = field(&lock, "contract")?;
+    let data = fetch(contract, cache, false, &transport)?;
+    require(
+        data["host_only_surfaces_excluded"] == true,
+        "host-only surfaces present",
+    )?;
+    let wire = &data["seams"]["wire"];
+    let lo = uint(&wire["min_supported"])?;
+    let hi = uint(&wire["current"])?;
+    let min = optional_uint(&compat["min_wire_protocol_version"])?.unwrap_or(lo);
+    require(lo <= min, "incompatible wire versions")?;
+    let current = optional_uint(&compat["wire_protocol_version"])?.unwrap_or(hi);
+    require(
+        min <= current && current <= hi,
+        "incompatible wire versions",
+    )?;
+    let index = &data["fixtures"];
+    if !index.is_null() {
+        require(digest(&index["tree_sha256"]), "invalid fixture digest")?;
+        require(
+            index
+                .get("suites")
+                .is_none_or(|v| v.as_object().is_some_and(|m| m.values().all(strings))),
+            "invalid fixture suites",
+        )?;
+    }
+    require(
+        expected.is_null() || expected == &index["tree_sha256"],
+        "fixture tree mismatch",
+    )?;
+    generated(&lock, &data, "files")?;
+    if let Some(artifacts) = lock.get("upstream_artifacts") {
+        let artifacts = artifacts.as_array().ok_or("invalid upstream artifacts")?;
+        let parent = cache.join("upstream");
+        if !artifacts.is_empty() {
+            fs::create_dir(&parent)?;
+        }
+        for pin in artifacts {
+            require(
+                pin["contract_version"] == contract["version"]
+                    && pin["contract_bundle_sha256"] == contract["bundle_sha256"],
+                "diamond digest skew",
+            )?;
+            let data = fetch(pin, &parent, true, &transport)?;
+            for key in [
+                "producer_target",
+                "seam",
+                "contract_version",
+                "contract_bundle_sha256",
+            ] {
+                require(
+                    field(&data, key)? == field(pin, key)?,
+                    format!("upstream {key} mismatch"),
+                )?;
+            }
+            let version = uint(&data["seam_api_version"])?;
+            require(
+                version == uint(&pin["seam_api_version"])?,
+                "upstream seam version mismatch",
+            )?;
+            if let Some((_, key)) = SEAMS.iter().find(|(seam, _)| pin["seam"] == *seam) {
+                require(
+                    optional_uint(&compat[*key])?.is_none_or(|expected| version == expected),
+                    "incompatible seam version",
+                )?;
+            }
+            binaries(&data)?;
+            generated(pin, &data, "bindings")?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match verify_lock(download) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}

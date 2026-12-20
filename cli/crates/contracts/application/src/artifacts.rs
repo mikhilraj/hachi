@@ -58,6 +58,7 @@ fn resolve_contracts(
         policy.strict_pin,
     ) {
         Ok(dir) => dir,
+        Err(HachiError::Cancelled) => return Err(HachiError::Cancelled),
         Err(e) => {
             findings.push(Finding {
                 severity: "error",
@@ -77,7 +78,7 @@ fn resolve_contracts(
         &manifest.files,
         &pin.generated_files,
         &mut findings,
-    );
+    )?;
     evidence::fixture_index(&pin, &manifest, &mut findings);
     let mut upstream = Vec::new();
     for u in &pin.upstream_artifacts {
@@ -102,10 +103,11 @@ fn resolve_contracts(
                     &um.bindings,
                     &u.generated_files,
                     &mut findings,
-                );
+                )?;
                 evidence::binaries(u, &um, &mut findings);
                 upstream.push((u_dir, um));
             }
+            Err(HachiError::Cancelled) => return Err(HachiError::Cancelled),
             Err(e) => findings.push(Finding {
                 severity: "error",
                 code: "upstream_unavailable_or_tampered",
@@ -141,13 +143,17 @@ fn validate_payload(
     files: &BTreeMap<String, String>,
     mappings: &BTreeMap<String, String>,
     findings: &mut Vec<Finding>,
-) {
+) -> Result<()> {
     for (key, digest) in files {
         let actual = check_safe_rel_path(key).and_then(|path| repo.digest(&dir.join(path)));
 
+        if let Err(HachiError::Cancelled) = actual {
+            return Err(HachiError::Cancelled);
+        }
         evidence::file(key, digest, actual.as_deref().ok(), findings);
     }
     evidence::mappings(files, mappings, findings);
+    Ok(())
 }
 
 pub fn verify(
@@ -262,24 +268,30 @@ pub fn check_drift(repo: &impl Repository, offline: bool, strict_pin: bool) -> R
     let root = repo.canonical_root()?;
     let mut checked = 0usize;
 
-    let mut verify_mapping =
-        |local_rel: &str, bundle_key: &str, table: &BTreeMap<String, String>, origin: &str| {
-            checked += 1;
+    let mut verify_mapping = |local_rel: &str,
+                              bundle_key: &str,
+                              table: &BTreeMap<String, String>,
+                              origin: &str|
+     -> Result<()> {
+        checked += 1;
 
-            let result = drift::Projection::resolve(local_rel, bundle_key, table, origin)
-                .and_then(|projection| projection.check(repo.observe(&root, &projection.path)));
-            if let Err(finding) = result {
-                findings.push(finding);
-            }
+        let result = match drift::Projection::resolve(local_rel, bundle_key, table, origin) {
+            Ok(projection) => projection.check(repo.observe(&root, &projection.path)?),
+            Err(finding) => Err(finding),
         };
+        if let Err(finding) = result {
+            findings.push(finding);
+        }
+        Ok(())
+    };
 
     for (local_rel, bundle_key) in &pin.generated_files {
-        verify_mapping(local_rel, bundle_key, &manifest.files, &manifest.id);
+        verify_mapping(local_rel, bundle_key, &manifest.files, &manifest.id)?;
     }
 
     for (u, (_, um)) in pin.upstream_artifacts.iter().zip(&upstream) {
         for (local_rel, bundle_key) in &u.generated_files {
-            verify_mapping(local_rel, bundle_key, &um.bindings, &u.id);
+            verify_mapping(local_rel, bundle_key, &um.bindings, &u.id)?;
         }
     }
 

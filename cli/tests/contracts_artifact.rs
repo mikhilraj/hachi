@@ -58,24 +58,109 @@ fn cache_bundle(cache_root: &Path, id: &str, version: &str, archive: &Path) -> S
     sha
 }
 
+// Compile the unmodified, locked standalone package. The integration-test
+// binary adds a private fixture transport so no test can contact a service.
 fn standalone_verifier(checkout: &Path, archives: &[(&str, &Path)]) -> std::process::Output {
-    let script = concat!(
-        r#"import sys, urllib.request, shutil
-def local_fixture(url, dest):
-    archive = dict(zip(sys.argv[1::2], sys.argv[2::2]))[url]
-    shutil.copyfile(archive, dest)
-urllib.request.urlretrieve = local_fixture
-"#,
-        include_str!("../crates/catalog/infrastructure/src/compile/scaffold/verify_contracts.py")
-    );
-    let mut python = hachi::python::discover_python()
-        .unwrap()
-        .command_for_script(Path::new("-c"), true);
-    python.current_dir(checkout).arg(script);
+    static FIXTURE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let fixture = FIXTURE.get_or_init(|| {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contract-verifier");
+        fs::create_dir_all(root.join("src/bin")).unwrap();
+        let verifier = shared_archive_infrastructure::render_verifier(include_str!(
+            "../crates/catalog/infrastructure/src/compile/scaffold/contract-verifier/main.rs.in"
+        ));
+        for (file, content) in [
+            (
+                "Cargo.toml",
+                include_str!("../crates/catalog/infrastructure/src/compile/scaffold/contract-verifier/Cargo.toml.in"),
+            ),
+            (
+                "Cargo.lock",
+                include_str!("../crates/catalog/infrastructure/src/compile/scaffold/contract-verifier/Cargo.lock.in"),
+            ),
+            ("src/main.rs", verifier.as_str()),
+        ] {
+            fs::write(root.join(file), content).unwrap();
+        }
+        fs::write(
+            root.join("src/bin/fixture.rs"),
+            include_str!("contracts_artifact/fixture.rs"),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO"))
+            .current_dir(&root)
+            .args(["build", "--bins", "--offline", "--locked", "--jobs", "2"])
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        root.join("target/debug")
+            .join(format!("fixture{}", std::env::consts::EXE_SUFFIX))
+    });
+    let mut command = Command::new(fixture);
+    command.current_dir(checkout);
     for (url, archive) in archives {
-        python.arg(url).arg(archive);
+        command.arg(url).arg(archive);
     }
-    python.output().unwrap()
+    command.output().unwrap()
+}
+
+#[test]
+fn standalone_verifier_requires_fresh_cache_and_verified_payloads() {
+    let root = temp_dir("standalone-checks");
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let manifest = source.join("contract-manifest.json");
+    let archive = root.join("bundle.tar.gz");
+    let url = "https://example.invalid/demo.tar.gz";
+    let commit = "d".repeat(40);
+    let data = serde_json::json!({
+        "schema_version":1,"id":"demo","git_commit":commit,"version":"1.0.0",
+        "host_only_surfaces_excluded":true,"seams":{"wire":{"min_supported":1,"current":2}}
+    });
+    fs::write(&manifest, data.to_string()).unwrap();
+    make_tarball(&source, &archive);
+    let check = |case: &str, field: &str, value: &str, error: &str| {
+        let dir = root.join(case);
+        fs::create_dir(&dir).unwrap();
+        let mut lock = serde_json::json!({
+            "schema_version":1,
+            "contract":{"id":"demo","version":"1.0.0","git_commit":commit,"bundle_url":url,
+                "manifest_sha256":sha256_file(&manifest).unwrap(),"bundle_sha256":sha256_file(&archive).unwrap()}
+        });
+        lock["contract"][field] = serde_json::json!(value);
+        fs::write(dir.join("contracts.lock.json"), lock.to_string()).unwrap();
+        if case == "existing" {
+            fs::create_dir(dir.join(".contracts-cache")).unwrap();
+        }
+        let result = standalone_verifier(&dir, &[(url, &archive)]);
+        assert!(!result.status.success(), "{case}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(error),
+            "{case}: {result:?}"
+        );
+    };
+    check("existing", "id", "demo", ".contracts-cache");
+    check("version", "version", "1.01.0", "invalid version");
+    check(
+        "url",
+        "bundle_url",
+        "http://example.invalid/demo.tar.gz",
+        "invalid bundle URL",
+    );
+    check("id", "id", "../demo", "invalid path");
+    check("digest", "bundle_sha256", "wrong", "digest mismatch");
+    check("manifest", "manifest_sha256", "wrong", "digest mismatch");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("contract-manifest.json", source.join("link")).unwrap();
+        make_tarball(&source, &archive);
+        check("link", "id", "demo", "unexpected archive entry");
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
