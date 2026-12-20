@@ -73,6 +73,8 @@ pub fn current_edge_problem(
         if let Some(reason) = mobile::swift_target_problem(workspace, src, dst, true) {
             return Some(reason);
         }
+    } else if let Some(reason) = mobile::swift_host_test_problem(workspace, src, dst, true) {
+        return Some(reason);
     }
     edge_problem(workspace, src, dst, test)
 }

@@ -1,7 +1,7 @@
 //! Production slots and dependencies are checked even for partial snapshots.
 #[path = "support/inspection.rs"]
 mod inspection;
-use inspection::inspect;
+use inspection::{inspect, inspect_with_policy};
 
 #[test]
 fn platform_source_slots_preserve_composition_and_shared_owners() {
@@ -437,5 +437,134 @@ fn worker_observability_can_reach_application_errors_without_a_reverse_edge() {
         let findings = inspect(&files);
         assert_eq!(findings.len(), 1, "{file}: {findings:?}");
         assert!(findings[0].starts_with(&format!("{file}:1:")));
+    }
+}
+
+#[test]
+fn swiftpm_host_tests_reach_surface_fakes_only_through_core_testing() {
+    let ios = "ios/swift-app";
+    let mac = "macos/macos-app";
+    let watch = "ios/watchos-app";
+    for (root, test, allowed, denied) in [
+        (ios, "CoreUITests", "CoreTesting", "SdkTestingSurfaces"),
+        (ios, "CoreTestingTests", "CoreTesting", "SdkKernel"),
+        (ios, "FeatureLoansTests", "FeatureLoans", "SdkTesting"),
+        (ios, "FeatureLoansTests", "CoreTesting", "Sdk"),
+        (mac, "CoreUITests", "Sdk", "SdkKernel"),
+        (mac, "AppShellTests", "Sdk", "SdkTestingSurfaces"),
+        (mac, "FeatureLoansTests", "Sdk", "SdkBooksInfrastructure"),
+        (mac, "CoreCommonTests", "CoreTesting", "Sdk"),
+        (watch, "WatchRelayTests", "WatchTesting", "Sdk"),
+        (watch, "WatchUITests", "WatchUI", "CoreFFI"),
+    ] {
+        let path = format!("{root}/Package.swift");
+        let package = if root == mac { "DemoSdk" } else { "swift-sdk" };
+        for (product, reject) in [(allowed, false), (denied, true)] {
+            let dep = if product.starts_with("Sdk") {
+                format!(r#".product(name: "Demo{product}", package: "{package}")"#)
+            } else {
+                format!(r#""Demo{product}""#)
+            };
+            let manifest = format!(
+                r#"let package = Package(name: "Demo", targets: [
+                .testTarget(name: "Demo{test}", dependencies: [{dep}])
+            ])"#
+            );
+            let files = [(path.as_str(), manifest.as_str())];
+            assert!(inspect_with_policy(&files, false).is_empty());
+            let issues = inspect(&files);
+            assert_eq!(
+                issues.len(),
+                usize::from(reject),
+                "{root} {test} -> {product}: {issues:?}"
+            );
+            if reject {
+                assert!(issues[0].starts_with(&format!(
+                    "{path}:2: SwiftPM target edge Demo{test} -> Demo{product}:"
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn host_test_sources_cannot_bypass_sdk_ownership_through_transitive_imports() {
+    for (root, owner, allowed, denied) in [
+        (
+            "ios/swift-app",
+            "FeatureOrdersTests",
+            "Sdk",
+            "SdkTestingSurfaces",
+        ),
+        (
+            "ios/swift-app",
+            "CoreTestingTests",
+            "CoreTesting",
+            "SdkTesting",
+        ),
+        (
+            "ios/swift-app",
+            "ArchitectureTests",
+            "CoreTesting",
+            "SdkOrdersDomain",
+        ),
+        ("macos/macos-app", "CoreUITests", "Sdk", "SdkKernel"),
+        ("macos/macos-app", "FeatureOrdersTests", "Sdk", "CoreFFI"),
+        ("ios/watchos-app", "WatchRelayTests", "WatchTesting", "Sdk"),
+        (
+            "ios/watchos-app",
+            "WatchArchitectureTests",
+            "WatchCommon",
+            "Core",
+        ),
+    ] {
+        let ok = format!("import Demo{allowed}\nimport VendorSdkTesting\n");
+        let bad = format!("{ok}@testable import Demo{denied}\n");
+        // A subgroup named Sources does not make this a production target.
+        for suffix in ["Suite.swift", "Sources/Suite.swift"] {
+            let file = format!("{root}/Tests/Demo{owner}/{suffix}");
+            assert!(inspect(&[(&file, &ok)]).is_empty(), "{file}: {ok}");
+            let files = [(file.as_str(), bad.as_str())];
+            assert!(inspect_with_policy(&files, false).is_empty());
+            let issues = inspect(&files);
+            assert_eq!(issues.len(), 1, "{file} -> {denied}: {issues:?}");
+            assert!(issues[0].starts_with(&format!("{file}:3: import Demo{denied}:")));
+        }
+    }
+    assert!(
+        inspect(&[(
+            "ios/swift-sdk/Tests/DemoSdkOrdersApiTests/Suite.swift",
+            "import DemoSdkTestingSurfaces",
+        )])
+        .is_empty()
+    );
+}
+
+#[test]
+fn swiftpm_host_test_rules_leave_sdk_suites_and_named_helper_edges_intact() {
+    use boundaries_domain::apple::current_edge_problem;
+    for (root, owner, dep, test) in [
+        ("ios/swift-sdk", "DemoSdkKernelTests", "DemoSdkKernel", true),
+        (
+            "ios/swift-sdk",
+            "DemoSdkLoansDomainTests",
+            "DemoSdkTesting",
+            true,
+        ),
+        (
+            "ios/swift-sdk",
+            "DemoSdkLoansApiTests",
+            "DemoSdkTestingSurfaces",
+            true,
+        ),
+        ("ios/swift-app", "DemoCoreTesting", "DemoSdkKernel", false),
+        ("macos/macos-app", "DemoCoreCommon", "DemoSdkKernel", false),
+        ("ios/swift-app", "DemoCoreUITests", "VendorSdkTesting", true),
+    ] {
+        assert_eq!(
+            current_edge_problem(root, owner, dep, test),
+            None,
+            "{owner} -> {dep}"
+        );
     }
 }

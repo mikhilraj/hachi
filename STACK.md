@@ -481,6 +481,18 @@ contracts and cannot import sibling contract sources by path. Before generating
 release files, [sync and commit the neutral lock](README.md#contract-ownership).
 The exported verifier reads that lock in a fresh checkout.
 
+Mobile test support has explicit owners. Phone tests use `:core:testing`.
+Wear app and feature tests can declare Android SDK fakes in their approved
+test configurations. Only the Wear app can use them for instrumented tests.
+Hachi checks resolved project edges. The Android build checks plugin wiring.
+
+In SwiftPM, iOS and macOS app tests use `CoreTesting` for SDK fakes. The watch
+uses its own helpers and has no SDK dependency. Hachi checks same-project
+SDK references in conventional host test targets and their `Tests/` imports.
+An iOS test file can use public types visible through its dependencies.
+macOS also permits direct facade dependencies for selected shell, UI and
+feature tests. The product checks the exact feature list.
+
 The Swift SDK still pairs `ios/swift-sdk/Package.swift` with the tracked
 `ios/swift-sdk/Scripts/check_boundaries.py`. Hachi statically inspects the
 manifest and Swift imports in Rust. The product's separate SwiftPM check

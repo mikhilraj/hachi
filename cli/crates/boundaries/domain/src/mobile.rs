@@ -197,6 +197,40 @@ fn app_project(target: &str) -> Option<&str> {
     .filter(|project| !project.is_empty())
 }
 
+/// Host tests reach surface fakes through CoreTesting. The SDK's own tests
+/// can exercise internal targets and use both fake products.
+pub(super) fn swift_host_test_problem(
+    workspace: &str,
+    target: &str,
+    dependency: &str,
+    manifest: bool,
+) -> Option<&'static str> {
+    let owner = target.strip_suffix("Tests")?;
+    let project = match workspace {
+        "ios/swift-app" | "macos/macos-app" => app_project(owner)
+            .or_else(|| owner.strip_suffix("Architecture"))
+            .or_else(|| owner.strip_suffix("UI"))?,
+        "ios/watchos-app" => owner.rsplit_once("Watch")?.0,
+        _ => return None,
+    };
+    let dep = dependency.strip_prefix(project)?;
+    if project.is_empty() || !(dep.starts_with("Sdk") || matches!(dep, "Core" | "CoreFFI")) {
+        return None;
+    }
+    // iOS source examples use facade types through their module or CoreTesting,
+    // without adding a direct SwiftPM dependency. macOS declares the facade
+    // in selected test targets. The product checks its exact feature list.
+    let role = owner.strip_prefix(project)?;
+    if dep == "Sdk"
+        && (workspace == "ios/swift-app" && !manifest
+            || workspace == "macos/macos-app"
+                && (matches!(role, "AppShell" | "CoreUI") || role.starts_with("Feature")))
+    {
+        return None;
+    }
+    Some("host test target may not depend on this SDK product or bridge directly")
+}
+
 fn app_violation(target: &str, file: &str, module: &str, ios: bool) -> Option<&'static str> {
     let project = app_project(target)?;
     let source = target.strip_prefix(project)?;
@@ -321,10 +355,17 @@ fn app_entry_problem(path: &str, module: &str) -> Option<&'static str> {
     .then_some("the app entry point may link only its AppShell product")
 }
 
-/// Production SDK visibility can be checked from an import alone, including
+/// SDK visibility can be checked from an import alone, including
 /// generated bridges and test products omitted from a partial package graph.
 pub fn swift_product_problem(path: &str, module: &str) -> Option<&'static str> {
-    let Some((workspace, source)) = path.strip_suffix(".swift")?.split_once("/Sources/") else {
+    let file = path.strip_suffix(".swift")?;
+    if let Some((workspace, test)) = file.split_once("/Tests/")
+        && let Some((target, _)) = test.split_once('/')
+        && let Some(reason) = swift_host_test_problem(workspace, target, module, false)
+    {
+        return Some(reason);
+    }
+    let Some((workspace, source)) = file.split_once("/Sources/") else {
         return watch_entry_problem(path, module).or_else(|| app_entry_problem(path, module));
     };
     let (target, _) = source.split_once('/')?;
