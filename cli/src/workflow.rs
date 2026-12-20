@@ -5,14 +5,22 @@ use crate::dir::{Dir, EntryIdentity};
 use crate::graph::{self, Inspection};
 use shared_digest_infrastructure::{Digest, Sha256};
 use shared_serialization_infrastructure::serde_json;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
+
+use workflow_application::session::{Failure, Session as Flow};
+use workflow_domain::{
+    request::{
+        Answer, Blank, Event, Kind, LAYOUTS, MAX_ITEMS, MAX_TEXT_BYTES, Scope, Spec, Workflow,
+    },
+    state::{Evidence, State},
+};
 
 const VERSION: &str = "hachi.agent/v1";
 const LIMIT: usize = 64;
-const WORKFLOWS: &[&str] = &["contracts", "scaffold", "documentation", "review"];
-const SCOPES: &[&str] = &["repository", "target", "module", "artifact", "diff"];
-const EVENTS: &[&str] = &["inspect", "submit", "verify", "refresh", "status"];
+const EVENTS: &[&str] = Event::VALUES;
+const WORKFLOWS: &[&str] = Workflow::VALUES;
+const SCOPES: &[&str] = Scope::VALUES;
 const STATUSES: &[&str] = &[
     "action_required",
     "input_required",
@@ -40,18 +48,21 @@ fn string<'a>(args: &'a Args, key: &str) -> Call<Option<&'a str>> {
     }
 }
 
-fn choice(args: &Args, key: &str, options: &'static [&str]) -> Call<&'static str> {
-    let value = string(args, key)?;
-    options
-        .iter()
-        .copied()
-        .find(|v| Some(*v) == value)
-        .ok_or_else(|| invalid(&format!("missing or unknown {key}")))
+fn failure(error: Failure) -> ToolCallError {
+    match error {
+        Failure::Invalid(message) => invalid(message),
+        Failure::Read(e) => ToolCallError::ToolError(e),
+    }
 }
 
-fn base_ref<'a>(args: &'a Args, scope: &str) -> Call<Option<&'a str>> {
+fn choice<T>(args: &Args, key: &str, parse: impl Fn(&str) -> Option<T>) -> Call<T> {
+    string(args, key)?
+        .and_then(parse)
+        .ok_or_else(|| invalid(&format!("missing or unknown {key}")))
+}
+fn base_ref(args: &Args, scope: Scope) -> Call<Option<&str>> {
     let base = string(args, "base_ref")?;
-    if scope != "diff" && base.is_some() {
+    if scope != Scope::Diff && base.is_some() {
         return Err(invalid("base_ref is only allowed for diff scope"));
     }
     graph::validate_base(base).map_err(|_| invalid("invalid base_ref"))?;
@@ -83,66 +94,45 @@ impl Store {
         repo: &Path,
         max: usize,
     ) -> Call<ToolBody> {
-        let workflow = choice(args, "workflow", WORKFLOWS)?;
-        let scope = choice(args, "scope", SCOPES)?;
+        let workflow = choice(args, "workflow", Workflow::parse)?;
+        let scope = choice(args, "scope", Scope::parse)?;
         let target = string(args, "target")?.map(str::trim);
         let module = string(args, "module")?;
         let artifact = string(args, "artifact_path")?;
         let base = base_ref(args, scope)?;
         let goal = string(args, "goal")?;
-        if goal.is_some_and(|g| g.len() > 1024) {
-            return Err(invalid("goal exceeds 1024 bytes"));
-        }
-        if matches!(scope, "target" | "module") && target.is_none() {
-            return Err(invalid("target is required for this scope"));
-        }
-        if matches!(scope, "repository" | "artifact") && target.is_some() {
-            return Err(invalid("target is not allowed for this scope"));
-        }
-        if (scope == "module") != module.is_some() {
-            return Err(invalid("module is required only for module scope"));
-        }
-        if module.is_some_and(|m| {
-            crate::dir::component_problem(m).is_some() || m.contains(char::is_control)
-        }) {
-            return Err(invalid("module must be a plain module name"));
-        }
-        if (scope == "artifact") != artifact.is_some() {
-            return Err(invalid("artifact_path is required only for artifact scope"));
-        }
-        let artifact = artifact
-            .map(graph::relative)
-            .transpose()
-            .map_err(|_| invalid("invalid artifact_path"))?;
-        let root = Dir::open(repo).map_err(ToolCallError::ToolError)?;
-        let spec = Spec {
+
+        let mut spec = Spec {
             workflow,
             scope,
             target: target.map(str::to_owned),
             module: module.map(str::to_owned),
-            artifact,
+            artifact: artifact.map(str::to_owned),
             base: base.map(str::to_owned),
+            goal: goal.map(str::to_owned),
+        };
+        spec.validate(|m| crate::dir::component_problem(m).is_none())
+            .map_err(invalid)?;
+        spec.goal = goal.map(|s| s.chars().filter(|c| !c.is_control()).collect());
+        spec.artifact = artifact
+            .map(graph::relative)
+            .transpose()
+            .map_err(|_| invalid("invalid artifact_path"))?;
+        let root = Dir::open(repo).map_err(ToolCallError::ToolError)?;
+        let binding = Binding {
             repo: repo.into(),
             identity: root.identity().map_err(ToolCallError::ToolError)?,
-            goal: goal.map(|s| s.chars().filter(|c| !c.is_control()).collect()),
         };
-        let live = spec.read(graphs).map_err(|err| match err {
+        let live = binding.read(graphs, &spec).map_err(|err| match err {
             HachiError::PathEscape(_) => invalid("unsafe workflow path"),
             other => ToolCallError::ToolError(other),
         })?;
-        if !live.active {
-            return Err(invalid("target is not active"));
-        }
+
+        let flow = Flow::start(spec, live).map_err(failure)?;
         let id = format!("{:x}", Sha256::digest(crate::pin::temp_name("workflow")));
         let token = format!("wf_{}", &id[..32]);
-        let session = Session {
-            spec,
-            live,
-            state: State::Input,
-            answer: None,
-            tools: BTreeSet::new(),
-            removed: false,
-        };
+
+        let session = Session { binding, flow };
         let body = session.envelope(&token, max)?;
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.len() >= LIMIT {
@@ -153,81 +143,82 @@ impl Store {
     }
 
     pub(super) fn step(&self, graphs: &GraphCache, args: &Args, max: usize) -> Call<ToolBody> {
-        let event = choice(args, "event", EVENTS)?;
+        let event = choice(args, "event", Event::parse)?;
         let token = string(args, "token")?.ok_or_else(|| invalid("missing workflow token"))?;
         let handle = self.lookup(token)?;
         let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
-        let base = base_ref(args, session.spec.scope)?;
+        let base = base_ref(args, session.flow.spec.scope)?;
         let answer = match args.get("inputs") {
-            Some(Value::Object(inputs)) if event == "submit" => session.blank().validate(inputs)?,
+            Some(Value::Object(inputs)) if event == Event::Submit => {
+                decode(&session.flow.spec.workflow.blank(), inputs)?
+            }
             None => None,
             _ => return Err(invalid("inputs must be an object on submit")),
         };
-        let mut spec = session.spec.clone();
-        if let Some(base) = base {
-            spec.base = Some(base.into());
-        }
-        session.update(graphs, spec, event, answer)?;
+
+        session.update(graphs, event, base, answer)?;
         session.envelope(token, max)
     }
 }
 
-#[derive(Debug, Clone)]
-struct Spec {
-    workflow: &'static str,
-    scope: &'static str,
+#[derive(Debug)]
+struct Binding {
     repo: PathBuf,
     identity: EntryIdentity,
-    target: Option<String>,
-    module: Option<String>,
-    artifact: Option<String>,
-    base: Option<String>,
-    goal: Option<String>,
 }
 
-#[derive(Debug)]
-struct Evidence {
-    snapshot: String,
-    fingerprint: String,
-    file_digest: Option<[u8; 32]>,
-    active: bool,
-    report: Inspection,
-    scope_ok: bool,
-    diff_summary: Option<String>,
-}
-
-impl Spec {
-    fn read(&self, graphs: &GraphCache) -> Result<Evidence> {
+impl Binding {
+    fn read(&self, graphs: &GraphCache, spec: &Spec) -> Result<Evidence> {
         let root = Dir::open(&self.repo)?;
         if root.identity()? != self.identity {
             return Err(HachiError::PathEscape("repository replaced".into()));
         }
         let arch = graphs.snapshot(&self.repo)?;
-        let active = self
+
+        let active = spec
             .target
             .as_ref()
             .is_none_or(|t| arch.active_targets().contains(t));
-        let target = match self.scope {
-            "target" | "module" | "diff" => self.target.as_deref(),
-            _ => None,
-        };
-        let report = arch.inspect_scope(target, self.module.as_deref())?;
+        let Inspection {
+            targets,
+            contracts,
+            rules,
+            templates,
+            checks,
+            bindings_ok,
+            contracts_ok,
+            modules_ok,
+            module_found,
+            comments,
+            layouts,
+        } = arch.inspect_scope(spec.target.as_deref(), spec.module.as_deref())?;
         let mut live = Evidence {
             snapshot: arch.snapshot_id.clone(),
             fingerprint: arch.contract_fingerprint.clone(),
             active,
-            scope_ok: active && (self.module.is_none() || report.module_found),
-            report,
+            scope_ok: true,
             file_digest: None,
             diff_summary: None,
+            inventory: format!(
+                "{targets} targets, {contracts} contracts, {rules} ranked rules, {templates} templates, {checks} checks"
+            ),
+            targets,
+            contracts,
+            checks,
+            bindings_ok,
+            contracts_ok,
+            modules_ok,
+            module_found,
+            comments,
+            layouts,
         };
-        if let Some(path) = &self.artifact {
+        if let Some(path) = &spec.artifact {
             let (digest, ok) = arch.inspect_artifact(&self.repo, path)?;
             live.file_digest = digest;
             live.scope_ok &= ok;
         }
-        if self.scope == "diff" {
-            match arch.inspect_diff(&root, self.base.as_deref()) {
+        if spec.scope == Scope::Diff {
+            match arch.inspect_diff(&root, spec.base.as_deref()) {
                 Ok(diff) => {
                     let mut summary = format!("{} changed paths", diff.count);
                     if diff.opaque_paths {
@@ -251,240 +242,88 @@ impl Spec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Input,
-    Unresolved,
-    Ready,
-    Stale,
-    Failed,
-    Complete,
+fn next(state: State, token: &str) -> Value {
+    let Some(event) = state.next() else {
+        return Value::Null;
+    };
+    let rationale = match event {
+        Event::Submit => "Supply the required answer in inputs.",
+        Event::Verify => "Check live obligations.",
+        Event::Refresh => "Rebind to live inputs.",
+        Event::Inspect => "Fix the failed checks and inspect again.",
+        Event::Status => "Read workflow status.",
+    };
+    let mut args = json!({"token":token,"event":event.name()});
+    if event == Event::Submit {
+        args["inputs"] = json!({});
+    }
+    json!({"tool":"hachi_workflow_step","arguments":args,"rationale":rationale})
 }
 
-impl State {
-    fn status(self) -> &'static str {
-        match self {
-            Self::Input | Self::Unresolved => "input_required",
-            Self::Ready => "verification_required",
-            Self::Stale => "blocked",
-            Self::Failed => "failed",
-            Self::Complete => "complete",
-        }
+fn decode(blank: &Blank, inputs: &Args) -> Call<Option<Answer>> {
+    if inputs.keys().any(|key| key != blank.id) {
+        return Err(invalid("unknown blank"));
     }
-
-    fn next(self, token: &str) -> Value {
-        let (event, rationale) = match self {
-            Self::Input | Self::Unresolved => ("submit", "Supply the required answer in inputs."),
-            Self::Ready => ("verify", "Check live obligations."),
-            Self::Stale => ("refresh", "Rebind to live inputs."),
-            Self::Failed => ("inspect", "Fix the failed checks and inspect again."),
-            Self::Complete => return Value::Null,
-        };
-        let mut args = json!({"token":token,"event":event});
-        if event == "submit" {
-            args["inputs"] = json!({});
-        }
-        json!({"tool":"hachi_workflow_step","arguments":args,"rationale":rationale})
+    let Some(value) = inputs.get(blank.id) else {
+        return Ok(None);
+    };
+    let bad = || invalid("invalid blank value");
+    let answer = match value {
+        Value::String(s) if s.len() <= MAX_TEXT_BYTES => Answer::Text(s.clone()),
+        Value::Bool(b) => Answer::Boolean(*b),
+        Value::Array(a) if a.len() <= MAX_ITEMS => Answer::List(
+            a.iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| s.len() <= MAX_TEXT_BYTES)
+                        .map(str::to_owned)
+                        .ok_or_else(bad)
+                })
+                .collect::<Call<_>>()?,
+        ),
+        _ => return Err(bad()),
+    };
+    if !blank.accepts(&answer) {
+        return Err(bad());
     }
+    Ok(Some(answer))
 }
 
-struct Blank {
-    id: &'static str,
-    label: &'static str,
-    kind: &'static str,
-    prompt: &'static str,
-}
-
-const LAYOUTS: &[&str] = &["skeleton", "stub", "complete"];
-
-impl Blank {
-    fn validate<'a>(&self, inputs: &'a Args) -> Call<Option<&'a Value>> {
-        if inputs.keys().any(|key| key != self.id) {
-            return Err(invalid("unknown blank"));
-        }
-        let Some(v) = inputs.get(self.id) else {
-            return Ok(None);
-        };
-        let text = |v: &Value| {
-            v.as_str()
-                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512 && !s.contains('\0'))
-        };
-        let ok = match self.kind {
-            "string" => text(v),
-            "enum" => v.as_str().is_some_and(|s| LAYOUTS.contains(&s)),
-            "boolean" => v.is_boolean(),
-            "string_array" => v
-                .as_array()
-                .is_some_and(|a| (1..=16).contains(&a.len()) && a.iter().all(text)),
-            _ => false,
-        };
-        if !ok {
-            return Err(invalid("invalid blank value"));
-        }
-        Ok(Some(v))
+fn blank_value(blank: &Blank, answer: Option<&Answer>) -> Value {
+    let mut result = json!({"id":blank.id,"label":blank.label,"value_type":blank.kind.name(),"required":true,"prompt":blank.prompt});
+    if blank.kind == Kind::Layout {
+        result["allowed_values"] = json!(LAYOUTS);
     }
-
-    fn value(&self, answer: Option<&Value>) -> Value {
-        let mut blank = json!({"id":self.id,"label":self.label,"value_type":self.kind,"required":true,"prompt":self.prompt});
-        if self.kind == "enum" {
-            blank["allowed_values"] = json!(LAYOUTS);
-        }
-        if let Some(value) = answer {
-            blank["value"] = value.clone();
-        }
-        blank
+    if let Some(value) = answer {
+        result["value"] = match value {
+            Answer::Text(s) => json!(s),
+            Answer::Boolean(b) => json!(b),
+            Answer::List(items) => json!(items),
+        };
     }
+    result
 }
 
 #[derive(Debug)]
 struct Session {
-    spec: Spec,
-    live: Evidence,
-    state: State,
-    answer: Option<Value>,
-    tools: BTreeSet<String>,
-    removed: bool,
+    binding: Binding,
+    flow: Flow,
 }
 
 impl Session {
-    fn blank(&self) -> Blank {
-        let (id, label, kind, prompt) = match self.spec.workflow {
-            "contracts" => (
-                "domain",
-                "Domain",
-                "string",
-                "Which domain does the contract cover?",
-            ),
-            "scaffold" => (
-                "layout",
-                "Layout",
-                "enum",
-                "Choose the implementation depth.",
-            ),
-            "documentation" => (
-                "audience",
-                "Audience",
-                "string_array",
-                "List the intended readers.",
-            ),
-            "review" => (
-                "public_api",
-                "Public API",
-                "boolean",
-                "Does this affect a public API?",
-            ),
-            _ => unreachable!(),
-        };
-        Blank {
-            id,
-            label,
-            kind,
-            prompt,
-        }
-    }
-
-    fn checks(&self) -> [(&'static str, &'static str, bool); 2] {
-        let r = &self.live.report;
-        let scope = match self.spec.scope {
-            "module" => "Module declared on active target",
-            "artifact" => "Nonempty file passes path review",
-            "diff" => "Readable diff without conflicts or review errors",
-            "target" => "Target is active",
-            _ => "Product has active targets",
-        };
-        let (summary, ok) = match self.spec.workflow {
-            "contracts" => (
-                "Contracts parse with unique IDs and resolved bindings",
-                r.contracts > 0 && r.contracts_ok && r.modules_ok,
-            ),
-            "scaffold" => (
-                "Layout or module present with unique module names",
-                r.modules_ok && (r.layouts > 0 || r.module_found),
-            ),
-            "documentation" => (
-                "Comment templates or checklist rows available",
-                r.comments > 0 || r.checks > 0,
-            ),
-            "review" => ("Product contract index passes review", r.contracts_ok),
-            _ => unreachable!(),
-        };
-        [
-            (
-                "scope",
-                scope,
-                self.live.scope_ok
-                    && (r.targets > 0 || self.spec.target.as_deref() == Some("_cross_target")),
-            ),
-            ("architecture", summary, ok && r.bindings_ok),
-        ]
-    }
-
     fn update(
         &mut self,
         graphs: &GraphCache,
-        spec: Spec,
-        event: &str,
-        answer: Option<&Value>,
+        event: Event,
+        base: Option<&str>,
+        answer: Option<Answer>,
     ) -> Call<()> {
-        let refresh = event == "refresh";
-        if !refresh && (self.state == State::Stale || spec.base != self.spec.base) {
-            self.state = State::Stale;
-            return Ok(());
-        }
-        let live = match spec.read(graphs) {
-            Ok(live) => live,
-            Err(HachiError::Cancelled) => {
-                return Err(ToolCallError::ToolError(HachiError::Cancelled));
-            }
-            Err(e) if refresh => return Err(ToolCallError::ToolError(e)),
-            Err(_) => {
-                self.state = State::Stale;
-                return Ok(());
-            }
-        };
-        if !refresh
-            && (live.snapshot != self.live.snapshot
-                || live.fingerprint != self.live.fingerprint
-                || live.file_digest != self.live.file_digest)
-        {
-            self.state = State::Stale;
-            return Ok(());
-        }
-        if answer.is_some() && (!live.active || self.answer.is_some()) {
-            return Err(invalid("blank is not open"));
-        }
-        if refresh {
-            self.tools.clear();
-            self.removed = !live.active && self.answer.take().is_some();
-        }
-        self.live = live;
-        self.spec = spec;
-        if event == "status" {
-            return Ok(());
-        }
-        if let Some(value) = answer {
-            self.answer = Some(value.clone());
-        }
-        self.state = if !self.live.active {
-            State::Failed
-        } else if self.answer.is_none() {
-            if event == "verify" {
-                State::Unresolved
-            } else {
-                State::Input
-            }
-        } else if event != "verify" {
-            State::Ready
-        } else if self.checks().iter().all(|(_, _, ok)| *ok) {
-            State::Complete
-        } else {
-            State::Failed
-        };
-        Ok(())
+        self.flow
+            .update(event, base, answer, |spec| self.binding.read(graphs, spec))
+            .map_err(failure)
     }
-
     fn envelope(&self, token: &str, max: usize) -> Call<ToolBody> {
-        let (phase, error) = match self.state {
+        let (phase, error) = match self.flow.state {
             State::Input => ("collect_inputs", None),
             State::Unresolved => ("collect_inputs", Some("UNRESOLVED_BLANKS")),
             State::Ready => ("verify", None),
@@ -493,8 +332,8 @@ impl Session {
             State::Complete => ("complete", None),
         };
         let mut obligations = Vec::new();
-        for (id, summary, ok) in self.checks() {
-            let status = match self.state {
+        for (id, summary, ok) in self.flow.live.checks(&self.flow.spec) {
+            let status = match self.flow.state {
                 State::Complete | State::Failed if ok => "satisfied",
                 State::Failed => "failed",
                 _ => "pending",
@@ -502,16 +341,15 @@ impl Session {
             obligations
                 .push(json!({"id":id,"kind":"mechanical","status":status,"summary":summary}));
         }
-        let blank = self.blank();
+        let blank = self.flow.spec.workflow.blank();
         let mut blanks = Vec::new();
-        if self.live.active {
-            blanks.push(blank.value(self.answer.as_ref()));
+        if self.flow.live.active {
+            blanks.push(blank_value(&blank, self.flow.answer.as_ref()));
             obligations.push(
                 json!({"id":blank.id,"kind":"decision","summary":blank.prompt,
-                "status":if self.answer.is_some() {"satisfied"} else {"pending"}}),
+                "status":if self.flow.answer.is_some() {"satisfied"} else {"pending"}}),
             );
         }
-        let r = &self.live.report;
         let mut facts = Vec::new();
         let mut fact = |id: &str, kind: &str, summary: String, source: &str, provenance: &str| {
             facts.push(json!({"id":id,"kind":kind,"summary":summary,"provenance":{"source":source,"provenance_kind":provenance}}));
@@ -519,30 +357,28 @@ impl Session {
         fact(
             "inventory",
             "graph",
-            format!(
-                "{} targets, {} contracts, {} ranked rules, {} templates, {} checks",
-                r.targets, r.contracts, r.rules, r.templates, r.checks
-            ),
+            self.flow.live.inventory.clone(),
             "snapshot",
             "Derived",
         );
-        if let Some(name) = &self.spec.target {
+        if let Some(name) = &self.flow.spec.target {
             fact("target", "target", name.clone(), "product", "Declared");
         }
-        if let Some(name) = &self.spec.module {
+        if let Some(name) = &self.flow.spec.module {
             fact("module", "module", name.clone(), "request", "Declared");
         }
-        if let Some(path) = &self.spec.artifact {
+        if let Some(path) = &self.flow.spec.artifact {
             fact("artifact", "path", path.clone(), "request", "Declared");
         }
-        if self.spec.scope == "diff" {
-            if let Some(base) = &self.spec.base {
+        if self.flow.spec.scope == Scope::Diff {
+            if let Some(base) = &self.flow.spec.base {
                 fact("base_ref", "ref", base.clone(), "request", "Declared");
             }
             fact(
                 "diff",
                 "changes",
-                self.live
+                self.flow
+                    .live
                     .diff_summary
                     .clone()
                     .unwrap_or_else(|| "Diff unavailable".into()),
@@ -550,7 +386,7 @@ impl Session {
                 "Derived",
             );
         }
-        if self.removed {
+        if self.flow.removed {
             fact(
                 "removed",
                 "removed_blank",
@@ -559,26 +395,31 @@ impl Session {
                 "Derived",
             );
         }
-        if !self.tools.is_empty() {
+        if !self.flow.tools.is_empty() {
             fact(
                 "tools",
                 "inspection",
-                self.tools.iter().cloned().collect::<Vec<_>>().join(", "),
+                self.flow
+                    .tools
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 "session",
                 "Derived",
             );
         }
-        if let Some(goal) = &self.spec.goal {
+        if let Some(goal) = &self.flow.spec.goal {
             fact("goal", "data", goal.clone(), "request", "Declared");
         }
-        if self.state == State::Failed {
+        if self.flow.state == State::Failed {
             obligations.sort_by_key(|o| o["status"] != "failed");
         }
         let mut value = json!({
-            "schema_version":VERSION,"token":token,"workflow":self.spec.workflow,"scope":self.spec.scope,
-            "snapshot_id":self.live.snapshot,"contract_fingerprint":self.live.fingerprint,
-            "status":self.state.status(),"phase":phase,"facts":facts,"obligations":obligations,
-            "blanks":blanks,"next_step":self.state.next(token),"error_code":error,
+            "schema_version":VERSION,"token":token,"workflow":self.flow.spec.workflow.name(),"scope":self.flow.spec.scope.name(),
+            "snapshot_id":self.flow.live.snapshot,"contract_fingerprint":self.flow.live.fingerprint,
+            "status":self.flow.state.status(),"phase":phase,"facts":facts,"obligations":obligations,
+            "blanks":blanks,"next_step":next(self.flow.state,token),"error_code":error,
             "budget":{"max_bytes":max,"used_bytes":max,"truncated":false}
         });
         // Keep the handle, outcome, next action and open question at the smallest budget.
@@ -587,7 +428,8 @@ impl Session {
             if value["facts"].as_array_mut().unwrap().pop().is_some() {
                 continue;
             }
-            if self.answer.is_some() && value["blanks"].as_array_mut().unwrap().pop().is_some() {
+            if self.flow.answer.is_some() && value["blanks"].as_array_mut().unwrap().pop().is_some()
+            {
                 continue;
             }
             if value["obligations"].as_array_mut().unwrap().pop().is_none() {
@@ -608,7 +450,7 @@ impl McpServer {
                 handle
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .spec
+                    .binding
                     .repo
                     .clone()
             } else {
@@ -652,7 +494,7 @@ impl McpServer {
             if handle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .spec
+                .binding
                 .identity
                 != identity
             {
@@ -661,9 +503,8 @@ impl McpServer {
         }
         if preview && let Some(handle) = &handle {
             let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let spec = session.spec.clone();
-            session.update(&self.graphs, spec, "status", None)?;
-            if session.state == State::Stale {
+            session.update(&self.graphs, Event::Status, None, None)?;
+            if session.flow.state == State::Stale {
                 return Err(ToolCallError::ToolError(HachiError::InvalidArgument(
                     "STALE_CONTRACT: refresh the workflow token".into(),
                 )));
@@ -678,8 +519,7 @@ impl McpServer {
             .map_err(|_| ToolCallError::Internal("invalid tool result".into()))?;
         let guidance = if let (Some(handle), Some(token)) = (handle, token) {
             let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
-            let spec = session.spec.clone();
-            session.update(&self.graphs, spec, "status", None)?;
+            session.update(&self.graphs, Event::Status, None, None)?;
             let snapshot = value
                 .get("snapshot_id")
                 .unwrap_or(&value["runs"][0]["properties"]["snapshot_id"]);
@@ -688,15 +528,15 @@ impl McpServer {
                     name,
                     "hachi_apply_plan" | "hachi_export_clean" | "hachi_check_commits"
                 )
-                && (session.state == State::Stale || *snapshot != session.live.snapshot)
+                && (session.flow.state == State::Stale || *snapshot != session.flow.live.snapshot)
             {
                 return Err(ToolCallError::ToolError(HachiError::InvalidArgument(
                     "STALE_CONTRACT: refresh the workflow token".into(),
                 )));
             }
-            session.tools.insert(name.into());
-            let state = session.state;
-            json!({"schema_version":VERSION,"token":token,"status":state.status(),"stale":state==State::Stale,"next_step":state.next(token)})
+            session.flow.tools.insert(name.into());
+            let state = session.flow.state;
+            json!({"schema_version":VERSION,"token":token,"status":state.status(),"stale":state==State::Stale,"next_step":next(state,token)})
         } else {
             let workflow = match name {
                 "hachi_check_file"
@@ -850,25 +690,19 @@ mod tests {
             let blank = Blank {
                 id: "input",
                 label: "Answer",
-                kind,
+                kind: Kind::parse(kind).unwrap(),
                 prompt: "Supply the answer.",
             };
+            assert!(decode(&blank, json!({"input":good}).as_object().unwrap()).is_ok());
             assert!(
-                blank
-                    .validate(json!({"input":good}).as_object().unwrap())
-                    .is_ok()
-            );
-            assert!(
-                blank
-                    .validate(json!({"input":good,"extra":true}).as_object().unwrap())
-                    .is_err()
+                decode(
+                    &blank,
+                    json!({"input":good,"extra":true}).as_object().unwrap()
+                )
+                .is_err()
             );
             for invalid in bad.into_iter().chain([Value::Null]) {
-                assert!(
-                    blank
-                        .validate(json!({"input":invalid}).as_object().unwrap())
-                        .is_err()
-                );
+                assert!(decode(&blank, json!({"input":invalid}).as_object().unwrap()).is_err());
             }
         }
     }
@@ -882,13 +716,13 @@ mod tests {
             (State::Stale, "refresh"),
             (State::Failed, "inspect"),
         ] {
-            let next = state.next("wf_123");
+            let next = next(state, "wf_123");
             assert_eq!(next["tool"], "hachi_workflow_step");
             assert_eq!(next["arguments"]["event"], event);
             assert_eq!(next["arguments"]["token"], "wf_123");
             assert!(EVENTS.contains(&event));
         }
-        assert!(State::Complete.next("wf_123").is_null());
+        assert!(next(State::Complete, "wf_123").is_null());
         assert!(!EVENTS.contains(&"complete"));
     }
 }
