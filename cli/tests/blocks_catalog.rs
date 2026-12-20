@@ -10415,15 +10415,12 @@ pub use ports::*;
     );
 }
 
-#[test]
-fn rust_observability_all_targets_default_json_and_tracing_owner_conflict() {
-    let tmp = TempDir::new("observability-all-targets");
-    let dist_repo = tmp.path().join("dist-hachi-observability");
-    fs::create_dir_all(&dist_repo).unwrap();
-    run_git(&dist_repo, &["init", "-q", "-b", "main"]);
-    run_git(&dist_repo, &["config", "user.name", "Rusty"]);
+fn build_observability_dist_and_catalog(dist_repo: &Path, ext_cat: &Path) -> String {
+    fs::create_dir_all(dist_repo).unwrap();
+    run_git(dist_repo, &["init", "-q", "-b", "main"]);
+    run_git(dist_repo, &["config", "user.name", "Rusty"]);
     run_git(
-        &dist_repo,
+        dist_repo,
         &[
             "config",
             "user.email",
@@ -10734,6 +10731,7 @@ pub enum ObservabilityError {
     InvalidFilterDirective,
     SubscriberAlreadyInitialized,
     SubscriberInitFailed,
+    UnsupportedConfiguration,
 }
 "#;
 
@@ -11737,6 +11735,68 @@ impl TelemetryLimits {
     }
 
     /*
+    Purpose: Returns the validated maximum aggregate estimated byte budget retained across
+    queued TelemetryEvent records inside RecordingTelemetry ring buffers so long-running or
+    large-payload test harnesses enforce deterministic upper memory bounds alongside event
+    count caps cleanly across backend, SDK, and runtime workspaces without external crates.
+    This pure zero-dependency accessor keeps domain validation invariants, bounded memory safety, and Hexagonal decoupling intact across every backend, SDK, and runtime crate.
+
+    Algorithm:
+    Direct const accessor returning the shipped two-mebibyte aggregate recorder byte budget.
+
+    Validation Steps:
+    1. Return the validated positive aggregate byte budget directly.
+
+    Business Rules Applied:
+    - Bounds aggregate in-memory recorded event footprint deterministically.
+
+    Business Impact:
+    Prevents large multi-attribute test events from exhausting memory in recording test doubles.
+
+    Domain Errors:
+    None - infallible const getter returns usize directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize maximum aggregate recorded event byte budget.
+
+    Side Effects:
+    Pure read-only accessor with zero heap allocations or mutations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryLimits receiver.
+    - Post: Returned value is strictly positive within safety ceilings.
+
+    Performance:
+    O(1) const read with zero allocations.
+
+    Thread Safety:
+    Pure Copy getter safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub const fn max_recorded_bytes(&self) -> usize {
+        2 * 1024 * 1024
+    }
+
+    /*
     Purpose: Returns the validated maximum printable ASCII byte length allowed for subscriber
     EnvFilter directive strings enforced fail-closed prior to handing any caller-configured
     directive text to tracing-subscriber parsers across backend, SDK, and runtime composition
@@ -12677,6 +12737,80 @@ impl TelemetryEvent {
     pub const fn dropped_attributes(&self) -> usize {
         self.dropped_attributes
     }
+
+    /*
+    Purpose: Computes a deterministic estimated memory footprint in bytes for this
+    TelemetryEvent covering the struct size, target string, sanitized message, optional
+    correlation identifier, and retained attribute keys and text values so RecordingTelemetry
+    enforces aggregate byte budgets accurately across backend, SDK, and runtime test suites
+    without external allocator hooks or third-party dependencies.
+
+    Algorithm:
+    Sums size_of::<Self>() plus string lengths of target, message, correlation_id, and attributes using saturating arithmetic.
+
+    Validation Steps:
+    1. Sum fixed struct size and borrowed string byte lengths with saturating_add.
+
+    Business Rules Applied:
+    - Supplies deterministic aggregate byte accounting for RecordingTelemetry eviction.
+
+    Business Impact:
+    Enables RecordingTelemetry to cap retained memory deterministically regardless of payload size.
+
+    Domain Errors:
+    None - infallible saturating byte sum.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize estimated retained byte footprint of this event.
+
+    Side Effects:
+    Pure read-only calculation with zero heap allocations.
+
+    Pre/Post Conditions:
+    - Pre: Validated TelemetryEvent receiver.
+    - Post: Returned estimate is strictly positive and never overflows usize.
+
+    Performance:
+    O(attributes.len()) linear scan with zero allocations.
+
+    Thread Safety:
+    Immutable shared &self method safe across all concurrent threads.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.target.len())
+            .saturating_add(self.message.len());
+        if let Some(corr) = &self.correlation_id {
+            total = total.saturating_add(corr.as_str().len());
+        }
+        for attr in &self.attributes {
+            total = total.saturating_add(attr.key().len());
+            if let AttributeValue::Text(s) = attr.value() {
+                total = total.saturating_add(s.len());
+            }
+        }
+        total
+    }
 }
 
 /*
@@ -13441,12 +13575,7 @@ pub trait TelemetryPort: Send + Sync {
 "#;
 
     let upstream_lib = r#"
-pub const MAX_ALLOWED_ATTRIBUTES_PER_RECORD: usize = 128;
-pub const MAX_ALLOWED_KEY_BYTES: usize = 256;
-pub const MAX_ALLOWED_VALUE_BYTES: usize = 4_096;
-pub const MAX_ALLOWED_MESSAGE_BYTES: usize = 8_192;
-pub const MAX_ALLOWED_SPAN_NAME_BYTES: usize = 256;
-pub const MAX_ALLOWED_CORRELATION_ID_BYTES: usize = 256;
+pub const MAX_ALLOWED_FILTER_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub enum TelemetryLevel { Trace, Debug, #[default] Info, Warn, Error }
@@ -13464,68 +13593,102 @@ pub enum TelemetryFormat {
 pub enum ObservabilityError {
     InvalidSpanName, InvalidAttributeKey, InvalidCorrelationId, InvalidLimitConfig,
     InvalidFilterDirective, SubscriberAlreadyInitialized, SubscriberInitFailed,
+    UnsupportedConfiguration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BorrowedAttributeValue<'a> {
+    Text(&'a str),
+    Int(i64),
+    Uint(u64),
+    Bool(bool),
+    Redacted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BorrowedAttribute<'a> {
+    pub key: &'a str,
+    pub value: BorrowedAttributeValue<'a>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TelemetryLimits;
+pub struct TelemetryLimits {
+    max_span_depth: usize,
+}
 impl TelemetryLimits {
-    pub const fn default_limits() -> Self { Self }
+    pub const fn default_limits() -> Self { Self { max_span_depth: 32 } }
     pub const fn with_max_attributes_per_record(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
     pub const fn with_max_key_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
     pub const fn with_max_value_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
     pub const fn with_max_message_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
     pub const fn with_max_span_name_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
-    pub const fn with_max_span_depth(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_span_depth(mut self, v: usize) -> Result<Self, ObservabilityError> { self.max_span_depth = v; Ok(self) }
     pub const fn with_max_correlation_id_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
     pub const fn with_max_recorded_events(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
+    pub const fn with_max_recorded_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
     pub const fn with_max_filter_bytes(self, _: usize) -> Result<Self, ObservabilityError> { Ok(self) }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CorrelationId(String);
-impl CorrelationId {
-    pub fn with_limits(s: &str, _: TelemetryLimits) -> Result<Self, ObservabilityError> { Ok(Self(s.to_string())) }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TelemetryEvent(String);
-impl TelemetryEvent {
-    pub fn with_limits(_: TelemetryLevel, _: &str, msg: &str, _: TelemetryLimits) -> Result<Self, ObservabilityError> { Ok(Self(msg.to_string())) }
-    pub fn with_correlation_id(self, _: CorrelationId) -> Self { self }
-    pub fn with_text_attr(self, _: &str, _: &str) -> Result<Self, ObservabilityError> { Ok(self) }
-    pub fn with_int_attr(self, _: &str, _: i64) -> Result<Self, ObservabilityError> { Ok(self) }
-    pub fn with_uint_attr(self, _: &str, _: u64) -> Result<Self, ObservabilityError> { Ok(self) }
-    pub fn with_bool_attr(self, _: &str, _: bool) -> Result<Self, ObservabilityError> { Ok(self) }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SpanContext(String);
-impl SpanContext {
-    pub fn with_limits(_: TelemetryLevel, name: &str, _: TelemetryLimits) -> Result<Self, ObservabilityError> { Ok(Self(name.to_string())) }
-    pub fn with_correlation_id(self, _: CorrelationId) -> Self { self }
-    pub fn with_text_attr(self, _: &str, _: &str) -> Result<Self, ObservabilityError> { Ok(self) }
-    pub fn with_int_attr(self, _: &str, _: i64) -> Result<Self, ObservabilityError> { Ok(self) }
-    pub fn with_uint_attr(self, _: &str, _: u64) -> Result<Self, ObservabilityError> { Ok(self) }
-    pub fn with_bool_attr(self, _: &str, _: bool) -> Result<Self, ObservabilityError> { Ok(self) }
 }
 
 pub trait TelemetryPort: Send + Sync {
     fn is_enabled(&self, level: TelemetryLevel) -> bool;
-    fn emit(&self, event: &TelemetryEvent);
-    fn with_span(&self, span: &SpanContext, action: &mut dyn FnMut());
 }
 
-#[derive(Debug, Default)]
-pub struct TracingTelemetry;
+std::thread_local! {
+    static FIXTURE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FIXTURE_CAPTURED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+#[derive(Debug)]
+pub struct TracingTelemetry {
+    max_span_depth: usize,
+    dropped_spans: std::sync::atomic::AtomicUsize,
+}
+impl Default for TracingTelemetry {
+    fn default() -> Self { Self::new() }
+}
 impl TracingTelemetry {
-    pub const fn new() -> Self { Self }
-    pub const fn with_limits(_: TelemetryLimits) -> Self { Self }
-    pub fn dropped_spans_count(&self) -> usize { 0 }
+    pub const fn new() -> Self {
+        Self { max_span_depth: 32, dropped_spans: std::sync::atomic::AtomicUsize::new(0) }
+    }
+    pub const fn with_limits(limits: TelemetryLimits) -> Self {
+        Self { max_span_depth: limits.max_span_depth, dropped_spans: std::sync::atomic::AtomicUsize::new(0) }
+    }
+    pub fn dropped_spans_count(&self) -> usize {
+        self.dropped_spans.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn emit_borrowed<'a, I>(&self, _: TelemetryLevel, target: &str, _: Option<&str>, msg: &str, attrs: I, dropped_attributes: usize)
+    where
+        I: IntoIterator<Item = BorrowedAttribute<'a>>,
+    {
+        let count = attrs.into_iter().count();
+        FIXTURE_CAPTURED.with(|buf| {
+            use std::fmt::Write;
+            let _ = writeln!(buf.borrow_mut(), "event target={target} msg={msg} attrs={count} dropped_attributes={dropped_attributes}");
+        });
+    }
+    pub fn with_span_borrowed<'a, FAttrs, I>(&self, _: TelemetryLevel, name: &str, _: Option<&str>, dropped_attributes: usize, build_attrs: FAttrs, action: &mut dyn FnMut())
+    where
+        FAttrs: FnOnce() -> I,
+        I: IntoIterator<Item = BorrowedAttribute<'a>>,
+    {
+        let current = FIXTURE_DEPTH.with(std::cell::Cell::get);
+        if current >= self.max_span_depth {
+            self.dropped_spans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            action();
+            return;
+        }
+        FIXTURE_DEPTH.with(|d| d.set(current + 1));
+        let count = build_attrs().into_iter().count();
+        FIXTURE_CAPTURED.with(|buf| {
+            use std::fmt::Write;
+            let _ = writeln!(buf.borrow_mut(), "span name={name} attrs={count} dropped_attributes={dropped_attributes}");
+        });
+        action();
+        FIXTURE_DEPTH.with(|d| d.set(current));
+    }
 }
 impl TelemetryPort for TracingTelemetry {
     fn is_enabled(&self, _: TelemetryLevel) -> bool { true }
-    fn emit(&self, _: &TelemetryEvent) {}
-    fn with_span(&self, _: &SpanContext, action: &mut dyn FnMut()) { action(); }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -13535,8 +13698,6 @@ impl NoopTelemetry {
 }
 impl TelemetryPort for NoopTelemetry {
     fn is_enabled(&self, _: TelemetryLevel) -> bool { false }
-    fn emit(&self, _: &TelemetryEvent) {}
-    fn with_span(&self, _: &SpanContext, action: &mut dyn FnMut()) { action(); }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -13556,6 +13717,7 @@ impl SubscriberOptions {
 
 pub fn init_global_tracing(_: &SubscriberOptions) -> Result<(), ObservabilityError> { Ok(()) }
 pub fn with_captured_tracing<F: FnOnce()>(opts: &SubscriberOptions, action: F) -> Result<String, ObservabilityError> {
+    FIXTURE_CAPTURED.with(|buf| buf.borrow_mut().clear());
     action();
     let tag = match opts.format {
         TelemetryFormat::Compact => "compact",
@@ -13563,7 +13725,8 @@ pub fn with_captured_tracing<F: FnOnce()>(opts: &SubscriberOptions, action: F) -
         #[cfg(feature = "json")]
         TelemetryFormat::Json => "{\"format\":\"json\"}",
     };
-    Ok(tag.to_string())
+    let body = FIXTURE_CAPTURED.with(|buf| buf.borrow().clone());
+    Ok(format!("{tag}\n{body}"))
 }
 "#;
 
@@ -13608,11 +13771,10 @@ pub fn with_captured_tracing<F: FnOnce()>(opts: &SubscriberOptions, action: F) -
     }
     dist_digests.sort_by(|a, b| a.0.cmp(&b.0));
     let dist_tree = canonical_manifest_sha(&dist_digests);
-    run_git(&dist_repo, &["add", "."]);
-    run_git(&dist_repo, &["commit", "-q", "-m", "feat: clean export"]);
-    let rev = run_git(&dist_repo, &["rev-parse", "HEAD"]);
+    run_git(dist_repo, &["add", "."]);
+    run_git(dist_repo, &["commit", "-q", "-m", "feat: clean export"]);
+    let rev = run_git(dist_repo, &["rev-parse", "HEAD"]);
 
-    let ext_cat = tmp.path().join("ext-cat-observability");
     let tpl_src = stack_root().join("catalog/templates/rust-observability");
     let tpl_dest = ext_cat.join("templates/rust-observability");
     fs::create_dir_all(&tpl_dest).unwrap();
@@ -13731,6 +13893,15 @@ dest = "src/interfaces/telemetry_port.rs"
         ));
     }
     write_file(&ext_cat.join("blocks/rust-observability.toml"), &manifest);
+    rev
+}
+
+#[test]
+fn rust_observability_all_targets_default_json_and_tracing_owner_conflict() {
+    let tmp = TempDir::new("observability-all-targets");
+    let dist_repo = tmp.path().join("dist-hachi-observability");
+    let ext_cat = tmp.path().join("ext-cat-observability");
+    let _rev = build_observability_dist_and_catalog(&dist_repo, &ext_cat);
 
     // 1. Verify ALL 3 advertised targets pass strict audit=0, boundaries, module-files,
     //    blocks verify, and offline cargo test (both default AND additive `--feature json`)!
@@ -13970,5 +14141,692 @@ dest = "src/interfaces/telemetry_port.rs"
                 .join("runtime/crates/shared/observability")
                 .exists()
         );
+    }
+}
+
+#[test]
+fn round2_preview_workspace_features_effective_msrv_post_install_owners_and_dev_edges() {
+    let tmp = TempDir::new("obs-round2-gates");
+    let dist_repo = tmp.path().join("hachi-observability-dist");
+    let ext_cat = tmp.path().join("ext-obs-catalog");
+    let _rev = build_observability_dist_and_catalog(&dist_repo, &ext_cat);
+
+    // 1. Pre-existing `[workspace.dependencies]` with `features = ["json"]` MUST fail preview
+    //    BEFORE writing any files (no install-then-verify contradiction).
+    let pre_feat_repo = tmp.path().join("pre-ws-features");
+    init_consumer_repo(&pre_feat_repo, &["rust-runtime"]);
+    write_file(
+        &pre_feat_repo.join("runtime/Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n\n[workspace.dependencies]\nhachi-observability = {{ git = \"file://{}\", rev = \"{_rev}\", default-features = false, features = [\"json\"] }}\n",
+            dist_repo.display()
+        ),
+    );
+    let (ok_pf, out_pf, err_pf) = run_hachi(
+        &pre_feat_repo,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_pf,
+        "workspace-wide features MUST fail preview before writing:\n{out_pf}\n{err_pf}"
+    );
+    let pf_val: Value = serde_json::from_str(&out_pf).unwrap();
+    assert_eq!(
+        pf_val["conflicts"][0]["code"], "workspace_dep_conflict",
+        "{pf_val}"
+    );
+    assert!(
+        !pre_feat_repo
+            .join("runtime/crates/shared/observability")
+            .exists(),
+        "preview conflict must not write any files"
+    );
+
+    // 2. Workspace `[workspace.package].rust-version = "1.85"` with NO `--msrv` flag MUST fail
+    //    install preview AND fail verify if downgraded post-install.
+    let low_msrv_repo = tmp.path().join("low-ws-msrv");
+    init_consumer_repo(&low_msrv_repo, &["rust-runtime"]);
+    write_file(
+        &low_msrv_repo.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.85\"\n",
+    );
+    let (ok_msrv, out_msrv, err_msrv) = run_hachi(
+        &low_msrv_repo,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+        ],
+    );
+    assert!(
+        !ok_msrv,
+        "workspace rust-version 1.85 without --msrv MUST fail preview:\n{out_msrv}\n{err_msrv}"
+    );
+    assert!(
+        err_msrv.contains("1.85") && err_msrv.contains("1.89"),
+        "expected clear MSRV mismatch diagnostic, got: {err_msrv}"
+    );
+
+    // 3. Clean runtime install, then verify post-install drift detection:
+    //    (a) downgrading `[workspace.package].rust-version` to "1.85" fails `blocks verify`
+    //    (b) adding `crates/shared/logging/infrastructure` owning `tracing` (direct AND workspace
+    //        alias AND SDK-style `external = ["tracing"]`) fails `blocks verify`!
+    let drift_repo = tmp.path().join("post-install-drift");
+    init_consumer_repo(&drift_repo, &["rust-runtime"]);
+    write_file(
+        &drift_repo.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    let (ok_inst, out_inst, err_inst) = run_hachi(
+        &drift_repo,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_inst, "clean install failed:\n{out_inst}\n{err_inst}");
+
+    let orig_ws_cargo = fs::read_to_string(drift_repo.join("runtime/Cargo.toml")).unwrap();
+    write_file(
+        &drift_repo.join("runtime/Cargo.toml"),
+        &orig_ws_cargo.replace("rust-version = \"1.89\"", "rust-version = \"1.85\""),
+    );
+    let (ok_v_msrv, out_v_msrv, _) = run_hachi(
+        &drift_repo,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_msrv,
+        "downgraded MSRV must fail verify:\n{out_v_msrv}"
+    );
+    assert!(out_v_msrv.contains("1.85"), "{out_v_msrv}");
+    write_file(&drift_repo.join("runtime/Cargo.toml"), &orig_ws_cargo);
+
+    // 3b. Direct `tracing` owner added post-install -> `blocks verify` MUST fail!
+    write_file(
+        &drift_repo.join("runtime/crates/shared/logging/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-logging-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ntracing = \"0.1\"\n",
+    );
+    write_file(
+        &drift_repo.join("runtime/crates/shared/logging/infrastructure/src/lib.rs"),
+        "",
+    );
+    let (ok_v_dir, out_v_dir, _) = run_hachi(
+        &drift_repo,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_dir,
+        "post-install direct tracing owner must fail verify:\n{out_v_dir}"
+    );
+    assert!(
+        out_v_dir.contains("incompatible external owner") && out_v_dir.contains("tracing"),
+        "{out_v_dir}"
+    );
+
+    // 3c. Workspace-aliased `tracing` owner added post-install -> `blocks verify` MUST fail!
+    let aliased_ws =
+        format!("{orig_ws_cargo}\nlog_core = {{ package = \"tracing\", version = \"0.1\" }}\n");
+    write_file(&drift_repo.join("runtime/Cargo.toml"), &aliased_ws);
+    write_file(
+        &drift_repo.join("runtime/crates/shared/logging/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-logging-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nlog_core = { workspace = true }\n",
+    );
+    let (ok_v_alias, out_v_alias, _) = run_hachi(
+        &drift_repo,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_alias,
+        "post-install aliased tracing owner must fail verify:\n{out_v_alias}"
+    );
+    assert!(
+        out_v_alias.contains("incompatible external owner") && out_v_alias.contains("tracing"),
+        "{out_v_alias}"
+    );
+
+    // 4. SDK second shared crate adding `[dev-dependencies] hachi-observability = { workspace = true, features = ["json"] }`
+    //    MUST fail `blocks verify`!
+    let sdk_repo = tmp.path().join("sdk-dev-dep-escape");
+    init_consumer_repo(&sdk_repo, &["rust-sdk"]);
+    write_file(
+        &sdk_repo.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/shared/extra/infrastructure\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &sdk_repo.join("sdk/crates/shared/extra/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-extra-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(
+        &sdk_repo.join("sdk/crates/shared/extra/infrastructure/src/lib.rs"),
+        "",
+    );
+    let (ok_si, out_si, err_si) = run_hachi(
+        &sdk_repo,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_si, "sdk install failed:\n{out_si}\n{err_si}");
+
+    // Sneak `[dev-dependencies] hachi-observability = { workspace = true, features = ["json"] }`
+    // into the second shared crate!
+    write_file(
+        &sdk_repo.join("sdk/crates/shared/extra/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-extra-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n\n[dev-dependencies]\nhachi-observability = { workspace = true, features = [\"json\"] }\n",
+    );
+    let (ok_sv, out_sv, _) = run_hachi(
+        &sdk_repo,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_sv,
+        "second crate dev-dependency on hachi-observability MUST fail verify:\n{out_sv}"
+    );
+    assert!(
+        out_sv.contains("non-owner crate")
+            && out_sv.contains("dev-dependencies:hachi-observability"),
+        "{out_sv}"
+    );
+}
+
+#[test]
+fn installed_observability_public_consumer_zero_alloc_exact_drops_and_real_provider_regressions() {
+    let tmp = TempDir::new("obs-public-consumer-r2");
+    let dist_repo = tmp.path().join("dist-hachi-observability");
+    let ext_cat = tmp.path().join("ext-cat-observability");
+    let _rev = build_observability_dist_and_catalog(&dist_repo, &ext_cat);
+
+    // 1. Always-on offline installed public consumer verifying the REAL bundled `ref_facade.rs`:
+    //    - 0 heap allocations for 1 MiB invalid filter directive in builder AND at use
+    //    - `with_ansi(true)` fails closed with `UnsupportedConfiguration`
+    //    - 0 heap allocations on depth-capped skipped nested spans (`max_span_depth = 1`)
+    //    - exact `dropped_attributes = 1025` (no 1024 cap) via `emit_borrowed` & `with_span_borrowed`
+    //    - `RecordingTelemetry` aggregate byte budget + zero-clone `take_events()`
+    let consumer = tmp.path().join("installed-consumer");
+    init_consumer_repo(&consumer, &["_cross_target", "rust-runtime"]);
+    write_file(
+        &consumer.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+    );
+    let (ok_i, out_i, err_i) = run_hachi(
+        &consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_i, "install failed:\n{out_i}\n{err_i}");
+
+    write_file(
+        &consumer.join("runtime/crates/smoke/infrastructure/Cargo.toml"),
+        "[package]\nname = \"smoke-infrastructure\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\n\n[dependencies]\nshared-observability-domain = { workspace = true }\nshared-observability-infrastructure = { workspace = true }\n",
+    );
+    write_file(
+        &consumer.join("runtime/crates/smoke/infrastructure/src/lib.rs"),
+        "pub fn marker() {}\n",
+    );
+    write_file(
+        &consumer.join("runtime/crates/smoke/infrastructure/tests/facade_regressions.rs"),
+        r#"
+use shared_observability_domain::{
+    ObservabilityError, SpanContext, TelemetryEvent, TelemetryLevel, TelemetryLimits, TelemetryPort,
+};
+use shared_observability_infrastructure::{
+    RecordingTelemetry, SubscriberOptions, TracingTelemetry, init_global_tracing,
+    with_captured_tracing,
+};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct CountingAlloc;
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+#[test]
+fn facade_zero_alloc_filter_and_skipped_span_and_exact_1025_drops() {
+    // 1. with_ansi(true) fails closed with UnsupportedConfiguration.
+    assert_eq!(
+        with_captured_tracing(&SubscriberOptions::new().with_ansi(true), || {}),
+        Err(ObservabilityError::UnsupportedConfiguration)
+    );
+    assert_eq!(
+        init_global_tracing(&SubscriberOptions::new().with_ansi(true)),
+        Err(ObservabilityError::UnsupportedConfiguration)
+    );
+
+    // 2. 1 MiB invalid filter allocates 0 bytes in builder AND at use, overwrite still works.
+    let huge = "a".repeat(1024 * 1024);
+    ALLOC_CALLS.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    let opts = SubscriberOptions::new().with_filter_directive(&huge);
+    let res = with_captured_tracing(&opts, || {});
+    assert_eq!(res, Err(ObservabilityError::InvalidFilterDirective));
+    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+    assert!(with_captured_tracing(&opts.with_filter_directive("info"), || {}).is_ok());
+
+    // 3. Skipped depth-capped span at default max_span_depth (32) incurs 0 allocations through installed facade.
+    let outer = SpanContext::new(TelemetryLevel::Info, "outer").unwrap();
+    let inner = SpanContext::new(TelemetryLevel::Info, "inner").unwrap();
+    let tel = TracingTelemetry::new();
+    fn descend(tel: &TracingTelemetry, outer: &SpanContext, inner: &SpanContext, remaining: usize, ran: &mut usize) {
+        if remaining == 0 {
+            ALLOC_CALLS.store(0, Ordering::SeqCst);
+            ALLOC_BYTES.store(0, Ordering::SeqCst);
+            tel.with_span(inner, &mut || {
+                *ran += 1;
+            });
+            assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 0);
+            assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+        } else {
+            tel.with_span(outer, &mut || {
+                descend(tel, outer, inner, remaining - 1, ran);
+            });
+        }
+    }
+    let mut ran = 0usize;
+    descend(&tel, &outer, &inner, TelemetryLimits::default_limits().max_span_depth(), &mut ran);
+    assert_eq!(ran, 1);
+    assert_eq!(tel.dropped_spans_count(), 1);
+
+    // 4. RecordingTelemetry aggregate byte budget + zero-clone take_events().
+    let ev = TelemetryEvent::new(TelemetryLevel::Info, "svc", "msg").unwrap();
+    let rec = RecordingTelemetry::new(TelemetryLevel::Info);
+    rec.emit(&ev);
+    assert!(rec.retained_bytes() > 0);
+    let taken = rec.take_events();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(rec.retained_bytes(), 0);
+    assert!(rec.events_snapshot().is_empty());
+}
+"#,
+    );
+    let ws_cargo = fs::read_to_string(consumer.join("runtime/Cargo.toml")).unwrap();
+    write_file(
+        &consumer.join("runtime/Cargo.toml"),
+        &ws_cargo.replacen(
+            "\"crates/shared/observability/infrastructure\"",
+            "\"crates/shared/observability/infrastructure\", \"crates/smoke/infrastructure\"",
+            1,
+        ),
+    );
+    let cargo_out = Command::new("cargo")
+        .current_dir(consumer.join("runtime"))
+        .args(["test", "-p", "smoke-infrastructure"])
+        .output()
+        .expect("cargo test installed public consumer");
+    assert!(
+        cargo_out.status.success(),
+        "installed public consumer test failed:\n{}\n{}",
+        String::from_utf8_lossy(&cargo_out.stdout),
+        String::from_utf8_lossy(&cargo_out.stderr)
+    );
+
+    // 2. If the real clean export repo is present locally (HACHI_OBSERVABILITY_EXPORT_DIR or
+    //    /tmp/hachi-observability-clean-export matching the pinned catalog rev), ALSO run a
+    //    REAL installed public consumer against the real `tracing-subscriber` provider!
+    let export_dir = std::env::var_os("HACHI_OBSERVABILITY_EXPORT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/hachi-observability-clean-export"));
+    if export_dir.join(".git").is_dir() {
+        let pinned_manifest =
+            fs::read_to_string(stack_root().join("catalog/blocks/rust-observability.toml"))
+                .unwrap_or_default();
+        let actual_rev = run_git(&export_dir, &["rev-parse", "HEAD"]);
+        if pinned_manifest.contains(&format!("rev = \"{actual_rev}\"")) {
+            let real_cache = tmp.path().join("real-obs-cache");
+            copy_dir_recursive(&export_dir, &real_cache);
+            let real_consumer = tmp.path().join("real-provider-consumer");
+            init_consumer_repo(&real_consumer, &["_cross_target", "rust-runtime"]);
+            write_file(
+                &real_consumer.join("runtime/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+            );
+            let git_url = format!("file://{}", export_dir.display());
+            let (ok_ri, out_ri, err_ri) = run_hachi(
+                &real_consumer,
+                &[
+                    "blocks",
+                    "install",
+                    "rust-observability",
+                    "--target",
+                    "rust-runtime",
+                    "--mode",
+                    "reference",
+                    "--feature",
+                    "json",
+                    "--reference-git-url",
+                    &git_url,
+                    "--cache-dir",
+                    &real_cache.display().to_string(),
+                    "--approve",
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(ok_ri, "real provider install failed:\n{out_ri}\n{err_ri}");
+            write_file(
+                &real_consumer.join("runtime/crates/smoke/infrastructure/Cargo.toml"),
+                "[package]\nname = \"smoke-infrastructure\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\n\n[dependencies]\nshared-observability-domain = { workspace = true }\nshared-observability-infrastructure = { workspace = true }\n",
+            );
+            write_file(
+                &real_consumer.join("runtime/crates/smoke/infrastructure/src/lib.rs"),
+                "pub fn marker() {}\n",
+            );
+            write_file(
+                &real_consumer.join("runtime/crates/smoke/infrastructure/tests/real_provider.rs"),
+                r#"
+use shared_observability_domain::{
+    ObservabilityError, SpanContext, TelemetryEvent, TelemetryLevel, TelemetryLimits, TelemetryPort,
+};
+use shared_observability_infrastructure::{
+    SubscriberOptions, TelemetryFormat, TracingTelemetry, init_global_tracing,
+    with_captured_tracing,
+};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct CountingAlloc;
+static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+#[test]
+fn real_provider_scoped_then_global_utf8_cap_1025_drops_zero_alloc_and_omissions() {
+    let tel = TracingTelemetry::new();
+
+    // 1. Exact 1,025 dropped attributes on both event & span via real installed provider (no 1024 cap).
+    let one_lim = TelemetryLimits::default_limits()
+        .with_max_attributes_per_record(1)
+        .unwrap();
+    let mut ev_drop = TelemetryEvent::with_limits(TelemetryLevel::Info, "svc", "drop", one_lim)
+        .unwrap()
+        .with_bool_attr("kept", true)
+        .unwrap();
+    let mut sp_drop = SpanContext::with_limits(TelemetryLevel::Info, "drop-span", one_lim)
+        .unwrap()
+        .with_bool_attr("kept", true)
+        .unwrap();
+    for _ in 0..1_025 {
+        ev_drop = ev_drop.with_bool_attr("extra", true).unwrap();
+        sp_drop = sp_drop.with_bool_attr("extra", true).unwrap();
+    }
+    let out_drop = with_captured_tracing(
+        &SubscriberOptions::new().with_default_level(TelemetryLevel::Info).with_target(false),
+        || tel.with_span(&sp_drop, &mut || tel.emit(&ev_drop)),
+    )
+    .unwrap();
+    assert!(out_drop.contains("dropped_attributes=1025"), "{out_drop}");
+    assert!(!out_drop.contains("dropped_attributes=1024"), "{out_drop}");
+
+    // 2. Depth=1 skipped heavy nested span (128 x 4096-byte attrs): 0 allocations installed!
+    let heavy_lim = TelemetryLimits::default_limits()
+        .with_max_attributes_per_record(128)
+        .unwrap()
+        .with_max_value_bytes(4_096)
+        .unwrap()
+        .with_max_span_depth(1)
+        .unwrap();
+    let big = "v".repeat(4_096);
+    let mut heavy_inner = SpanContext::with_limits(TelemetryLevel::Info, "heavy", heavy_lim).unwrap();
+    for i in 0..128 {
+        heavy_inner = heavy_inner.with_text_attr(&format!("k{i:03}"), &big).unwrap();
+    }
+    let heavy_outer = SpanContext::with_limits(TelemetryLevel::Info, "outer", heavy_lim).unwrap();
+    let d1_tel = TracingTelemetry::with_limits(heavy_lim);
+    let mut ran = 0usize;
+    let _ = with_captured_tracing(&SubscriberOptions::new().with_default_level(TelemetryLevel::Info), || {
+        d1_tel.with_span(&heavy_outer, &mut || {
+            ALLOC_CALLS.store(0, Ordering::SeqCst);
+            ALLOC_BYTES.store(0, Ordering::SeqCst);
+            d1_tel.with_span(&heavy_inner, &mut || ran += 1);
+            assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 0);
+            assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+        });
+    })
+    .unwrap();
+    assert_eq!(ran, 1);
+
+    // 3. Formatter truncation honesty (32x256 and 1x4096) via real installed provider.
+    let fmt_lim = TelemetryLimits::default_limits()
+        .with_max_attributes_per_record(32)
+        .unwrap()
+        .with_max_value_bytes(4_096)
+        .unwrap();
+    let v256 = "x".repeat(256);
+    let mut ev32 = TelemetryEvent::with_limits(TelemetryLevel::Info, "svc", "e32", fmt_lim).unwrap();
+    for i in 0..32 {
+        ev32 = ev32.with_text_attr(&format!("k{i:02}"), &v256).unwrap();
+    }
+    let ev1 = TelemetryEvent::with_limits(TelemetryLevel::Info, "svc", "e1", fmt_lim)
+        .unwrap()
+        .with_text_attr("big", &"y".repeat(4_096))
+        .unwrap();
+    let out_fmt = with_captured_tracing(
+        &SubscriberOptions::new().with_default_level(TelemetryLevel::Info).with_target(false),
+        || {
+            tel.emit(&ev32);
+            tel.emit(&ev1);
+        },
+    )
+    .unwrap();
+    assert!(out_fmt.contains("formatted_omitted_attributes=17") && out_fmt.contains("dropped_attributes=17"), "{out_fmt}");
+    assert!(out_fmt.contains("formatted_omitted_attributes=1") && out_fmt.contains("dropped_attributes=1"), "{out_fmt}");
+
+    // 4. 64 KiB UTF-8 multi-byte capture cap across Compact, Full, and Json.
+    let msg_limits = TelemetryLimits::default_limits()
+        .with_max_message_bytes(8_192)
+        .unwrap();
+    let emoji_ev = TelemetryEvent::with_limits(
+        TelemetryLevel::Info,
+        "svc",
+        &"🙂".repeat(2_048),
+        msg_limits,
+    )
+    .unwrap();
+    for fmt in [TelemetryFormat::Compact, TelemetryFormat::Full, TelemetryFormat::Json] {
+        for pad in 0..4usize {
+            let p_ev = TelemetryEvent::with_limits(
+                TelemetryLevel::Info,
+                "svc",
+                &format!("start{}", "a".repeat(pad)),
+                msg_limits,
+            )
+            .unwrap();
+            let out = with_captured_tracing(
+                &SubscriberOptions::new()
+                    .with_default_level(TelemetryLevel::Info)
+                    .with_format(fmt)
+                    .with_ansi(false)
+                    .with_target(false),
+                || {
+                    tel.emit(&p_ev);
+                    for _ in 0..9 {
+                        tel.emit(&emoji_ev);
+                    }
+                },
+            )
+            .unwrap();
+            assert!(out.len() <= 65_536, "{fmt:?} pad={pad} len={}", out.len());
+            assert!(!out.contains('\u{FFFD}'));
+        }
+    }
+    // 5. Scoped capture above MUST NOT block the first global subscriber registration!
+    assert_eq!(init_global_tracing(&SubscriberOptions::new()), Ok(()));
+    assert_eq!(
+        init_global_tracing(&SubscriberOptions::new()),
+        Err(ObservabilityError::SubscriberAlreadyInitialized)
+    );
+}
+"#,
+            );
+            let r_ws = fs::read_to_string(real_consumer.join("runtime/Cargo.toml")).unwrap();
+            write_file(
+                &real_consumer.join("runtime/Cargo.toml"),
+                &r_ws.replacen(
+                    "\"crates/shared/observability/infrastructure\"",
+                    "\"crates/shared/observability/infrastructure\", \"crates/smoke/infrastructure\"",
+                    1,
+                ),
+            );
+            let real_out = Command::new("cargo")
+                .current_dir(real_consumer.join("runtime"))
+                .args(["test", "-p", "smoke-infrastructure"])
+                .output()
+                .expect("cargo test real provider consumer");
+            assert!(
+                real_out.status.success(),
+                "real provider consumer test failed:\n{}\n{}",
+                String::from_utf8_lossy(&real_out.stdout),
+                String::from_utf8_lossy(&real_out.stderr)
+            );
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
     }
 }

@@ -51,6 +51,7 @@ const MAX_RESOLVED_SLOTS: usize = 8_192;
 /// Maximum total `use` / `pub use` edges accepted across all modules before allocating per-edge
 /// target-index caches (units: edges; shipped default: 4_096 edges; bounds pre-resolution heap).
 const MAX_KERNEL_USE_EDGES: usize = 4_096;
+const _: () = assert!(MAX_KERNEL_USE_EDGES <= u16::MAX as usize);
 /// Maximum total `use` edge slot evaluations across fixed-point resolution (units: visits;
 /// shipped default: 65_536 visits; safe bound capping CPU work on high fan-in glob graphs).
 const MAX_RESOLUTION_EDGE_VISITS: usize = 65_536;
@@ -309,22 +310,22 @@ enum ExportSlot<'a> {
     Direct(DefId<'a>),
     ExplicitUse {
         def: DefId<'a>,
-        source_edge: usize,
+        source_edge: u16,
     },
     /// Explicit `pub use` targeting an external, conditional, or unresolved item; overrides
     /// wildcard globs fail-closed while allowing the same `source_edge` to upgrade once resolved.
     ExternalOpaque {
-        source_edge: Option<usize>,
+        source_edge: Option<u16>,
     },
     Glob {
         def: DefId<'a>,
-        source_edge: usize,
+        source_edge: u16,
     },
     /// Wildcard glob contribution originating from an opaque/provisional target; upgrades cleanly
     /// if the same glob edge resolves on a later round, never overrides explicit exports, and
     /// conflicts (`AmbiguousGlob`) against a different glob edge.
     GlobOpaque {
-        source_edge: usize,
+        source_edge: u16,
     },
     AmbiguousGlob,
     Ambiguous,
@@ -353,21 +354,21 @@ enum LexSlot<'a> {
     Direct(DefId<'a>),
     ExplicitUse {
         def: DefId<'a>,
-        source_edge: Option<usize>,
+        source_edge: Option<u16>,
     },
     /// Explicit local `use` targeting an external, private, or unresolved item; overrides globs
     /// fail-closed while allowing the same `source_edge` to upgrade if resolved on a later round.
     ExternalOpaque {
-        source_edge: Option<usize>,
+        source_edge: Option<u16>,
     },
     Glob {
         def: DefId<'a>,
-        source_edge: Option<usize>,
+        source_edge: Option<u16>,
     },
     /// Wildcard glob contribution originating from an opaque/provisional target; upgrades cleanly
     /// if the same glob edge resolves on a later round and never masks explicit imports.
     GlobOpaque {
-        source_edge: Option<usize>,
+        source_edge: Option<u16>,
     },
     AmbiguousGlob,
     Ambiguous,
@@ -820,6 +821,11 @@ fn recompute_pub_glob_slot<'a>(
     }
     let mut acc: Option<ExportSlot<'a>> = None;
     for (g_edge_i, g_edge) in m.pub_uses.iter().enumerate() {
+        let g_edge_u16 = u16::try_from(g_edge_i).map_err(|_| {
+            format!(
+                "canonical '{CANONICAL_KERNEL_PKG}' public use edge index exceeds u16 cap ({MAX_KERNEL_USE_EDGES})"
+            )
+        })?;
         if !matches!(g_edge.target, KernelUseTarget::Glob) {
             continue;
         }
@@ -840,14 +846,14 @@ fn recompute_pub_glob_slot<'a>(
             ExportSlot::AmbiguousGlob => ExportSlot::AmbiguousGlob,
             ExportSlot::ExternalOpaque { .. } | ExportSlot::GlobOpaque { .. } => {
                 ExportSlot::GlobOpaque {
-                    source_edge: g_edge_i,
+                    source_edge: g_edge_u16,
                 }
             }
             ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
             other => match other.resolved_def() {
                 Some(def_id) => ExportSlot::Glob {
                     def: def_id,
-                    source_edge: g_edge_i,
+                    source_edge: g_edge_u16,
                 },
                 None => continue,
             },
@@ -888,6 +894,11 @@ fn recompute_lex_glob_slot<'a>(
             });
     let m = ctx.mod_apis[mod_idx];
     for (g_edge_i, g_edge) in m.local_uses.iter().enumerate() {
+        let g_edge_u16 = u16::try_from(g_edge_i).map_err(|_| {
+            format!(
+                "canonical '{CANONICAL_KERNEL_PKG}' local use edge index exceeds u16 cap ({MAX_KERNEL_USE_EDGES})"
+            )
+        })?;
         if !matches!(g_edge.target, KernelUseTarget::Glob) {
             continue;
         }
@@ -909,11 +920,11 @@ fn recompute_lex_glob_slot<'a>(
                 | LexSlot::ExplicitUse { def: d, .. }
                 | LexSlot::Glob { def: d, .. } => LexSlot::Glob {
                     def: d,
-                    source_edge: Some(g_edge_i),
+                    source_edge: Some(g_edge_u16),
                 },
                 LexSlot::ExternalOpaque { .. } | LexSlot::GlobOpaque { .. } => {
                     LexSlot::GlobOpaque {
-                        source_edge: Some(g_edge_i),
+                        source_edge: Some(g_edge_u16),
                     }
                 }
                 LexSlot::Ambiguous => LexSlot::Ambiguous,
@@ -928,14 +939,14 @@ fn recompute_lex_glob_slot<'a>(
                 ExportSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
                 ExportSlot::ExternalOpaque { .. } | ExportSlot::GlobOpaque { .. } => {
                     LexSlot::GlobOpaque {
-                        source_edge: Some(g_edge_i),
+                        source_edge: Some(g_edge_u16),
                     }
                 }
                 ExportSlot::ShadowedByPrivate => continue,
                 other => match other.resolved_def() {
                     Some(def_id) => LexSlot::Glob {
                         def: def_id,
-                        source_edge: Some(g_edge_i),
+                        source_edge: Some(g_edge_u16),
                     },
                     None => continue,
                 },
@@ -1129,6 +1140,11 @@ fn resolve_crate_symbols<'a>(
             let m = mod_apis[mod_idx];
             let mut recomputed_pub_ambig: BTreeSet<&'a str> = BTreeSet::new();
             for (edge_i, edge) in m.pub_uses.iter().enumerate() {
+                let edge_u16 = u16::try_from(edge_i).map_err(|_| {
+                    format!(
+                        "canonical '{CANONICAL_KERNEL_PKG}' public use edge index exceeds u16 cap ({MAX_KERNEL_USE_EDGES})"
+                    )
+                })?;
                 let Some(target_mod_idx) = pub_use_targets[mod_idx][edge_i] else {
                     match &edge.target {
                         KernelUseTarget::Glob => {
@@ -1143,7 +1159,7 @@ fn resolve_crate_symbols<'a>(
                             if let Some(next_slot) = merge_export_slot(
                                 current,
                                 ExportSlot::ExternalOpaque {
-                                    source_edge: Some(edge_i),
+                                    source_edge: Some(edge_u16),
                                 },
                             ) {
                                 insert_bounded_round_delta(
@@ -1186,13 +1202,13 @@ fn resolve_crate_symbols<'a>(
                                 ExportSlot::AmbiguousGlob
                                 | ExportSlot::ExternalOpaque { .. }
                                 | ExportSlot::GlobOpaque { .. } => ExportSlot::ExternalOpaque {
-                                    source_edge: Some(edge_i),
+                                    source_edge: Some(edge_u16),
                                 },
                                 ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
                                 other => match other.resolved_def() {
                                     Some(def_id) => ExportSlot::ExplicitUse {
                                         def: def_id,
-                                        source_edge: edge_i,
+                                        source_edge: edge_u16,
                                     },
                                     None => continue,
                                 },
@@ -1202,7 +1218,7 @@ fn resolve_crate_symbols<'a>(
                             // cannot leave a stale glob behind; if `target_mod_idx` resolves on a
                             // later round, the matching `source_edge` upgrades cleanly.
                             ExportSlot::ExternalOpaque {
-                                source_edge: Some(edge_i),
+                                source_edge: Some(edge_u16),
                             }
                         };
                         let name = exported_as.as_str();
@@ -1266,13 +1282,13 @@ fn resolve_crate_symbols<'a>(
                                     ExportSlot::AmbiguousGlob => ExportSlot::AmbiguousGlob,
                                     ExportSlot::ExternalOpaque { .. }
                                     | ExportSlot::GlobOpaque { .. } => ExportSlot::GlobOpaque {
-                                        source_edge: edge_i,
+                                        source_edge: edge_u16,
                                     },
                                     ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
                                     other => match other.resolved_def() {
                                         Some(def_id) => ExportSlot::Glob {
                                             def: def_id,
-                                            source_edge: edge_i,
+                                            source_edge: edge_u16,
                                         },
                                         None => continue,
                                     },
@@ -1397,6 +1413,11 @@ fn resolve_crate_symbols<'a>(
             let m = mod_apis[mod_idx];
             let mut recomputed_lex_ambig: BTreeSet<&'a str> = BTreeSet::new();
             for (edge_i, edge) in m.local_uses.iter().enumerate() {
+                let edge_u16 = u16::try_from(edge_i).map_err(|_| {
+                    format!(
+                        "canonical '{CANONICAL_KERNEL_PKG}' local use edge index exceeds u16 cap ({MAX_KERNEL_USE_EDGES})"
+                    )
+                })?;
                 let Some(target_mod_idx) = local_use_targets[mod_idx][edge_i] else {
                     match &edge.target {
                         KernelUseTarget::Glob => {
@@ -1411,7 +1432,7 @@ fn resolve_crate_symbols<'a>(
                             if let Some(next_slot) = merge_lex_slot(
                                 current,
                                 LexSlot::ExternalOpaque {
-                                    source_edge: Some(edge_i),
+                                    source_edge: Some(edge_u16),
                                 },
                             ) {
                                 insert_bounded_round_delta(
@@ -1454,18 +1475,18 @@ fn resolve_crate_symbols<'a>(
                                     }
                                     LexSlot::ExplicitUse {
                                         def: d,
-                                        source_edge: Some(edge_i),
+                                        source_edge: Some(edge_u16),
                                     }
                                 }
                                 ExportSlot::ExternalOpaque { .. }
                                 | ExportSlot::GlobOpaque { .. } => LexSlot::ExternalOpaque {
-                                    source_edge: Some(edge_i),
+                                    source_edge: Some(edge_u16),
                                 },
                                 ExportSlot::Ambiguous | ExportSlot::AmbiguousGlob => {
                                     LexSlot::Ambiguous
                                 }
                                 ExportSlot::ShadowedByPrivate => LexSlot::ExternalOpaque {
-                                    source_edge: Some(edge_i),
+                                    source_edge: Some(edge_u16),
                                 },
                             }
                         } else if is_ancestor
@@ -1481,13 +1502,13 @@ fn resolve_crate_symbols<'a>(
                                     }
                                     LexSlot::ExplicitUse {
                                         def: d,
-                                        source_edge: Some(edge_i),
+                                        source_edge: Some(edge_u16),
                                     }
                                 }
                                 LexSlot::ExternalOpaque { .. }
                                 | LexSlot::GlobOpaque { .. }
                                 | LexSlot::AmbiguousGlob => LexSlot::ExternalOpaque {
-                                    source_edge: Some(edge_i),
+                                    source_edge: Some(edge_u16),
                                 },
                                 LexSlot::Ambiguous => LexSlot::Ambiguous,
                             }
@@ -1501,7 +1522,7 @@ fn resolve_crate_symbols<'a>(
                             // Reserve unresolved/private explicit local import as opaque
                             // immediately so it overrides any earlier wildcard glob cleanly!
                             LexSlot::ExternalOpaque {
-                                source_edge: Some(edge_i),
+                                source_edge: Some(edge_u16),
                             }
                         };
                         let name = exported_as.as_str();
@@ -1589,11 +1610,11 @@ fn resolve_crate_symbols<'a>(
                                     | LexSlot::ExplicitUse { def: d, .. }
                                     | LexSlot::Glob { def: d, .. } => LexSlot::Glob {
                                         def: d,
-                                        source_edge: Some(edge_i),
+                                        source_edge: Some(edge_u16),
                                     },
                                     LexSlot::ExternalOpaque { .. } | LexSlot::GlobOpaque { .. } => {
                                         LexSlot::GlobOpaque {
-                                            source_edge: Some(edge_i),
+                                            source_edge: Some(edge_u16),
                                         }
                                     }
                                     LexSlot::Ambiguous => LexSlot::Ambiguous,
@@ -1666,13 +1687,13 @@ fn resolve_crate_symbols<'a>(
                                     ExportSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
                                     ExportSlot::ExternalOpaque { .. }
                                     | ExportSlot::GlobOpaque { .. } => LexSlot::GlobOpaque {
-                                        source_edge: Some(edge_i),
+                                        source_edge: Some(edge_u16),
                                     },
                                     ExportSlot::ShadowedByPrivate => continue,
                                     other => match other.resolved_def() {
                                         Some(def_id) => LexSlot::Glob {
                                             def: def_id,
-                                            source_edge: Some(edge_i),
+                                            source_edge: Some(edge_u16),
                                         },
                                         None => continue,
                                     },

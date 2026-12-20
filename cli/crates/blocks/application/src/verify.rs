@@ -15,6 +15,7 @@ use crate::ports::{
     WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock};
+use blocks_domain::semver::msrv_compatible;
 use shared_kernel_domain::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -857,6 +858,26 @@ fn verify_live_workspace_wiring(
                         "{ws_root}/{member}/Cargo.toml inherits rust-version.workspace=true but {ws_root}/Cargo.toml [workspace.package] lacks rust-version"
                     ));
                 }
+                let required_msrv = manifest_opt
+                    .map(|m| m.msrv.as_str())
+                    .unwrap_or(locked.msrv.as_str());
+                let effective_member_msrv = if pkg.rust_version_workspace {
+                    wiring.workspace_package.rust_version.as_deref()
+                } else {
+                    pkg.rust_version.as_deref()
+                };
+                if let Some(effective_msrv) = effective_member_msrv {
+                    match msrv_compatible(required_msrv, effective_msrv) {
+                        Ok(true) => {}
+                        Ok(false) => wiring_issues.push(format!(
+                            "{ws_root}/{member}/Cargo.toml effective rust-version '{effective_msrv}' is lower than block '{}' required MSRV '{required_msrv}'",
+                            locked.id
+                        )),
+                        Err(err) => wiring_issues.push(format!(
+                            "{ws_root}/{member}/Cargo.toml effective rust-version '{effective_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
+                        )),
+                    }
+                }
                 if pkg.license_workspace && !wiring.workspace_package.has_license {
                     wiring_issues.push(format!(
                         "{ws_root}/{member}/Cargo.toml inherits license.workspace=true but {ws_root}/Cargo.toml [workspace.package] lacks license"
@@ -1175,6 +1196,37 @@ fn verify_live_workspace_wiring(
                     ));
                 }
             }
+
+            // Reject non-owner normal/build/dev edges AND owner build/dev edges on `ref_pkg`
+            // (a dev-dependency anywhere in the workspace can unify optional Cargo features during
+            // `cargo test --workspace` and breaches single-owner isolation).
+            let ref_pkg_norm = ref_pkg.replace('_', "-");
+            for (member, edges) in &wiring.crate_dep_edges {
+                let member_manifest = if member == "." {
+                    format!("{ws_root}/Cargo.toml")
+                } else {
+                    format!("{ws_root}/{member}/Cargo.toml")
+                };
+                for edge in edges {
+                    let resolved = resolve_verify_edge_crate_name(edge, wiring);
+                    if resolved != ref_pkg_norm {
+                        continue;
+                    }
+                    if member == &owner_path {
+                        if edge.kind != CrateDepKind::Normal {
+                            wiring_issues.push(format!(
+                                "{member_manifest} must not declare {} edge on pinned reference crate '{ref_pkg}' (only normal single-owner edges are permitted)",
+                                format_dep_edge(edge)
+                            ));
+                        }
+                    } else {
+                        wiring_issues.push(format!(
+                            "non-owner crate {member_manifest} must not depend on single-owner reference crate '{ref_pkg}' via '{}'",
+                            format_dep_edge(edge)
+                        ));
+                    }
+                }
+            }
         }
     } else if locked.mode == InstallMode::Copy
         && let Some(ref_pkg) = &manifest_ref_pkg
@@ -1255,7 +1307,88 @@ fn verify_live_workspace_wiring(
         }
     }
 
+    // 7. Verify workspace-level effective MSRV compatibility (even when generated crates do not
+    //    inherit rust-version.workspace = true) and reuse normalized incompatible_external_owners
+    //    detection across both physical shared owners and all workspace member edges!
+    let required_msrv = manifest_opt
+        .map(|m| m.msrv.as_str())
+        .unwrap_or(locked.msrv.as_str());
+    if let Some(ws_msrv) = wiring.workspace_package.rust_version.as_deref() {
+        match msrv_compatible(required_msrv, ws_msrv) {
+            Ok(true) => {}
+            Ok(false) => wiring_issues.push(format!(
+                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' is lower than block '{}' required MSRV '{required_msrv}'",
+                locked.id
+            )),
+            Err(err) => wiring_issues.push(format!(
+                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
+            )),
+        }
+    }
+    if let Some(manifest) = manifest_opt
+        && !manifest.incompatible_external_owners.is_empty()
+    {
+        let local_view = workspace.scan_local_owners(Some(&locked.target))?;
+        let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
+        for forbidden in &manifest.incompatible_external_owners {
+            let forbidden_norm = forbidden.replace('_', "-");
+            for existing in &local_view.owners {
+                if existing.target == locked.target
+                    && existing.slot != locked.slot
+                    && existing
+                        .owns_external
+                        .iter()
+                        .any(|e| e.replace('_', "-") == forbidden_norm)
+                    && reported.insert((forbidden_norm.clone(), existing.crate_path.clone()))
+                {
+                    wiring_issues.push(format!(
+                        "incompatible external owner: crate '{forbidden}' is owned by '{}' ({}) alongside installed block '{}'",
+                        existing.crate_path, existing.package_name, locked.id
+                    ));
+                }
+            }
+            for (member, edges) in &wiring.crate_dep_edges {
+                if member == &owner_path {
+                    continue;
+                }
+                let member_dir = if member == "." {
+                    ws_root.to_string()
+                } else {
+                    format!("{ws_root}/{member}")
+                };
+                for edge in edges {
+                    let resolved = resolve_verify_edge_crate_name(edge, wiring);
+                    if resolved == forbidden_norm
+                        && reported.insert((forbidden_norm.clone(), member_dir.clone()))
+                    {
+                        wiring_issues.push(format!(
+                            "incompatible external owner: '{member_dir}/Cargo.toml' depends on '{forbidden}' via '{}' alongside installed block '{}'",
+                            format_dep_edge(edge),
+                            locked.id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
+}
+
+fn resolve_verify_edge_crate_name(
+    edge: &CrateDepObserved,
+    wiring: &WorkspaceWiringSnapshot,
+) -> String {
+    if let Some(alias) = edge.package_alias.as_deref() {
+        return alias.replace('_', "-");
+    }
+    if edge.workspace
+        && let Some(ws_dep) = wiring.workspace_dep_keys.get(&edge.key)
+        && let Some(alias) = ws_dep.package_alias.as_deref()
+    {
+        return alias.replace('_', "-");
+    }
+    edge.key.replace('_', "-")
 }
 
 fn format_dep_edge(edge: &CrateDepObserved) -> String {

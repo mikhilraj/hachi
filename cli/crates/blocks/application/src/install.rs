@@ -109,7 +109,7 @@ pub fn plan_install(
     let mut resolved_packages: Vec<ResolvedPackagePin> = Vec::new();
 
     for &block in &closure {
-        validate_block_compatibility(block, request)?;
+        validate_block_compatibility(block, request, &existing_wiring, &ws_root)?;
 
         let mode = block
             .resolve_mode(if block.id == request.block_id {
@@ -238,13 +238,20 @@ pub fn plan_install(
             };
         verify_block_integrity(catalog, digest, block, needs_distribution)?;
 
-        // Check incompatible existing external crate owners (e.g. existing `reqwest` in `shared/http/infrastructure`).
+        // Check incompatible existing external crate owners (e.g. existing `reqwest` in `shared/http/infrastructure`),
+        // normalizing Cargo `_` / `-` names and scanning both physical owners and all workspace member edges.
         for forbidden in &block.incompatible_external_owners {
+            let forbidden_norm = forbidden.replace('_', "-");
+            let mut reported_paths: BTreeSet<String> = BTreeSet::new();
             for existing in &local_view.owners {
                 if existing.target == request.target
                     && existing.slot != slot
-                    && existing.owns_external.iter().any(|e| e == forbidden)
+                    && existing
+                        .owns_external
+                        .iter()
+                        .any(|e| e.replace('_', "-") == forbidden_norm)
                 {
+                    reported_paths.insert(existing.crate_path.clone());
                     conflicts.push(InstallConflict {
                         path: existing.crate_path.clone(),
                         code: "incompatible_owner".into(),
@@ -253,6 +260,36 @@ pub fn plan_install(
                             existing.crate_path, existing.package_name, block.id
                         ),
                     });
+                }
+            }
+            let own_member = format!("crates/shared/{slot}/{}", block.layer);
+            for (member, edges) in &existing_wiring.crate_dep_edges {
+                if member == &own_member {
+                    continue;
+                }
+                let member_repo_path = if member == "." {
+                    ws_root.clone()
+                } else {
+                    format!("{ws_root}/{member}")
+                };
+                if reported_paths.contains(&member_repo_path) {
+                    continue;
+                }
+                for edge in edges {
+                    let resolved = resolve_edge_crate_name(edge, &existing_wiring);
+                    if resolved == forbidden_norm {
+                        reported_paths.insert(member_repo_path.clone());
+                        conflicts.push(InstallConflict {
+                            path: format!("{member_repo_path}/Cargo.toml"),
+                            code: "incompatible_owner".into(),
+                            message: format!(
+                                "external crate '{forbidden}' is already referenced by '{member_repo_path}/Cargo.toml' ({}); reuse that owner or perform an explicit migration before installing '{}'",
+                                edge.kind.as_str(),
+                                block.id
+                            ),
+                        });
+                        break;
+                    }
                 }
             }
         }
@@ -424,6 +461,54 @@ pub fn plan_install(
                     }
                 }
                 resolved_features = combined_features.into_iter().collect();
+
+                // Fail closed BEFORE writing any files if `[workspace.dependencies].<ref_pkg>`
+                // already enables features workspace-wide or declares incompatible alias/path overrides
+                // (so preview/apply never writes a manifest that immediate `blocks verify` rejects).
+                if let Some(existing_ws_dep) =
+                    existing_wiring.workspace_dep_keys.get(&spec.package_name)
+                {
+                    if !existing_ws_dep.features.is_empty() {
+                        conflicts.push(InstallConflict {
+                            path: format!("{ws_root}/Cargo.toml"),
+                            code: "workspace_dep_conflict".into(),
+                            message: format!(
+                                "{ws_root}/Cargo.toml [workspace.dependencies].{} must not enable features workspace-wide ({:?}); remove workspace-wide features so only the single owning crate controls optional features for '{}'",
+                                spec.package_name, existing_ws_dep.features, block.id
+                            ),
+                        });
+                    }
+                    if existing_ws_dep.package_alias.is_some() {
+                        conflicts.push(InstallConflict {
+                            path: format!("{ws_root}/Cargo.toml"),
+                            code: "workspace_dep_conflict".into(),
+                            message: format!(
+                                "{ws_root}/Cargo.toml [workspace.dependencies].{} has unexpected package alias '{:?}' conflicting with pinned block '{}'",
+                                spec.package_name, existing_ws_dep.package_alias, block.id
+                            ),
+                        });
+                    }
+                    if existing_ws_dep.path.is_some() {
+                        conflicts.push(InstallConflict {
+                            path: format!("{ws_root}/Cargo.toml"),
+                            code: "workspace_dep_conflict".into(),
+                            message: format!(
+                                "{ws_root}/Cargo.toml [workspace.dependencies].{} overrides pinned source with local path '{:?}' conflicting with '{}'",
+                                spec.package_name, existing_ws_dep.path, block.id
+                            ),
+                        });
+                    }
+                    if !spec.default_features && existing_ws_dep.default_features == Some(true) {
+                        conflicts.push(InstallConflict {
+                            path: format!("{ws_root}/Cargo.toml"),
+                            code: "workspace_dep_conflict".into(),
+                            message: format!(
+                                "{ws_root}/Cargo.toml [workspace.dependencies].{} enables default-features = true but '{}' requires default-features = false",
+                                spec.package_name, block.id
+                            ),
+                        });
+                    }
+                }
 
                 // Pin common version/git with default-features = false in [workspace.dependencies].
                 let (ver, git, rev) = match request.reference_source {
@@ -790,7 +875,28 @@ fn read_verified_mapped_source(
     Ok(bytes)
 }
 
-fn validate_block_compatibility(block: &BlockManifest, request: &InstallRequest) -> Result<()> {
+fn resolve_edge_crate_name(
+    edge: &crate::ports::CrateDepObserved,
+    wiring: &crate::ports::WorkspaceWiringSnapshot,
+) -> String {
+    if let Some(alias) = edge.package_alias.as_deref() {
+        return alias.replace('_', "-");
+    }
+    if edge.workspace
+        && let Some(ws_dep) = wiring.workspace_dep_keys.get(&edge.key)
+        && let Some(alias) = ws_dep.package_alias.as_deref()
+    {
+        return alias.replace('_', "-");
+    }
+    edge.key.replace('_', "-")
+}
+
+fn validate_block_compatibility(
+    block: &BlockManifest,
+    request: &InstallRequest,
+    existing_wiring: &crate::ports::WorkspaceWiringSnapshot,
+    ws_root: &str,
+) -> Result<()> {
     if block.availability != BlockAvailability::Installable {
         return Err(HachiError::InvalidArgument(format!(
             "block '{}' is metadata_only and does not yet have a verified installable bundle",
@@ -811,6 +917,24 @@ fn validate_block_compatibility(block: &BlockManifest, request: &InstallRequest)
         return Err(HachiError::InvalidArgument(format!(
             "block '{}' requires MSRV {} which exceeds consumer MSRV {}",
             block.id, block.msrv, consumer_msrv
+        )));
+    }
+    if let Some(ws_msrv) = existing_wiring.workspace_package.rust_version.as_deref()
+        && !msrv_compatible(&block.msrv, ws_msrv)?
+    {
+        return Err(HachiError::InvalidArgument(format!(
+            "block '{}' requires MSRV {} which exceeds {ws_root}/Cargo.toml [workspace.package].rust-version {ws_msrv}",
+            block.id, block.msrv
+        )));
+    }
+    if let Some(root_pkg) = existing_wiring.crate_packages.get(".")
+        && !root_pkg.rust_version_workspace
+        && let Some(root_msrv) = root_pkg.rust_version.as_deref()
+        && !msrv_compatible(&block.msrv, root_msrv)?
+    {
+        return Err(HachiError::InvalidArgument(format!(
+            "block '{}' requires MSRV {} which exceeds {ws_root}/Cargo.toml [package].rust-version {root_msrv}",
+            block.id, block.msrv
         )));
     }
     if !request.license_allowlist.is_empty()

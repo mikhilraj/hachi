@@ -14,13 +14,12 @@
 //! Related_tickets: N/A
 
 use hachi_observability::{
-    CorrelationId as UpstreamCorrelationId, MAX_ALLOWED_CORRELATION_ID_BYTES,
-    MAX_ALLOWED_KEY_BYTES, MAX_ALLOWED_MESSAGE_BYTES, MAX_ALLOWED_SPAN_NAME_BYTES,
-    MAX_ALLOWED_VALUE_BYTES, NoopTelemetry as UpstreamNoopTelemetry,
-    ObservabilityError as UpstreamError, SpanContext as UpstreamSpanContext,
-    SubscriberOptions as UpstreamSubscriberOptions, TelemetryEvent as UpstreamTelemetryEvent,
-    TelemetryLevel as UpstreamTelemetryLevel, TelemetryLimits as UpstreamTelemetryLimits,
-    TelemetryPort as UpstreamTelemetryPort, TracingTelemetry as UpstreamTracingTelemetry,
+    BorrowedAttribute as UpstreamBorrowedAttribute,
+    BorrowedAttributeValue as UpstreamBorrowedAttributeValue, MAX_ALLOWED_FILTER_BYTES,
+    NoopTelemetry as UpstreamNoopTelemetry, ObservabilityError as UpstreamError,
+    SubscriberOptions as UpstreamSubscriberOptions, TelemetryLevel as UpstreamTelemetryLevel,
+    TelemetryLimits as UpstreamTelemetryLimits, TelemetryPort as UpstreamTelemetryPort,
+    TracingTelemetry as UpstreamTracingTelemetry,
     init_global_tracing as upstream_init_global_tracing,
     with_captured_tracing as upstream_with_captured_tracing,
 };
@@ -29,8 +28,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use {{domain_crate}}::{
-    AttributeValue, ObservabilityError, SpanContext, TelemetryEvent, TelemetryLevel,
-    TelemetryLimits, TelemetryPort,
+    AttributeValue, ObservabilityError, SpanContext, TelemetryAttribute, TelemetryEvent,
+    TelemetryLevel, TelemetryLimits, TelemetryPort,
 };
 
 pub use hachi_observability::TelemetryFormat;
@@ -213,8 +212,9 @@ Error Handling:
 - Counters use saturating_add so extreme burst loops never overflow usize counters.
 
 Fields:
-- events (private VecDeque<TelemetryEvent>): FIFO ring capped at limits.max_recorded_events().
-- evicted_events (private usize): saturating count of oldest events evicted at capacity.
+- events (private VecDeque<TelemetryEvent>): FIFO ring capped by max_recorded_events and max_recorded_bytes.
+- retained_bytes (private usize): exact estimated retained byte footprint of queued events.
+- evicted_events (private usize): saturating count of oldest or oversized events evicted at capacity.
 - span_names (private VecDeque<String>): FIFO ring of entered span names capped at max_recorded_events.
 - evicted_spans (private usize): saturating count of oldest span names evicted at capacity.
 
@@ -240,6 +240,7 @@ Related_tickets: N/A
 #[derive(Debug, Default)]
 struct FacadeRecordingState {
     events: VecDeque<TelemetryEvent>,
+    retained_bytes: usize,
     evicted_events: usize,
     span_names: VecDeque<String>,
     evicted_spans: usize,
@@ -694,12 +695,14 @@ impl TelemetryPort for TracingTelemetry {
     Related_tickets: N/A
     */
     fn emit(&self, event: &TelemetryEvent) {
-        if !self.inner.is_enabled(map_level(event.level())) {
-            return;
-        }
-        if let Some(upstream) = convert_event(event) {
-            self.inner.emit(&upstream);
-        }
+        self.inner.emit_borrowed(
+            map_level(event.level()),
+            event.target(),
+            event.correlation_id().map(|c| c.as_str()),
+            event.message(),
+            event.attributes().iter().map(map_borrowed_attribute),
+            event.dropped_attributes(),
+        );
     }
 
     /*
@@ -777,15 +780,14 @@ impl TelemetryPort for TracingTelemetry {
     Related_tickets: N/A
     */
     fn with_span(&self, span: &SpanContext, action: &mut dyn FnMut()) {
-        if !self.inner.is_enabled(map_level(span.level())) {
-            action();
-            return;
-        }
-        if let Some(upstream) = convert_span(span) {
-            self.inner.with_span(&upstream, action);
-        } else {
-            action();
-        }
+        self.inner.with_span_borrowed(
+            map_level(span.level()),
+            span.name(),
+            span.correlation_id().map(|c| c.as_str()),
+            span.dropped_attributes(),
+            || span.attributes().iter().map(map_borrowed_attribute),
+            action,
+        );
     }
 }
 
@@ -1097,6 +1099,167 @@ impl RecordingTelemetry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.events.iter().cloned().collect()
+    }
+
+    /*
+    Description: Acquires the internal recording Mutex (recovering cleanly if poisoned) and
+    moves all currently retained local domain TelemetryEvent records out of the bounded FIFO
+    ring buffer in oldest-to-newest emission order while resetting retained_bytes to zero
+    without cloning a single retained event under the lock so test harnesses inspect large
+    captured bursts without doubling peak memory usage.
+
+    Purpose: Drains all retained TelemetryEvent records out of this RecordingTelemetry ring
+    buffer in FIFO order with zero event cloning under the mutex and resets retained_bytes to
+    zero cleanly.
+
+    Algorithm:
+    Locks state, swaps out guard.events via std::mem::take, resets guard.retained_bytes to 0,
+    and converts the drained VecDeque directly into Vec.
+
+    External Operations:
+    - Pure in-memory Mutex move; performs zero I/O or event cloning.
+
+    Data Serialization:
+    Moves native local domain TelemetryEvent structs directly in memory without wire serialization.
+
+    Validation Steps:
+    1. Acquire Mutex recovering cleanly on poison.
+    2. Move VecDeque out via std::mem::take and reset retained_bytes to zero before unlocking.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    Vec<TelemetryEvent> drained in oldest-to-newest FIFO order with zero per-event clones.
+
+    Side Effects:
+    Empties the retained event ring buffer and resets retained_bytes to zero while preserving
+    cumulative eviction counters.
+
+    Technical Errors:
+    - Poisoned Mutex locks recover cleanly via PoisonError::into_inner.
+
+    Domain Errors:
+    None - returns Vec<TelemetryEvent> directly.
+
+    Retry Handling:
+    None - synchronous drain operation requires no retries.
+
+    Pre/Post Conditions:
+    - Pre: None.
+    - Post: Ring buffer is empty and retained_bytes() returns 0.
+
+    Performance:
+    O(1) queue swap plus O(retained_events) pointer-only contiguous shift if ring wrapped.
+
+    Thread Safety:
+    Synchronized via internal Mutex allowing safe concurrent draining across threads.
+
+    Technical Standards:
+    Zero-clone bounded drain avoiding snapshot peak memory doubling under lock.
+
+    Generics:
+    None - take_events declares no generic type parameters.
+
+    Lifetimes:
+    None - returns owned Vec.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn take_events(&self) -> Vec<TelemetryEvent> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retained_bytes = 0;
+        Vec::from(std::mem::take(&mut guard.events))
+    }
+
+    /*
+    Description: Acquires the internal recording Mutex safely (recovering cleanly from
+    poisoned locks without panicking) and reads the exact currently retained estimated byte
+    footprint tracked across all TelemetryEvent records queued inside this
+    RecordingTelemetry FIFO ring buffer so tests, diagnostics, and operators verify
+    compliance with TelemetryLimits::max_recorded_bytes() deterministically across threads.
+
+    Purpose: Reports the exact estimated aggregate byte footprint currently retained across
+    queued TelemetryEvent records in this RecordingTelemetry instance.
+
+    Algorithm:
+    Locks state recovering cleanly on poison and returns guard.retained_bytes.
+
+    External Operations:
+    - Pure in-memory synchronized counter read.
+
+    Data Serialization:
+    Returns a native usize byte count in registers without wire serialization.
+
+    Validation Steps:
+    1. Lock state and read retained_bytes directly.
+
+    Parameters:
+    None - borrows only &self.
+
+    Returns:
+    usize estimated retained byte count bounded strictly by limits.max_recorded_bytes().
+
+    Side Effects:
+    Performs a read-only Mutex-synchronized load with zero heap allocations.
+
+    Technical Errors:
+    - Recovers cleanly from poisoned Mutex locks.
+
+    Domain Errors:
+    None - returns usize directly.
+
+    Retry Handling:
+    None - infallible counter read.
+
+    Pre/Post Conditions:
+    - Pre: None.
+    - Post: Returned value never exceeds limits.max_recorded_bytes().
+
+    Performance:
+    O(1).
+
+    Thread Safety:
+    Synchronized via internal Mutex for safe concurrent reads across threads.
+
+    Technical Standards:
+    Explicit aggregate byte budget visibility.
+
+    Generics:
+    None - declares no generic type parameters.
+
+    Lifetimes:
+    None - uses elided &self lifetime.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retained_bytes
     }
 
     /*
@@ -1484,6 +1647,7 @@ impl RecordingTelemetry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.events.clear();
+        guard.retained_bytes = 0;
         guard.evicted_events = 0;
         guard.span_names.clear();
         guard.evicted_spans = 0;
@@ -1642,16 +1806,30 @@ impl TelemetryPort for RecordingTelemetry {
         if !self.is_enabled(event.level()) {
             return;
         }
+        let incoming_bytes = event.estimated_bytes();
+        let max_bytes = self.limits.max_recorded_bytes();
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if incoming_bytes > max_bytes {
+            guard.evicted_events = guard.evicted_events.saturating_add(1);
+            return;
+        }
         let cap = self.limits.max_recorded_events();
-        if guard.events.len() >= cap {
-            let _ = guard.events.pop_front();
+        while guard.events.len() >= cap
+            || guard.retained_bytes.saturating_add(incoming_bytes) > max_bytes
+        {
+            let Some(oldest) = guard.events.pop_front() else {
+                break;
+            };
+            guard.retained_bytes = guard
+                .retained_bytes
+                .saturating_sub(oldest.estimated_bytes());
             guard.evicted_events = guard.evicted_events.saturating_add(1);
         }
         guard.events.push_back(event.clone());
+        guard.retained_bytes = guard.retained_bytes.saturating_add(incoming_bytes);
     }
 
     /*
@@ -2128,48 +2306,155 @@ impl TelemetryPort for NoopTelemetry {
 }
 
 /*
-Description: SubscriberOptions is the fluent composition-root configuration builder owned
-by this single-owner observability infrastructure facade for initializing either the
-process-global tracing subscriber via init_global_tracing or a thread-scoped bounded
-capture subscriber via with_captured_tracing. Accepting only local domain TelemetryLevel
-and TelemetryLimits alongside TelemetryFormat and plain boolean display toggles keeps
-tracing-subscriber builder types completely hidden behind hachi-observability while
-allowing backend, SDK, and runtime entry points to configure severity filters, plain text
-or opt-in JSON rendering, ANSI and thread-ID toggles, and fail-closed filter byte caps
-cleanly without coupling to external crates.
+Description: FacadeFilterDirectiveState is the private closed state enumeration stored
+inside SubscriberOptions so oversized caller filter directive strings exceeding the hard
+domain ceiling MAX_ALLOWED_FILTER_BYTES are rejected fail-closed without ever copying or
+allocating a megabyte string onto the heap. Tracking Unset, Value(String), and
+ExceededHardCeiling explicitly preserves fluent last-set-wins overwrite semantics whenever a
+subsequent valid directive is supplied while preserving with_limits ordering independence
+for directives within the hard ceiling that still exceed a tighter per-instance budget.
 
-Purpose: Carries validated composition-root subscriber settings (default severity, optional
-filter directive, output format, ANSI/target/thread-ID flags, and TelemetryLimits) into
-init_global_tracing and with_captured_tracing cleanly behind the single-owner facade.
+Purpose: Tracks optional subscriber filter directives inside SubscriberOptions across
+backend, SDK, and runtime composition roots while blocking heap allocation on untrusted or
+hostile directive strings exceeding MAX_ALLOWED_FILTER_BYTES before validation ever runs.
+Separating Unset, bounded Value(String), and ExceededHardCeiling explicitly lets fluent
+builders honor last-set-wins overwrites when callers replace an invalid filter with a valid
+directive while maintaining full order independence with SubscriberOptions::with_limits so
+tighter per-instance max_filter_bytes budgets still fail closed cleanly at subscriber
+initialization without leaking third-party parser types or allocating megabyte strings.
+
+Error Categories:
+- Hard-Ceiling Overflow: ExceededHardCeiling records directives exceeding MAX_ALLOWED_FILTER_BYTES without allocating.
+- Per-Instance Budget / Hygiene Failure: Value(String) undergoes per-instance max_filter_bytes and ASCII validation on bootstrap.
+
+Caller Implications:
+Callers never inspect FacadeFilterDirectiveState directly; oversized inputs passed to
+SubscriberOptions::with_filter_directive trigger zero heap allocations and surface cleanly
+as ObservabilityError::InvalidFilterDirective when init_global_tracing or
+with_captured_tracing validates the builder.
+
+Business Implications:
+Prevents hostile or accidental multi-megabyte filter configuration strings from causing
+unnecessary memory spikes during service startup or test setup while preserving clean
+last-set-wins configuration overrides and deterministic fail-closed validation across targets.
+
+Recovery Guidance:
+Replace oversized or malformed directives via a subsequent valid with_filter_directive call
+within configured TelemetryLimits::max_filter_bytes() or omit the directive to use default_level.
+
+Usage Context:
+Stored privately inside SubscriberOptions and evaluated exclusively by to_upstream_options
+during init_global_tracing and with_captured_tracing bootstrap validation.
+
+Implements:
+Clone, Debug, Eq, and PartialEq for internal builder state management.
+
+Entries:
+- Unset: no explicit filter directive configured; fallback default_level applies.
+- Value(String): bounded candidate directive within MAX_ALLOWED_FILTER_BYTES awaiting per-instance validation.
+- ExceededHardCeiling: caller supplied a directive exceeding MAX_ALLOWED_FILTER_BYTES rejected without allocation.
+
+Variants:
+- Unset: no explicit directive set.
+- Value(String): candidate directive <= MAX_ALLOWED_FILTER_BYTES.
+- ExceededHardCeiling: sentinel recording hard-ceiling violation without heap copy.
+
+Entry Data:
+Unset and ExceededHardCeiling carry zero payload bytes, while Value(String) owns a single
+bounded string guaranteed at most MAX_ALLOWED_FILTER_BYTES bytes long so hostile caller
+inputs never trigger unbounded builder heap allocations.
+
+Variant Data:
+Unset and ExceededHardCeiling are fieldless unit variants; Value stores one bounded String.
+
+Technical Details:
+External Service: None - pure in-memory builder state inside this facade crate.
+Client Library: Rust standard library only.
+Serialization: Pure in-memory enum; never serialized over wire protocols.
+Authentication: None.
+
+Integration Approach:
+- Populated by SubscriberOptions::with_filter_directive and evaluated fail-closed in to_upstream_options.
+
+Performance Considerations:
+Connection pooling: None.
+Timeout: O(1) length check prior to allocation.
+Throughput: Zero heap allocations when directive exceeds MAX_ALLOWED_FILTER_BYTES.
+
+Error Handling:
+- ExceededHardCeiling maps directly to ObservabilityError::InvalidFilterDirective during bootstrap.
+
+Methods:
+- Derived Clone, Debug, Eq, and PartialEq only.
+
+Generics:
+None - FacadeFilterDirectiveState declares no generic type parameters.
+
+Lifetimes:
+None - owns any bounded Value String directly.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FacadeFilterDirectiveState {
+    Unset,
+    Value(String),
+    ExceededHardCeiling,
+}
+
+/*
+Description: SubscriberOptions is the fluent composition-root configuration builder owned
+by this single-owner observability infrastructure facade controlling both process-global
+subscriber installation via init_global_tracing and thread-scoped bounded capture via
+with_captured_tracing without exposing external hachi_observability::SubscriberOptions or
+tracing_subscriber types across workspace boundaries. Callers configure fallback severity,
+optional bounded EnvFilter directives, Compact, Full, or opt-in Json output format, display
+flags for module targets and OS thread identifiers, and validated TelemetryLimits safety
+budgets cleanly while bootstrap helpers enforce fail-closed filter validation without
+copying oversized directives and reject unsupported ANSI configuration before touching
+process-wide tracing state.
+
+Purpose: Local workspace subscriber configuration builder for init_global_tracing and
+with_captured_tracing enforcing fail-closed directive bounds and single-owner isolation.
 
 Implements:
 Clone, Debug, Default, Eq, and PartialEq.
 
 Technical Details:
-External Service: Host process tracing subscriber initialized via pinned hachi-observability.
-Client Library: hachi-observability (encapsulating tracing-subscriber strictly inside its own owner crate).
-Serialization: Selects Compact, Full, or opt-in Json formatting via TelemetryFormat.
-Authentication: None - local subscriber configuration requires no credentials.
+External Service: Host process tracing subscriber configuration translated to hachi-observability.
+Client Library: hachi-observability (via to_upstream_options).
+Serialization: Pure in-memory configuration struct; validated directives pass as UTF-8 strings.
+Authentication: None - configuration builder requires no credentials.
 
 Integration Approach:
-- Build options with fluent setters and pass to init_global_tracing or with_captured_tracing.
+- Build via SubscriberOptions::new() and fluent with_* setters at composition roots or tests.
+- Pass by reference into init_global_tracing or with_captured_tracing.
 
 Performance Considerations:
 Connection pooling: None.
-Timeout: One-time startup or scoped test setup configuration value.
-Throughput: Small stack-allocated builder value with optional filter String.
+Timeout: Zero runtime blocking.
+Throughput: Zero heap allocation for default options and oversized invalid filter directives.
 
 Error Handling:
-- Filter directive byte limits and printable ASCII hygiene are validated fail-closed when passed to init_global_tracing or with_captured_tracing.
+- Oversized directives (> MAX_ALLOWED_FILTER_BYTES) mark ExceededHardCeiling without copying.
+- Per-instance max_filter_bytes, printable ASCII, EnvFilter syntax, and with_ansi(true) fail closed on bootstrap.
 
 Fields:
-- default_level (private TelemetryLevel): fallback severity when filter_directive is None.
-- filter_directive (private Option<String>): optional EnvFilter directive bounded by limits.max_filter_bytes().
-- format (private TelemetryFormat): selected structured output format.
-- with_ansi (private bool): enables ANSI escape sequences when true (defaults false).
-- with_target (private bool): includes Rust module targets when true (defaults true).
-- with_thread_ids (private bool): includes OS thread identifiers when true (defaults false).
-- limits (private TelemetryLimits): validated filter byte-length limit configuration.
+- default_level (private TelemetryLevel): fallback severity threshold when no directive is set.
+- filter_directive (private FacadeFilterDirectiveState): bounded optional EnvFilter directive state.
+- format (private TelemetryFormat): selected output formatter (Compact, Full, or opt-in Json).
+- with_ansi (private bool): ANSI color escape toggle (must remain false unless ANSI support is built in).
+- with_target (private bool): whether Rust module targets are rendered on log lines.
+- with_thread_ids (private bool): whether OS thread identifiers are rendered on log lines.
+- limits (private TelemetryLimits): validated per-instance filter byte cap and telemetry limits.
 
 Methods:
 - new() -> Self
@@ -2185,7 +2470,7 @@ Generics:
 None - SubscriberOptions declares no generic type parameters.
 
 Lifetimes:
-None - SubscriberOptions owns its optional filter directive String.
+None - SubscriberOptions owns its bounded directive state.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -2200,7 +2485,7 @@ Related_tickets: N/A
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriberOptions {
     default_level: TelemetryLevel,
-    filter_directive: Option<String>,
+    filter_directive: FacadeFilterDirectiveState,
     format: TelemetryFormat,
     with_ansi: bool,
     with_target: bool,
@@ -2357,7 +2642,7 @@ impl SubscriberOptions {
     pub const fn new() -> Self {
         Self {
             default_level: TelemetryLevel::Info,
-            filter_directive: None,
+            filter_directive: FacadeFilterDirectiveState::Unset,
             format: TelemetryFormat::Compact,
             with_ansi: false,
             with_target: true,
@@ -2514,7 +2799,11 @@ impl SubscriberOptions {
     */
     #[must_use]
     pub fn with_filter_directive(mut self, directive: &str) -> Self {
-        self.filter_directive = Some(directive.to_string());
+        if directive.len() > MAX_ALLOWED_FILTER_BYTES {
+            self.filter_directive = FacadeFilterDirectiveState::ExceededHardCeiling;
+        } else {
+            self.filter_directive = FacadeFilterDirectiveState::Value(directive.to_string());
+        }
         self
     }
 
@@ -2956,7 +3245,7 @@ Domain_expert: Sonny (Product Owner)
 Related_tickets: N/A
 */
 pub fn init_global_tracing(options: &SubscriberOptions) -> Result<(), ObservabilityError> {
-    let upstream = to_upstream_options(options);
+    let upstream = to_upstream_options(options)?;
     upstream_init_global_tracing(&upstream).map_err(map_error)
 }
 
@@ -3023,7 +3312,7 @@ pub fn with_captured_tracing<F>(
 where
     F: FnOnce(),
 {
-    let upstream = to_upstream_options(options);
+    let upstream = to_upstream_options(options)?;
     upstream_with_captured_tracing(&upstream, action).map_err(map_error)
 }
 
@@ -3155,6 +3444,7 @@ const fn map_error(err: UpstreamError) -> ObservabilityError {
             ObservabilityError::SubscriberAlreadyInitialized
         }
         UpstreamError::SubscriberInitFailed => ObservabilityError::SubscriberInitFailed,
+        UpstreamError::UnsupportedConfiguration => ObservabilityError::UnsupportedConfiguration,
     }
 }
 
@@ -3221,43 +3511,50 @@ fn map_limits(limits: TelemetryLimits) -> UpstreamTelemetryLimits {
         .and_then(|l| l.with_max_span_depth(limits.max_span_depth()))
         .and_then(|l| l.with_max_correlation_id_bytes(limits.max_correlation_id_bytes()))
         .and_then(|l| l.with_max_recorded_events(limits.max_recorded_events()))
+        .and_then(|l| l.with_max_recorded_bytes(limits.max_recorded_bytes()))
         .and_then(|l| l.with_max_filter_bytes(limits.max_filter_bytes()))
         .unwrap_or_else(|_| UpstreamTelemetryLimits::default_limits())
 }
 
 /*
-Purpose: Translates local SubscriberOptions cleanly into pinned
-hachi_observability::SubscriberOptions preserving fallback severity, optional filter
-directive string, TelemetryFormat renderer selection, ANSI, target, and thread-ID display
-toggles, and validated TelemetryLimits budgets so bootstrap calls delegate cleanly without
-exposing external builder types across workspace boundaries.
+Purpose: Validates local SubscriberOptions fail-closed before performing any heap allocation
+and translates valid configurations into pinned hachi_observability::SubscriberOptions
+preserving fallback severity, optional bounded EnvFilter directive text, TelemetryFormat
+renderer selection, module target and thread-ID display flags, and validated
+TelemetryLimits safety budgets so subscriber bootstrap delegates cleanly behind this
+single-owner infrastructure facade without leaking external builder types across backend,
+SDK, or runtime workspace layers.
 
 Usage Context:
 Private helper called by init_global_tracing and with_captured_tracing immediately prior to
 invoking hachi-observability subscriber initialization functions.
 
 Transformation Logic:
-Constructs UpstreamSubscriberOptions::new() populated with the mapped fallback level,
-output format, ANSI, target, and thread-ID boolean toggles, and mapped TelemetryLimits, then
-conditionally clones the borrowed filter_directive slice when configured.
+1. Reject options.with_ansi == true immediately with UnsupportedConfiguration.
+2. Validate filter_directive against ExceededHardCeiling, limits.max_filter_bytes(), non-empty,
+   and printable ASCII BEFORE allocating UpstreamSubscriberOptions.
+3. Construct UpstreamSubscriberOptions populated with mapped fields and validated directive.
 
 Parameters:
-- options: Borrowed local SubscriberOptions configuration to translate.
+- options: Borrowed local SubscriberOptions configuration to validate and translate.
 
 Return Value:
-Returns an owned UpstreamSubscriberOptions instance faithfully preserving every display flag,
-format choice, TelemetryLimits budget, and optional filter directive for upstream bootstrap.
+Returns Ok(UpstreamSubscriberOptions) preserving every valid display flag, format choice,
+TelemetryLimits budget, and optional filter directive, or Err(ObservabilityError) before any
+heap allocation when ANSI or filter validation fails.
 
 Side Effects:
-Allocates a bounded String copy only when options.filter_directive is Some, performing zero I/O.
+Allocates a bounded String copy strictly after validation succeeds; performs zero I/O or
+allocations on validation errors.
 
 Error Handling:
-Infallible structural option translation that never fails; strict filter byte-length limits,
-printable ASCII hygiene, and EnvFilter syntax validation execute fail-closed inside
-hachi_observability bootstrap functions.
+Fails closed prior to allocating upstream configuration objects by returning
+ObservabilityError::UnsupportedConfiguration whenever options.with_ansi is enabled in a build
+without ANSI support and returning ObservabilityError::InvalidFilterDirective whenever the
+directive exceeded hard ceilings, per-instance max_filter_bytes, or printable ASCII rules.
 
 Panics:
-Never panics; copies only validated flags, Copy enums, and an optional UTF-8 string slice.
+Never panics; every invalid configuration path returns a typed domain ObservabilityError.
 
 Thread Safety:
 Pure stateless translation function borrowing an immutable SubscriberOptions reference; safely
@@ -3267,7 +3564,7 @@ Generics:
 None - to_upstream_options declares no generic type parameters.
 
 Lifetimes:
-Borrows options only for the duration of constructing UpstreamSubscriberOptions.
+Borrows options only for the duration of validating and constructing UpstreamSubscriberOptions.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -3279,63 +3576,86 @@ Review_date: N/A
 Domain_expert: Sonny (Product Owner)
 Related_tickets: N/A
 */
-fn to_upstream_options(options: &SubscriberOptions) -> UpstreamSubscriberOptions {
+fn to_upstream_options(
+    options: &SubscriberOptions,
+) -> Result<UpstreamSubscriberOptions, ObservabilityError> {
+    if options.with_ansi {
+        return Err(ObservabilityError::UnsupportedConfiguration);
+    }
+    let validated_directive = match &options.filter_directive {
+        FacadeFilterDirectiveState::Unset => None,
+        FacadeFilterDirectiveState::ExceededHardCeiling => {
+            return Err(ObservabilityError::InvalidFilterDirective);
+        }
+        FacadeFilterDirectiveState::Value(directive) => {
+            if directive.is_empty()
+                || directive.len() > options.limits.max_filter_bytes()
+                || directive.trim().is_empty()
+                || !directive.bytes().all(|b| (0x20..=0x7E).contains(&b))
+            {
+                return Err(ObservabilityError::InvalidFilterDirective);
+            }
+            Some(directive.as_str())
+        }
+    };
     let mut upstream = UpstreamSubscriberOptions::new()
         .with_default_level(map_level(options.default_level))
         .with_format(options.format)
-        .with_ansi(options.with_ansi)
+        .with_ansi(false)
         .with_target(options.with_target)
         .with_thread_ids(options.with_thread_ids)
         .with_limits(map_limits(options.limits));
-    if let Some(directive) = options.filter_directive.as_deref() {
+    if let Some(directive) = validated_directive {
         upstream = upstream.with_filter_directive(directive);
     }
-    upstream
+    Ok(upstream)
 }
 
 /*
-Purpose: Builds an UpstreamTelemetryLimits instance accommodating every already-validated
-local domain byte length ceiling while setting max_attributes_per_record to the exact
-retained_attrs count so already-bounded domain TelemetryEvent and SpanContext records
-translate losslessly across the single-owner facade boundary without double truncation or
-dropped-attribute skew.
+Purpose: Projects a single already-validated, control-character-sanitized, and automatically
+sensitive-key-redacted local domain TelemetryAttribute by reference into a zero-allocation
+Copy hachi_observability::BorrowedAttribute so TracingTelemetry::emit and
+TracingTelemetry::with_span forward attributes lazily into pinned upstream borrowed tracing
+adapters with zero String clones, zero Vec copies, zero synthetic dropped-attribute replay
+caps, and exact dropped-attribute preservation across backend, SDK, and runtime targets.
 
 Usage Context:
-Private helper called exclusively by convert_event and convert_span immediately before
-translating validated local domain TelemetryEvent or SpanContext records for tracing output.
+Private zero-copy projection helper passed to Iterator::map inside TracingTelemetry::emit
+and lazily inside TracingTelemetry::with_span strictly after severity and span-depth gates pass.
 
 Transformation Logic:
-Clamps retained_attrs strictly into 1..=MAX_ALLOWED_ATTRIBUTES_PER_RECORD and sets upstream
-key, value, message, span name, and correlation ID ceilings to MAX_ALLOWED_* so validated
-records preserve every character and exact overflow count cleanly.
+Borrows the validated attribute key slice directly via attr.key() without copying and
+exhaustively matches attr.value() across Text, Int, Uint, Bool, and Redacted into the exact
+corresponding Copy UpstreamBorrowedAttributeValue variant so redacted keys stay
+UpstreamBorrowedAttributeValue::Redacted with zero secret exposure or heap allocation.
 
 Parameters:
-- retained_attrs: Exact count of attributes stored on the local event or span record.
+- attr: Borrowed validated local domain TelemetryAttribute to project without allocation.
 
 Return Value:
-Returns an UpstreamTelemetryLimits Copy struct configured with exact attribute capacity and
-maximal byte ceilings so already-validated domain records translate losslessly without panics.
+Returns a Copy UpstreamBorrowedAttribute referencing attr's key and scalar or borrowed text
+value directly with zero heap allocations or secret exposure.
 
 Side Effects:
-Pure stack-value computation performing zero heap allocations, zero locking, and zero I/O.
+Pure zero-allocation stack projection performing zero heap writes, locks, or I/O.
 
 Error Handling:
-Clamps attribute capacity strictly within valid upstream hard bounds before chaining with_*
-builders and falls back deterministically to default limits on any unreachable validation
-mismatch without panicking.
+Infallible exhaustive match over all five closed AttributeValue variants preserving exact
+key borrows, numeric scalars, booleans, text slices, and redacted placeholders with zero
+fallible branches, zero runtime error conditions, and zero precision loss.
 
 Panics:
-Never panics; all range clamping and fallback paths are total and infallible.
+Never panics; operates strictly on borrowed slices and primitive Copy scalars.
 
 Thread Safety:
-Pure stateless stack-value helper touching zero shared state; safely callable concurrently
-across all threads without synchronization.
+Pure stateless projection reading only an immutable TelemetryAttribute reference; safely
+callable concurrently from any thread without synchronization.
 
 Generics:
-None - lossless_record_limits declares no generic type parameters.
+None - map_borrowed_attribute declares no generic type parameters.
 
 Lifetimes:
-None - operates strictly on primitive usize and Copy limit structs.
+Ties the returned UpstreamBorrowedAttribute lifetime directly to the borrowed TelemetryAttribute.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -3347,177 +3667,16 @@ Review_date: N/A
 Domain_expert: Sonny (Product Owner)
 Related_tickets: N/A
 */
-fn lossless_record_limits(retained_attrs: usize) -> UpstreamTelemetryLimits {
-    let cap = retained_attrs.clamp(1, hachi_observability::MAX_ALLOWED_ATTRIBUTES_PER_RECORD);
-    UpstreamTelemetryLimits::default_limits()
-        .with_max_attributes_per_record(cap)
-        .and_then(|l| l.with_max_key_bytes(MAX_ALLOWED_KEY_BYTES))
-        .and_then(|l| l.with_max_value_bytes(MAX_ALLOWED_VALUE_BYTES))
-        .and_then(|l| l.with_max_message_bytes(MAX_ALLOWED_MESSAGE_BYTES))
-        .and_then(|l| l.with_max_span_name_bytes(MAX_ALLOWED_SPAN_NAME_BYTES))
-        .and_then(|l| l.with_max_correlation_id_bytes(MAX_ALLOWED_CORRELATION_ID_BYTES))
-        .unwrap_or_else(|_| UpstreamTelemetryLimits::default_limits())
-}
-
-/*
-Purpose: Bridges nominal local domain TelemetryEvent instances losslessly into pinned
-hachi_observability::TelemetryEvent instances inside TracingTelemetry::emit strictly after
-confirming the active subscriber accepts event.level(), keeping raw secret bytes completely
-absent for redacted attributes and preserving exact target, sanitized message, correlation
-ID, and dropped-attribute accounting across the facade boundary.
-
-Usage Context:
-Private conversion helper invoked by TracingTelemetry::emit strictly after verifying that
-the active tracing subscriber accepts event.level().
-
-Transformation Logic:
-1. Construct UpstreamTelemetryEvent::with_limits sized via lossless_record_limits.
-2. Attach optional UpstreamCorrelationId when present.
-3. Replay each AttributeValue (passing empty text for Redacted so sensitive keys stay redacted) and up to 1024 dropped-attribute increments.
-
-Parameters:
-- event: Borrowed validated local domain TelemetryEvent to convert.
-
-Return Value:
-Returns Some(UpstreamTelemetryEvent) preserving exact severity, target, sanitized message,
-correlation ID, redacted attributes, and dropped-attribute count, or None on unreachable
-limit mismatch.
-
-Side Effects:
-Allocates a bounded translated UpstreamTelemetryEvent only when the active tracing subscriber
-accepts event.level(), performing zero I/O or shared state mutation.
-
-Error Handling:
-Propagates every fallible upstream builder Result cleanly through Option via .ok()? so any
-unreachable cross-version limit mismatch degrades gracefully to None instead of panicking
-inside structured telemetry emission.
-
-Panics:
-Never panics; every fallible upstream builder step propagates cleanly through Option.
-
-Thread Safety:
-Pure stateless converter reading only an immutable TelemetryEvent reference; safely callable
-concurrently from any thread without synchronization.
-
-Generics:
-None - convert_event declares no generic type parameters.
-
-Lifetimes:
-Borrows event only for the duration of constructing UpstreamTelemetryEvent.
-
-Stakeholders:
-Created_on: 20th-Dec-2026
-Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
-Reviewed_by: Tyler (Senior Domain Architect)
-Review_date: N/A
-Domain_expert: Sonny (Product Owner)
-Related_tickets: N/A
-*/
-fn convert_event(event: &TelemetryEvent) -> Option<UpstreamTelemetryEvent> {
-    let limits = lossless_record_limits(event.attributes().len());
-    let mut out = UpstreamTelemetryEvent::with_limits(
-        map_level(event.level()),
-        event.target(),
-        event.message(),
-        limits,
-    )
-    .ok()?;
-    if let Some(corr) = event.correlation_id()
-        && let Ok(up_corr) = UpstreamCorrelationId::with_limits(corr.as_str(), limits)
-    {
-        out = out.with_correlation_id(up_corr);
+fn map_borrowed_attribute(attr: &TelemetryAttribute) -> UpstreamBorrowedAttribute<'_> {
+    let value = match attr.value() {
+        AttributeValue::Text(s) => UpstreamBorrowedAttributeValue::Text(s.as_str()),
+        AttributeValue::Int(v) => UpstreamBorrowedAttributeValue::Int(*v),
+        AttributeValue::Uint(v) => UpstreamBorrowedAttributeValue::Uint(*v),
+        AttributeValue::Bool(v) => UpstreamBorrowedAttributeValue::Bool(*v),
+        AttributeValue::Redacted => UpstreamBorrowedAttributeValue::Redacted,
+    };
+    UpstreamBorrowedAttribute {
+        key: attr.key(),
+        value,
     }
-    for attr in event.attributes() {
-        out = match attr.value() {
-            AttributeValue::Text(s) => out.with_text_attr(attr.key(), s).ok()?,
-            AttributeValue::Int(v) => out.with_int_attr(attr.key(), *v).ok()?,
-            AttributeValue::Uint(v) => out.with_uint_attr(attr.key(), *v).ok()?,
-            AttributeValue::Bool(v) => out.with_bool_attr(attr.key(), *v).ok()?,
-            AttributeValue::Redacted => out.with_text_attr(attr.key(), "").ok()?,
-        };
-    }
-    for _ in 0..event.dropped_attributes().min(1_024) {
-        out = out.with_bool_attr("dropped", true).ok()?;
-    }
-    Some(out)
-}
-
-/*
-Purpose: Bridges nominal local domain SpanContext instances losslessly into pinned
-hachi_observability::SpanContext instances inside TracingTelemetry::with_span strictly after
-confirming the active subscriber accepts span.level(), keeping raw secret bytes completely
-absent for redacted attributes and preserving exact span name, correlation ID, and
-dropped-attribute accounting across the facade boundary.
-
-Usage Context:
-Private conversion helper invoked by TracingTelemetry::with_span strictly after verifying
-that the active tracing subscriber accepts span.level().
-
-Transformation Logic:
-1. Construct UpstreamSpanContext::with_limits sized via lossless_record_limits.
-2. Attach optional UpstreamCorrelationId when present.
-3. Replay each AttributeValue (passing empty text for Redacted so sensitive keys stay redacted) and up to 1024 dropped-attribute increments.
-
-Parameters:
-- span: Borrowed validated local domain SpanContext to convert.
-
-Return Value:
-Returns Some(UpstreamSpanContext) preserving exact severity, span name, correlation ID,
-redacted attributes, and dropped-attribute count, or None on unreachable limit mismatch.
-
-Side Effects:
-Allocates a bounded translated UpstreamSpanContext only when the active tracing subscriber
-accepts span.level(), performing zero I/O or shared state mutation.
-
-Error Handling:
-Converts upstream validation Result via .ok()? returning None gracefully so callers fall back
-to executing action inline rather than panicking on any unreachable cross-version limit mismatch.
-
-Panics:
-Never panics; every fallible upstream builder step propagates cleanly through Option.
-
-Thread Safety:
-Pure stateless converter reading only an immutable SpanContext reference; safely callable
-concurrently from any thread without synchronization.
-
-Generics:
-None - convert_span declares no generic type parameters.
-
-Lifetimes:
-Borrows span only for the duration of constructing UpstreamSpanContext.
-
-Stakeholders:
-Created_on: 20th-Dec-2026
-Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
-Reviewed_by: Tyler (Senior Domain Architect)
-Review_date: N/A
-Domain_expert: Sonny (Product Owner)
-Related_tickets: N/A
-*/
-fn convert_span(span: &SpanContext) -> Option<UpstreamSpanContext> {
-    let limits = lossless_record_limits(span.attributes().len());
-    let mut out =
-        UpstreamSpanContext::with_limits(map_level(span.level()), span.name(), limits).ok()?;
-    if let Some(corr) = span.correlation_id()
-        && let Ok(up_corr) = UpstreamCorrelationId::with_limits(corr.as_str(), limits)
-    {
-        out = out.with_correlation_id(up_corr);
-    }
-    for attr in span.attributes() {
-        out = match attr.value() {
-            AttributeValue::Text(s) => out.with_text_attr(attr.key(), s).ok()?,
-            AttributeValue::Int(v) => out.with_int_attr(attr.key(), *v).ok()?,
-            AttributeValue::Uint(v) => out.with_uint_attr(attr.key(), *v).ok()?,
-            AttributeValue::Bool(v) => out.with_bool_attr(attr.key(), *v).ok()?,
-            AttributeValue::Redacted => out.with_text_attr(attr.key(), "").ok()?,
-        };
-    }
-    for _ in 0..span.dropped_attributes().min(1_024) {
-        out = out.with_bool_attr("dropped", true).ok()?;
-    }
-    Some(out)
 }

@@ -121,30 +121,38 @@ impl WorkspaceStore for FsWorkspaceStore {
                 }
             }
 
-            // Read declared owners from `<ws>/dependency-owners.toml` if present.
+            // Read declared owners from `<ws>/dependency-owners.toml` if present
+            // (supporting both catalog `owns_external` and SDK rulebook `external` keys).
             let mut recorded_external: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let owners_path = ws_dir.join("dependency-owners.toml");
             if let Ok(raw) = fs::read_to_string(&owners_path)
                 && let Ok(table) = raw.parse::<toml::Table>()
                 && let Some(owners) = table.get("owners").and_then(toml::Value::as_table)
             {
-                for (_k, v) in owners {
+                for (k, v) in owners {
                     if let Some(tbl) = v.as_table() {
                         let cpath = tbl
                             .get("crate_path")
                             .and_then(toml::Value::as_str)
-                            .unwrap_or_default();
-                        let exts: Vec<String> = tbl
-                            .get("owns_external")
-                            .and_then(toml::Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| x.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                // Support SDK rulebook key form `[owners.shared-<cap>-<layer>]`
+                                // when `crate_path` is omitted.
+                                k.strip_prefix("shared-")
+                                    .and_then(|rest| rest.rsplit_once('-'))
+                                    .map(|(cap, layer)| format!("crates/shared/{cap}/{layer}"))
+                                    .unwrap_or_default()
+                            });
+                        let mut exts: BTreeSet<String> = BTreeSet::new();
+                        for field in ["owns_external", "external"] {
+                            if let Some(arr) = tbl.get(field).and_then(toml::Value::as_array) {
+                                for item in arr.iter().filter_map(toml::Value::as_str) {
+                                    exts.insert(item.replace('_', "-"));
+                                }
+                            }
+                        }
                         if !cpath.is_empty() {
-                            recorded_external.insert(cpath.to_string(), exts);
+                            recorded_external.entry(cpath).or_default().extend(exts);
                         }
                     }
                 }
@@ -455,67 +463,85 @@ impl WorkspaceStore for FsWorkspaceStore {
         let ws_cargo_rel = format!("{workspace_root}/Cargo.toml");
         if let Some(raw) = self.read_file(&ws_cargo_rel)?
             && let Ok(table) = raw.parse::<toml::Table>()
-            && let Some(ws) = table.get("workspace").and_then(toml::Value::as_table)
         {
-            if let Some(members) = ws.get("members").and_then(toml::Value::as_array) {
-                snap.workspace_members = members
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-            }
-            if let Some(pkg) = ws.get("package").and_then(toml::Value::as_table) {
-                snap.workspace_package = WorkspacePackageFields {
-                    has_version: pkg.contains_key("version"),
-                    has_edition: pkg.contains_key("edition"),
-                    has_rust_version: pkg.contains_key("rust-version"),
-                    has_license: pkg.contains_key("license"),
-                };
-            }
-            if let Some(deps) = ws.get("dependencies").and_then(toml::Value::as_table) {
-                for (k, v) in deps {
-                    let obs = match v {
-                        toml::Value::String(ver) => WorkspaceDepObserved {
-                            version: Some(ver.clone()),
-                            ..Default::default()
-                        },
-                        toml::Value::Table(tbl) => WorkspaceDepObserved {
-                            version: tbl
-                                .get("version")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            git: tbl
-                                .get("git")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            rev: tbl
-                                .get("rev")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            path: tbl
-                                .get("path")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            package_alias: tbl
-                                .get("package")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            default_features: tbl
-                                .get("default-features")
-                                .and_then(toml::Value::as_bool),
-                            features: tbl
-                                .get("features")
-                                .and_then(toml::Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(str::to_string))
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
-                        },
-                        _ => WorkspaceDepObserved::default(),
-                    };
-                    snap.workspace_dep_keys.insert(k.clone(), obs);
+            if let Some(ws) = table.get("workspace").and_then(toml::Value::as_table) {
+                if let Some(members) = ws.get("members").and_then(toml::Value::as_array) {
+                    snap.workspace_members = members
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
                 }
+                if let Some(pkg) = ws.get("package").and_then(toml::Value::as_table) {
+                    snap.workspace_package = WorkspacePackageFields {
+                        has_version: pkg.contains_key("version"),
+                        has_edition: pkg.contains_key("edition"),
+                        has_rust_version: pkg.contains_key("rust-version"),
+                        rust_version: pkg
+                            .get("rust-version")
+                            .and_then(toml::Value::as_str)
+                            .map(str::to_string),
+                        has_license: pkg.contains_key("license"),
+                    };
+                }
+                if let Some(deps) = ws.get("dependencies").and_then(toml::Value::as_table) {
+                    for (k, v) in deps {
+                        let obs = match v {
+                            toml::Value::String(ver) => WorkspaceDepObserved {
+                                version: Some(ver.clone()),
+                                ..Default::default()
+                            },
+                            toml::Value::Table(tbl) => WorkspaceDepObserved {
+                                version: tbl
+                                    .get("version")
+                                    .and_then(toml::Value::as_str)
+                                    .map(str::to_string),
+                                git: tbl
+                                    .get("git")
+                                    .and_then(toml::Value::as_str)
+                                    .map(str::to_string),
+                                rev: tbl
+                                    .get("rev")
+                                    .and_then(toml::Value::as_str)
+                                    .map(str::to_string),
+                                path: tbl
+                                    .get("path")
+                                    .and_then(toml::Value::as_str)
+                                    .map(str::to_string),
+                                package_alias: tbl
+                                    .get("package")
+                                    .and_then(toml::Value::as_str)
+                                    .map(str::to_string),
+                                default_features: tbl
+                                    .get("default-features")
+                                    .and_then(toml::Value::as_bool),
+                                features: tbl
+                                    .get("features")
+                                    .and_then(toml::Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                            },
+                            _ => WorkspaceDepObserved::default(),
+                        };
+                        snap.workspace_dep_keys.insert(k.clone(), obs);
+                    }
+                }
+            }
+            if table.contains_key("package") {
+                let (pkg, edges) = parse_crate_package_and_edges(&table);
+                if pkg.name.is_some()
+                    || pkg.rust_version.is_some()
+                    || pkg.version_workspace
+                    || pkg.edition_workspace
+                    || pkg.rust_version_workspace
+                    || pkg.license_workspace
+                {
+                    snap.crate_packages.insert(".".to_string(), pkg);
+                }
+                snap.crate_dep_edges.insert(".".to_string(), edges);
             }
         }
 
@@ -532,6 +558,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                     Ok(table) => {
                         let (pkg, edges) = parse_crate_package_and_edges(&table);
                         if pkg.name.is_some()
+                            || pkg.rust_version.is_some()
                             || pkg.version_workspace
                             || pkg.edition_workspace
                             || pkg.rust_version_workspace
@@ -604,15 +631,19 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 .get("mode")
                                 .and_then(toml::Value::as_str)
                                 .map(str::to_string),
-                            owns_external: tbl
-                                .get("owns_external")
-                                .and_then(toml::Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(str::to_string))
-                                        .collect()
-                                })
-                                .unwrap_or_default(),
+                            owns_external: {
+                                let mut exts = Vec::new();
+                                for field in ["owns_external", "external"] {
+                                    if let Some(arr) =
+                                        tbl.get(field).and_then(toml::Value::as_array)
+                                    {
+                                        for item in arr.iter().filter_map(toml::Value::as_str) {
+                                            exts.push(item.to_string());
+                                        }
+                                    }
+                                }
+                                exts
+                            },
                         },
                     );
                 }
@@ -749,6 +780,10 @@ fn parse_crate_package_and_edges(
         CratePackageObserved {
             name: pkg
                 .get("name")
+                .and_then(toml::Value::as_str)
+                .map(str::to_string),
+            rust_version: pkg
+                .get("rust-version")
                 .and_then(toml::Value::as_str)
                 .map(str::to_string),
             version_workspace: inherits("version"),
@@ -905,7 +940,8 @@ fn inspect_crate_manifest(
                 .and_then(toml::Value::as_str)
                 .map(str::to_string)
                 .or_else(|| ws_aliases.get(k).cloned())
-                .unwrap_or_else(|| k.clone());
+                .unwrap_or_else(|| k.clone())
+                .replace('_', "-");
             let is_local_shared = resolved.starts_with("shared-")
                 || v.as_table().is_some_and(|t| t.contains_key("path"));
             if !is_local_shared && resolved != "thiserror" {
@@ -913,7 +949,13 @@ fn inspect_crate_manifest(
             }
         }
     };
-    for section in ["dependencies", "build-dependencies", "build_dependencies"] {
+    for section in [
+        "dependencies",
+        "build-dependencies",
+        "build_dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+    ] {
         if let Some(deps) = table.get(section).and_then(toml::Value::as_table) {
             collect_deps(deps);
         }
@@ -921,7 +963,13 @@ fn inspect_crate_manifest(
     if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
         for (_cfg, tbl) in targets {
             if let Some(target_tbl) = tbl.as_table() {
-                for section in ["dependencies", "build-dependencies", "build_dependencies"] {
+                for section in [
+                    "dependencies",
+                    "build-dependencies",
+                    "build_dependencies",
+                    "dev-dependencies",
+                    "dev_dependencies",
+                ] {
                     if let Some(deps) = target_tbl.get(section).and_then(toml::Value::as_table) {
                         collect_deps(deps);
                     }

@@ -42,11 +42,12 @@ pub struct OwnerEntrySpec {
 }
 
 /// Which `[workspace.package]` fields the consumer workspace actually defines for inheritance.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspacePackageFields {
     pub has_version: bool,
     pub has_edition: bool,
     pub has_rust_version: bool,
+    pub rust_version: Option<String>,
     pub has_license: bool,
 }
 
@@ -54,6 +55,7 @@ pub struct WorkspacePackageFields {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CratePackageObserved {
     pub name: Option<String>,
+    pub rust_version: Option<String>,
     pub version_workspace: bool,
     pub edition_workspace: bool,
     pub rust_version_workspace: bool,
