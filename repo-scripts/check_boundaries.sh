@@ -9346,6 +9346,8 @@ while IFS=$'\t' read -r src_proj file; do
             *)
               if [[ "$proj" == :sdk:testing && "$src_proj" == :sdk:*:api ]]; then
                 violation "$file:$lineno: $src_proj may not depend on :sdk:testing even in tests (S-68)"
+              elif [[ "$src_proj" == :sdk:* && "$is_test" == 1 ]] && is_api_cfg "$cfg"; then
+                violation "$file:$lineno: $src_proj may not export SDK test fakes $proj via $cfg (S-68)"
               elif [[ "$proj" == :sdk:testing-android && "$is_test" == 1 &&
                       ( "$src_proj" == :sdk:kernel || "$src_proj" == :sdk:*:domain ||
                         "$src_proj" == :sdk:*:application || "$src_proj" == :sdk:shared:common:infrastructure ||
@@ -9468,6 +9470,8 @@ while IFS=$'\t' read -r src_proj file; do
           elif [ "$src_proj" = ":sdk:fixture" ]; then
             if [ "$proj" != ":sdk:runtime" ]; then
               violation "$file:$lineno: :sdk:fixture may depend only on :sdk:runtime, not $proj (S-68)"
+            elif is_api_cfg "$cfg"; then
+              violation "$file:$lineno: :sdk:fixture may not export :sdk:runtime via $cfg (S-68)"
             fi
           elif [ "$src_proj" = ":sdk:testing-android" ]; then
             if [ "$proj" != ":sdk:kernel" ] && [ "$proj" != ":sdk:shared:common:api" ] &&

@@ -6428,6 +6428,21 @@ class RepositoryScriptTests(unittest.TestCase):
         self.write_files({settings: 'fileTree("sources").matching { include(":sdk:shared:ffi") }'})
         self.check_script("check_boundaries.sh", 0)
 
+    def test_sdk_test_fakes_and_fixture_are_not_exported(self):
+        private_edges = {
+            "android/sdk/books/domain/build.gradle.kts": 'testImplementation(project(":sdk:testing"))',
+            "android/sdk/books/api/build.gradle.kts": 'androidTestImplementation(project(":sdk:testing-android"))',
+            "android/sdk/runtime/build.gradle.kts": 'testImplementation(project(":sdk:testing-android"))',
+            "android/sdk/fixture/build.gradle.kts": 'implementation(project(":sdk:runtime"))',
+        }
+        self.write_files(private_edges)
+        self.check_script("check_boundaries.sh", 0)
+        self.write_files({path: line.replace("Implementation", "Api").replace("implementation", "api")
+                          for path, line in private_edges.items()})
+        output = self.check_script("check_boundaries.sh", 1)
+        violations = [line.split(": ")[1] for line in output if line.startswith("VIOLATION:")]
+        self.assertCountEqual(violations, [f"{path}:1" for path in private_edges])
+
     def test_runtime_constraints_and_implementation_do_not_export_projects(self):
         projects = (":sdk:agent:api", ":sdk:kernel", ":sdk:shared:common:api")
         self.write_files({
