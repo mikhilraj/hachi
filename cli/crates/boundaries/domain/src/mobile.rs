@@ -255,6 +255,82 @@ fn watch_violation(target: &str, file: &str, module: &str) -> Option<&'static st
     (!allowed).then_some("watchOS import is outside this target's allowed dependencies")
 }
 
+/// Production SDK visibility can be checked from an import alone, including
+/// generated bridges and test products omitted from a partial package graph.
+pub fn swift_product_problem(path: &str, module: &str) -> Option<&'static str> {
+    let (workspace, source) = path.strip_suffix(".swift")?.split_once("/Sources/")?;
+    let (target, _) = source.split_once('/')?;
+    if module == target {
+        return None;
+    }
+    let allowed = match workspace {
+        "ios/swift-sdk" => {
+            let (project, role) = target.split_once("Sdk")?;
+            if project.is_empty() || role.starts_with("FFI") {
+                return None;
+            }
+            let suffix = module.strip_prefix(project)?;
+            if matches!(suffix, "Core" | "CoreFFI") || suffix.starts_with("SdkFFI") {
+                role == "SharedFFIInfrastructure"
+            } else {
+                let dep = suffix.strip_prefix("Sdk")?;
+                match role {
+                    "CommonApi"
+                    | "SharedGateDomain"
+                    | "SharedCommonInfrastructure"
+                    | "SharedObservabilityDomain" => dep == "Kernel",
+                    "SharedObservabilityApplication" => {
+                        matches!(dep, "Kernel" | "SharedObservabilityDomain")
+                    }
+                    "SharedObservabilityInfrastructure" => matches!(
+                        dep,
+                        "Kernel" | "SharedObservabilityDomain" | "SharedObservabilityApplication"
+                    ),
+                    "Testing" => {
+                        matches!(dep, "Kernel" | "SharedCoreDomain" | "SharedGateDomain")
+                            || !dep.starts_with("Shared") && dep.ends_with("Domain")
+                    }
+                    "TestingSurfaces" => {
+                        dep == "Kernel" || !dep.starts_with("Shared") && dep.ends_with("Api")
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        "ios/swift-app" | "macos/macos-app" => {
+            let project = app_project(target)?;
+            let role = target.strip_prefix(project)?;
+            let suffix = module.strip_prefix(project)?;
+            if matches!(suffix, "Core" | "CoreFFI") {
+                return Some("an app cannot import the SDK binary or its Clang bridge");
+            }
+            let dep = suffix.strip_prefix("Sdk")?;
+            let ios = workspace == "ios/swift-app";
+            match role {
+                "CoreCommon" => dep == "Kernel" || (!ios && dep == "CommonApi"),
+                "CoreTesting" => matches!(dep, "" | "Kernel" | "TestingSurfaces"),
+                "AppShell" | "CoreUI" => dep.is_empty(),
+                "CoreSurface" => ios && dep.is_empty(),
+                _ if role.starts_with("Feature") => {
+                    dep.is_empty() && !(ios && role.ends_with("Extension"))
+                }
+                _ => false,
+            }
+        }
+        "ios/watchos-app" => {
+            let (project, _) = target.rsplit_once("Watch")?;
+            if project.is_empty() {
+                return None;
+            }
+            let name = module.strip_prefix(project)?;
+            !name.starts_with("Sdk") && !matches!(name, "Core" | "CoreFFI")
+        }
+        _ => return None,
+    };
+    (!allowed)
+        .then_some("SDK product or bridge is outside the source target's allowed dependencies")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

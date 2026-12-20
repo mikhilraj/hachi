@@ -10,13 +10,61 @@ pub fn placement(target: &str, path: &str) -> Option<String> {
         ext,
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
     );
+    if ext == "rs" {
+        return cargo_slot(path);
+    }
+    match (target, ext) {
+        ("kotlin-sdk" | "kotlin-app" | "wear-app", "kt") => {
+            let project = crate::android::source_project(path)?;
+            return crate::android::project_problem(&project).or_else(|| {
+                let local = project.strip_prefix(":wear").unwrap_or(&project);
+                local
+                    .strip_prefix(":feature:")?
+                    .contains(':')
+                    .then(|| format!("presentation features own one project, not {project}"))
+            });
+        }
+        ("python-worker", "py") => {
+            let source = crate::worker::Source::locate(path)?.ok()?;
+            if matches!(source.file, "__init__.py" | "main.py")
+                || matches!(
+                    source.file.split_once('/'),
+                    Some((
+                        "api" | "application" | "infrastructure" | "constants" | "observability",
+                        _
+                    ))
+                )
+            {
+                return None;
+            }
+            return Some(
+                "worker source outside its package layers or main.py composition root".into(),
+            );
+        }
+        ("swift-sdk", "swift") => {
+            let (name, _) = path
+                .strip_prefix("ios/swift-sdk/Sources/")?
+                .split_once('/')?;
+            return crate::apple::flat_shared(name).then(|| {
+                format!("flat shared Swift SDK target '{name}' is missing a layer suffix (S-68)")
+            });
+        }
+        ("c-lib", "c") if path.starts_with("c/src/common/") => {
+            return Some("c/src/common/ is a header-only native kernel".into());
+        }
+        ("react-web" | "browser-extension", _) if scripts => return script_slot(target, path),
+        _ => {}
+    }
     let surface = profile(target)?.surface()?;
     let layers = match target {
         "typescript-sdk" if scripts => {
             let src = relative.strip_prefix("src/")?;
             let (root, owner) = src.split_once('/')?;
-            if !matches!(root, "modules" | "shared") {
+            if matches!(root, "kernel" | "composition") {
                 return None;
+            }
+            if !matches!(root, "modules" | "shared") {
+                return Some(format!("unknown TypeScript SDK production folder {root}"));
             }
             owner.split_once('/').map(|(_, tail)| tail)
         }
@@ -48,4 +96,54 @@ pub fn placement(target: &str, path: &str) -> Option<String> {
     (!matches!(layer, Some("domain" | "application" | "infrastructure"))
         && layer != Some(surface))
         .then(|| format!("invalid {target} module layer (expected domain, application, infrastructure or {surface})"))
+}
+
+/// Verify the owning crate from the source path even in an incomplete checkout.
+/// The first src/ is the crate root. Deeper names belong to the crate itself.
+fn cargo_slot(path: &str) -> Option<String> {
+    use crate::cargo;
+    if path.starts_with("contracts/src/") {
+        return Some("contracts/ is a virtual workspace without a root package (S-65)".into());
+    }
+    let (root, rest) = path.split_once("/crates/")?;
+    if !matches!(
+        root,
+        "contracts" | "backend" | "sdk" | "sdk/host" | "runtime" | "desktop" | "graphics" | "wasm"
+    ) {
+        return None;
+    }
+    // The existing Cargo inventory reports reserved kernel paths for every file type.
+    if matches!(root, "sdk" | "backend") && rest.starts_with("shared/kernel/") {
+        return None;
+    }
+    let (crate_path, _) = path.split_once("/src/")?;
+    cargo::enclosure(crate_path, &cargo::Manifest::default())
+        .or_else(|| cargo::workspace_placement(crate_path))
+}
+
+fn script_slot(target: &str, path: &str) -> Option<String> {
+    let package = crate::web::Package::parse(path)?;
+    let source = package.rest.strip_prefix("src/")?;
+    let (slot, _) = source.split_once('/')?;
+    let allowed = match (target, package.category) {
+        ("react-web", "apps") => {
+            matches!(
+                slot,
+                "app" | "routes" | "features" | "entities" | "shared" | "transport"
+            ) || slot == "ipc" && package.name == "desktop"
+        }
+        ("browser-extension", "extensions") => matches!(
+            slot,
+            "popup"
+                | "options"
+                | "content"
+                | "injected"
+                | "offscreen"
+                | "background"
+                | "shared"
+                | "messages"
+        ),
+        _ => true,
+    };
+    (!allowed).then(|| format!("unknown {target} production folder {slot}"))
 }

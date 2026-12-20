@@ -109,9 +109,9 @@ pub fn lexer(check: impl Fn(&Files) -> Vec<String>) {
 }
 
 // The former nine-workspace matrix treats `orders` as a generic feature.
-// Contracts and graphics have fixed owners, so legal layer directions still
-// fail their independent ownership checks. Keep both assertions.
-pub fn layers(check: impl Fn(&Files) -> Vec<String>) {
+// Keep every dependency direction test independent of owner diagnostics.
+// Current policies also reject the generic desktop and graphics manifests.
+pub fn layers(check: impl Fn(&Files) -> Vec<String>, current: bool) {
     let layers = ["domain", "application", "infrastructure", "presentation"];
     for from in layers {
         for to in layers.into_iter().filter(|&l| l != from) {
@@ -138,6 +138,11 @@ pub fn layers(check: impl Fn(&Files) -> Vec<String>) {
                         format!("[package]\nname = \"orders-{layer}\"\nversion = \"1.0.0\"\n");
                     if workspace == "contracts" {
                         expected.push(format!("{path}: unregistered contract crate contracts/crates/orders/{layer} (S-65)"));
+                    }
+                    if current && matches!(workspace, "graphics" | "desktop") {
+                        expected.push(format!(
+                            "{path}: unregistered {workspace} crate owner orders/{layer}"
+                        ));
                     }
                     if layer == from {
                         if !allowed {

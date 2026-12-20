@@ -1,11 +1,12 @@
 //! Static Gradle dependency checks over the caller's tracked file snapshot.
 //! No build scripts, configuration callbacks, or project-local tooling run here.
 mod declarations;
+pub(crate) mod kotlin;
 mod lexer;
 mod receiver;
 mod settings;
 
-use boundaries_domain::{Finding, android};
+use boundaries_domain::{Finding, android, registry::ModulePolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SETTINGS: &str = "android/settings.gradle.kts";
@@ -31,10 +32,18 @@ pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'
     check_with_edges(files, android::default_edge)
 }
 
-/// Supply the active registry's dependency_flow.edges membership predicate.
+/// Preserve script-era semantics for callers without a versioned stack.
 pub fn check_with_edges<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
     edge_allowed: impl Fn(&str, &str) -> bool,
+) -> Vec<(&'a str, Finding)> {
+    check_policy(files, edge_allowed, ModulePolicy::Legacy)
+}
+
+pub(crate) fn check_policy<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    edge_allowed: impl Fn(&str, &str) -> bool,
+    policy: ModulePolicy,
 ) -> Vec<(&'a str, Finding)> {
     let inputs: BTreeMap<_, _> = files
         .into_iter()
@@ -79,9 +88,14 @@ pub fn check_with_edges<'a>(
     }
     for (path, project, edges) in projects {
         for edge in edges {
-            for message in
-                android::violations(&project, &edge.project, edge.cfg, &public, &edge_allowed)
-            {
+            for message in android::violations_with_policy(
+                &project,
+                &edge.project,
+                edge.cfg,
+                &public,
+                &edge_allowed,
+                policy,
+            ) {
                 out.push((
                     path,
                     Finding {

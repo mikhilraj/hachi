@@ -13,13 +13,40 @@ fn workspace(dir: &str) -> Option<&str> {
     .then_some(root)
 }
 
+/// Called after enclosure has established a valid crate layer. Partial source
+/// snapshots and Cargo manifests must resolve the same fixed workspace owner.
+fn fixed_owner(root: &str, owner: &str) -> Option<String> {
+    use shared_architecture_domain::layers::GRAPHICS_OWNERS;
+    let (name, layer) = owner.rsplit_once('/')?;
+    let allowed = match root {
+        "graphics" => match name {
+            "shared/math" => matches!(layer, "domain" | "infrastructure"),
+            "shared/testing" => layer == "infrastructure",
+            _ => GRAPHICS_OWNERS
+                .iter()
+                .any(|(n, layers)| *n == name && layers.contains(&layer)),
+        },
+        "desktop" => match name {
+            "shell" => true,
+            "shared/tauri" | "shared/json" => matches!(layer, "presentation" | "infrastructure"),
+            "shared/platform" => matches!(layer, "domain" | "infrastructure"),
+            "shared/logging" => matches!(layer, "domain" | "application" | "infrastructure"),
+            _ => false,
+        },
+        _ => true,
+    };
+    (!allowed).then(|| format!("unregistered {root} crate owner {owner}"))
+}
+
 pub fn workspace_placement(dir: &str) -> Option<String> {
     let root = workspace(dir)?;
+    if let Some(owner) = dir.strip_prefix(root)?.strip_prefix("/crates/") {
+        return fixed_owner(root, owner);
+    }
     if dir == root
         || role(dir).is_some()
         || matches!(dir, "desktop/tests" | "sdk/host")
         || dir.starts_with("sdk/host/crates/")
-        || dir.strip_prefix(root)?.starts_with("/crates/")
     {
         return None;
     }

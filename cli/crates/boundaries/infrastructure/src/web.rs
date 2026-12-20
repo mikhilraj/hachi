@@ -67,11 +67,20 @@ pub fn check_with_links<'a>(
     edge_allowed: impl Fn(&str, &str) -> bool,
     links: &dyn crate::paths::Links,
 ) -> Vec<(&'a str, Finding)> {
+    check_policy(files, edge_allowed, links, false)
+}
+
+pub(crate) fn check_policy<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    edge_allowed: impl Fn(&str, &str) -> bool,
+    links: &dyn crate::paths::Links,
+    current: bool,
+) -> Vec<(&'a str, Finding)> {
     let files: BTreeMap<_, _> = files
         .into_iter()
         .filter(|(path, _)| is_input(path))
         .collect();
-    let mut scan = Scan::new(links, &edge_allowed);
+    let mut scan = Scan::new(links, &edge_allowed, current);
     let mut configs = BTreeMap::new();
     for (&path, &source) in &files {
         let name = path.rsplit('/').next().unwrap();
@@ -131,6 +140,7 @@ pub fn check_with_links<'a>(
 }
 
 struct Scan<'a, 'b> {
+    current: bool,
     links: &'b dyn crate::paths::Links,
     edge_allowed: &'b dyn Fn(&str, &str) -> bool,
     packages: BTreeMap<String, &'a str>,
@@ -144,8 +154,10 @@ impl<'a, 'b> Scan<'a, 'b> {
     fn new(
         links: &'b dyn crate::paths::Links,
         edge_allowed: &'b dyn Fn(&str, &str) -> bool,
+        current: bool,
     ) -> Self {
         Self {
+            current,
             links,
             edge_allowed,
             packages: BTreeMap::new(),
@@ -438,6 +450,14 @@ impl<'a, 'b> Scan<'a, 'b> {
                 );
             }
         }
+        let (source, dest) = if self.current {
+            (
+                source.map(Package::with_entry_owner),
+                dest.with_entry_owner(),
+            )
+        } else {
+            (source, dest)
+        };
         for reason in web::package_violations(source, dest, what, dev) {
             self.report(path, line, reason);
         }

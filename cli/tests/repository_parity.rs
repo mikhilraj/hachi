@@ -26,8 +26,18 @@ use std::{
 };
 
 fn reader() -> impl Fn(&Files) -> Vec<String> {
+    policy_reader(true)
+}
+
+fn policy_reader(current: bool) -> impl Fn(&Files) -> Vec<String> {
     let source = |path| fs::read_to_string(stack().join(path)).unwrap();
-    let rules = registry::parse(&source(registry::REPO), &source(registry::LAYOUT)).unwrap();
+    let mut layout = source(registry::LAYOUT);
+    if !current {
+        let marker = r#"module_policy = "ddd-v1""#;
+        assert_eq!(layout.matches(marker).count(), 1);
+        layout = layout.replace(marker, "");
+    }
+    let rules = registry::parse(&source(registry::REPO), &layout).unwrap();
     move |files| {
         let paths = files.keys().cloned().collect::<BTreeSet<_>>();
         let reserved = rules
@@ -88,12 +98,33 @@ fn boundaries(cases: Vec<Case>) {
     }
 }
 
+const SELF_TESTS: &str = include_str!("repository_parity/boundaries.cases");
+const REPOSITORIES: &str = include_str!("repository_parity/repositories.cases");
+
+#[test]
+fn historical_pin_replays_the_original_owners_and_wear_exception() {
+    let check = policy_reader(false);
+    matrix::layers(&check, false);
+    for (cases, ids) in [
+        (read(SELF_TESTS, 745), &[239][..]),
+        (read(REPOSITORIES, 88), &[38, 39][..]),
+    ] {
+        for id in ids {
+            let case = cases.iter().find(|case| case.id == *id).unwrap();
+            let mut findings = check(&case.files);
+            findings.sort();
+            assert_eq!(findings, case.findings, "historical case {id}");
+        }
+    }
+}
+
 #[test]
 fn self_test_repositories() {
-    boundaries(read(
-        include_str!("repository_parity/boundaries.cases"),
-        745,
-    ));
+    let mut cases = read(SELF_TESTS, 745);
+    // Current Wear projects declare SDK fakes only in test configurations.
+    let wear = cases.iter_mut().find(|case| case.id == 239).unwrap();
+    wear.findings.push("android/wear/core/testing/build.gradle.kts:2: :sdk:testing-android is a test-only sdk project declared outside a test configuration".into());
+    boundaries(cases);
 }
 
 #[test]
@@ -104,11 +135,18 @@ fn shared_lexer_and_additional_expressions() {
 
 #[test]
 fn repository_boundaries() {
-    matrix::layers(reader());
-    boundaries(read(
-        include_str!("repository_parity/repositories.cases"),
-        88,
-    ));
+    matrix::layers(reader(), true);
+    let mut cases = read(REPOSITORIES, 88);
+    // These fixtures place a generic shared clock in every workspace. The two
+    // fixed-owner workspaces reject it independently of the deep-shared checks.
+    for id in [38, 39] {
+        let case = cases.iter_mut().find(|case| case.id == id).unwrap();
+        for root in ["desktop", "graphics"] {
+            case.findings.push(format!("{root}/crates/shared/clock/domain/Cargo.toml: unregistered {root} crate owner shared/clock/domain"));
+        }
+        case.findings.sort();
+    }
+    boundaries(cases);
 }
 
 #[test]

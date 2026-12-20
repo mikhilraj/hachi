@@ -3,10 +3,18 @@ use boundaries_domain::{Finding, mobile::swift_violation};
 
 /// Check all branches, including conditional imports, in a tracked Swift file.
 pub fn check(path: &str, source: &str) -> Vec<Finding> {
+    check_policy(path, source, false)
+}
+
+pub(crate) fn check_policy(path: &str, source: &str, current: bool) -> Vec<Finding> {
     imports(source)
         .into_iter()
         .filter_map(|(line, module)| {
-            let reason = swift_violation(path, module)?;
+            let reason = swift_violation(path, module).or_else(|| {
+                current
+                    .then(|| boundaries_domain::mobile::swift_product_problem(path, module))
+                    .flatten()
+            })?;
             Some(Finding {
                 line,
                 message: format!("import {module}: {reason}"),

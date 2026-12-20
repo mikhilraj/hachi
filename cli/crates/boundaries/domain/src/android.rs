@@ -2,7 +2,7 @@
 pub mod config;
 mod sdk;
 
-use crate::mobile::android_violation;
+use crate::{mobile::android_violation, registry::ModulePolicy};
 use std::collections::BTreeSet;
 
 pub fn target(project: &str) -> Option<&'static str> {
@@ -41,7 +41,7 @@ pub fn exported(dependency: &str, cfg: &str, includes: &BTreeSet<String>) -> boo
         && (!sdk::feature_api(dependency) || includes.contains(dependency))
 }
 
-fn testing(from: &str, to: &str, cfg: &str, test: bool) -> Option<String> {
+fn testing(from: &str, to: &str, cfg: &str, test: bool, policy: ModulePolicy) -> Option<String> {
     let is_sdk = from.starts_with(":sdk:");
     let error = if from == ":baselineprofile" {
         return None;
@@ -76,7 +76,8 @@ fn testing(from: &str, to: &str, cfg: &str, test: bool) -> Option<String> {
             && (from == ":wear:app" || from.starts_with(":wear:feature:"))
         || cfg == "api"
             && to == ":sdk:testing-android"
-            && matches!(from, ":core:testing" | ":wear:core:testing")
+            && (from == ":core:testing"
+                || policy == ModulePolicy::Legacy && from == ":wear:core:testing")
     {
         return None;
     } else {
@@ -85,12 +86,24 @@ fn testing(from: &str, to: &str, cfg: &str, test: bool) -> Option<String> {
     Some(error)
 }
 
+/// Compatibility entry point for callers without a versioned stack.
 pub fn violations(
     from: &str,
     to: &str,
     cfg: &str,
     public: &BTreeSet<String>,
     edge_allowed: &impl Fn(&str, &str) -> bool,
+) -> Vec<String> {
+    violations_with_policy(from, to, cfg, public, edge_allowed, ModulePolicy::Legacy)
+}
+
+pub fn violations_with_policy(
+    from: &str,
+    to: &str,
+    cfg: &str,
+    public: &BTreeSet<String>,
+    edge_allowed: &impl Fn(&str, &str) -> bool,
+    policy: ModulePolicy,
 ) -> Vec<String> {
     let Some(source) = target(from) else {
         return vec![];
@@ -109,7 +122,7 @@ pub fn violations(
     }
     let test = config::test(cfg);
     let extra = match to {
-        ":sdk:testing" | ":sdk:testing-android" => testing(from, to, cfg, test),
+        ":sdk:testing" | ":sdk:testing-android" => testing(from, to, cfg, test, policy),
         ":core:testing" if source == "kotlin-app" && from != ":baselineprofile" && !test => {
             Some(format!("{to} is declared by a non-test configuration"))
         }
@@ -142,4 +155,69 @@ pub fn violations(
     };
     errors.extend(extra);
     errors
+}
+
+/// Only Android production modules own Kotlin sources here. Build logic and
+/// separate test source sets have different dependency contracts.
+pub fn source_project(path: &str) -> Option<String> {
+    let path = path.strip_prefix("android/")?.strip_suffix(".kt")?;
+    let (dir, _) = path.split_once("/src/main/kotlin/")?;
+    let project = format!(":{}", dir.replace('/', ":"));
+    target(&project).map(|_| project)
+}
+
+/// A Kotlin package prefix is evidence of a project only if it agrees with the
+/// source's physical Gradle project. Unrelated vendor namespaces stay opaque.
+pub fn source_problem(
+    project: &str,
+    package: &str,
+    import: &str,
+    allowed: &impl Fn(&str, &str) -> bool,
+) -> Option<String> {
+    let local = match project {
+        ":sdk:testing-android" => ".sdk.testing.surfaces".into(),
+        _ => project.replace(':', "."),
+    };
+    let (base, rest) = package.rsplit_once(&local)?;
+    if !rest.is_empty() && !rest.starts_with('.') {
+        return None;
+    }
+    let path = import.strip_prefix(base)?.strip_prefix('.')?;
+    let parts = path.split('.').collect::<Vec<_>>();
+    let count = match parts.as_slice() {
+        ["sdk", "shared", _, _, ..] => 4,
+        ["sdk", "kernel" | "runtime" | "testing" | "fixture", ..] => 2,
+        ["sdk", _, _, ..] => 3,
+        ["wear", "feature" | "core", _, ..] => 3,
+        ["wear", _, ..] | ["feature" | "core", _, ..] => 2,
+        ["app" | "graphics", ..] => 1,
+        _ => return None,
+    };
+    let to = if matches!(parts.as_slice(), ["sdk", "testing", "surfaces", ..]) {
+        ":sdk:testing-android".to_owned()
+    } else {
+        format!(":{}", parts[..count].join(":"))
+    };
+    if project == to || to.starts_with(":sdk:") && !sdk::valid(&to) {
+        return None;
+    }
+    // Runtime re-exports the public API types. Importing one is not evidence
+    // of a direct Gradle dependency on the feature's API project.
+    let dep = if !project.starts_with(":sdk:")
+        && (sdk::feature_api(&to) || to == ":sdk:shared:common:api")
+    {
+        ":sdk:runtime"
+    } else {
+        &to
+    };
+    let config = if project == ":core:testing" && dep == ":sdk:testing-android" {
+        "api"
+    } else {
+        "implementation"
+    };
+    static PUBLIC: std::sync::LazyLock<BTreeSet<String>> =
+        std::sync::LazyLock::new(|| BTreeSet::from([":sdk:runtime".into(), ":sdk:kernel".into()]));
+    violations_with_policy(project, dep, config, &PUBLIC, allowed, ModulePolicy::DddV1)
+        .into_iter()
+        .next()
 }

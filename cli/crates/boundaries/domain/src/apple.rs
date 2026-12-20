@@ -54,3 +54,26 @@ pub fn edge_problem(workspace: &str, src: &str, dst: &str, test: bool) -> Option
     }
     mobile::swift_violation(&format!("{workspace}/Sources/{src}/Package.swift"), dst)
 }
+
+/// Apply the same visibility rules to a declared dependency without imports.
+pub fn current_edge_problem(
+    workspace: &str,
+    src: &str,
+    dst: &str,
+    test: bool,
+) -> Option<&'static str> {
+    if !test {
+        if matches!(workspace, "ios/swift-app" | "macos/macos-app")
+            && let Some(project) = src.strip_suffix("CoreTesting")
+            && !project.is_empty()
+            && dst.strip_prefix(project) == Some("SdkTestingSurfaces")
+        {
+            return None;
+        }
+        let path = format!("{workspace}/Sources/{src}/Package.swift");
+        if let Some(reason) = mobile::swift_product_problem(&path, dst) {
+            return Some(reason);
+        }
+    }
+    edge_problem(workspace, src, dst, test)
+}

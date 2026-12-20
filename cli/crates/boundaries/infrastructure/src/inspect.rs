@@ -43,6 +43,13 @@ pub(super) fn artifact_mode(
 }
 
 pub fn is_input(path: &str) -> bool {
+    selected(path, true)
+}
+
+pub(crate) fn selected(path: &str, current: bool) -> bool {
+    if current && boundaries_domain::android::source_project(path).is_some() {
+        return true;
+    }
     if is_configuration(path) {
         return cargo::is_input(path) || matches!(path, CONTRACTS | LEGACY);
     }
@@ -58,6 +65,8 @@ pub fn is_input(path: &str) -> bool {
 }
 
 pub fn check(snapshot: &Snapshot<'_>, rules: &Registry) -> Report {
+    let allowed = |from: &str, to: &str| rules.allows(from, to);
+    let current = rules.module_policy == boundaries_domain::registry::ModulePolicy::DddV1;
     let mut report = Report::inventory(rules, snapshot.paths, snapshot.missing, snapshot.reserved);
     let files = || {
         snapshot
@@ -65,13 +74,25 @@ pub fn check(snapshot: &Snapshot<'_>, rules: &Registry) -> Report {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
     };
+    if current {
+        for (path, source) in files().filter(|(p, _)| p.ends_with(".kt")) {
+            report.record(
+                gradle::kotlin::check(path, source, &allowed)
+                    .into_iter()
+                    .map(|f| (path, f)),
+            );
+        }
+    }
     for (path, source) in files().filter(|(p, _)| p.ends_with(".swift")) {
-        report.record(swift::check(path, source).into_iter().map(|f| (path, f)));
+        report.record(
+            swift::check_policy(path, source, current)
+                .into_iter()
+                .map(|f| (path, f)),
+        );
     }
     for (path, source) in files().filter(|(p, _)| abi::is_input(p)) {
         report.record(abi::check(path, source).into_iter().map(|f| (path, f)));
     }
-    let allowed = |from: &str, to: &str| rules.allows(from, to);
     let owner = |path: &str| rules.owner(path);
     let present;
     let tracked = if snapshot.missing.is_empty() {
@@ -84,8 +105,8 @@ pub fn check(snapshot: &Snapshot<'_>, rules: &Registry) -> Report {
             .collect();
         &present
     };
-    report.record(gradle::check_with_edges(files(), allowed));
-    report.record(web::check_with_links(files(), allowed, snapshot.links));
+    report.record(gradle::check_policy(files(), allowed, rules.module_policy));
+    report.record(web::check_policy(files(), allowed, snapshot.links, current));
     report.record(worker::check(files()));
     let artifact = artifact_mode(tracked, snapshot.sources).unwrap_or_else(|error| {
         report.violations.push(error);
@@ -101,12 +122,13 @@ pub fn check(snapshot: &Snapshot<'_>, rules: &Registry) -> Report {
         allowed,
     ));
     report.record(goose::check(files()));
-    report.record(apple::check(
+    report.record(apple::check_policy(
         files(),
         tracked,
         snapshot.root,
         owner,
         allowed,
+        current,
     ));
     report
 }

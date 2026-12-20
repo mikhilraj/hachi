@@ -337,3 +337,16 @@ pub fn sdk_problem(file: &str, target: &str, spec: &str, directory: bool) -> Opt
     }
     None
 }
+
+/// Root-level React entry files belong to app composition. Extension catalog
+/// tooling lives in manifest/ next to src/, outside all six runtime contexts.
+impl Package<'_> {
+    pub fn with_entry_owner(mut self) -> Self {
+        self.rest = match self.category {
+            "apps" if matches!(stem(self.rest), "src/main" | "src/App") => "src/app/entry",
+            "extensions" if self.rest.starts_with("manifest/") => "src/manifest/entry",
+            _ => self.rest,
+        };
+        self
+    }
+}

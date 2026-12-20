@@ -9,7 +9,17 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    pub fn check(doc: &Manifest, workspace: &str, mut report: impl FnMut(usize, String)) -> Self {
+    pub fn check(
+        doc: &Manifest,
+        workspace: &str,
+        current: bool,
+        mut report: impl FnMut(usize, String),
+    ) -> Self {
+        let edge_problem = if current {
+            apple::current_edge_problem
+        } else {
+            apple::edge_problem
+        };
         let sdk = workspace == "ios/swift-sdk";
         if sdk {
             if doc.unresolved || doc.targets.is_empty() {
@@ -46,7 +56,7 @@ impl Graph {
                 let reason = if sdk && !targets.contains_key(&dep.name) {
                     Some("unknown target in Swift SDK graph")
                 } else {
-                    apple::edge_problem(workspace, &row.name, &dep.name, row.kind == "testTarget")
+                    edge_problem(workspace, &row.name, &dep.name, row.kind == "testTarget")
                 };
                 if let Some(reason) = reason {
                     report(

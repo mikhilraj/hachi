@@ -137,8 +137,10 @@ pub fn run_with_index(
         ".code-generation-config/"
     };
     let descriptor = if cfg == ".hachi/" { CONTRACTS } else { LEGACY };
-    let selected =
-        |path: &str| (!is_configuration(path) || path.starts_with(cfg)) && inspect::is_input(path);
+    let selected = |path: &str| {
+        (!is_configuration(path) || path.starts_with(cfg))
+            && inspect::selected(path, rules.module_policy == ModulePolicy::DddV1)
+    };
     worktree.visit(selected, |path, kind, file| {
         if let Some(f) = file {
             sources.insert(path.to_owned(), source(f, path)?);

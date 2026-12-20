@@ -5,13 +5,20 @@ use boundaries_infrastructure::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn inspect(files: &[(&str, &str)]) -> Vec<String> {
-    let rules = parse(
+    inspect_with_policy(files, true)
+}
+
+pub fn inspect_with_policy(files: &[(&str, &str)], current: bool) -> Vec<String> {
+    let mut rules = parse(
         include_str!("../../../../../../_cross_target/folder-structures/repo.toml"),
         include_str!(
             "../../../../../../_cross_target/design-rules/organization/monorepo-layout.toml"
         ),
     )
     .unwrap();
+    if !current {
+        rules.module_policy = boundaries_domain::registry::ModulePolicy::Legacy;
+    }
     let sources = files
         .iter()
         .filter(|(p, _)| is_input(p))

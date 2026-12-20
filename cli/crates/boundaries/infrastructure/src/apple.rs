@@ -68,6 +68,17 @@ pub fn check<'a, 'r>(
     target_for_path: impl Fn(&str) -> Option<&'r str>,
     edge_allowed: impl Fn(&str, &str) -> bool,
 ) -> Vec<(&'a str, Finding)> {
+    check_policy(files, tracked, root, target_for_path, edge_allowed, false)
+}
+
+pub(crate) fn check_policy<'a, 'r>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    tracked: &BTreeSet<String>,
+    root: &str,
+    target_for_path: impl Fn(&str) -> Option<&'r str>,
+    edge_allowed: impl Fn(&str, &str) -> bool,
+    current: bool,
+) -> Vec<(&'a str, Finding)> {
     let files: BTreeMap<_, _> = files
         .into_iter()
         .filter(|(path, _)| is_input(path))
@@ -148,7 +159,7 @@ pub fn check<'a, 'r>(
             if !doc.declares_package && !doc.unresolved {
                 continue;
             }
-            let graph = graph::Graph::check(&doc, dir, report);
+            let graph = graph::Graph::check(&doc, dir, current, report);
             if path == SDK {
                 sdk_graph = Some(graph);
             }
