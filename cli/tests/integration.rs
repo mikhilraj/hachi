@@ -66,6 +66,12 @@ fn write_file(path: &Path, content: &str) {
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        // Fixtures configure their own identities. An enclosing release or
+        // rebase process can otherwise override the author of commit-tree.
+        .env_remove("GIT_AUTHOR_NAME")
+        .env_remove("GIT_AUTHOR_EMAIL")
+        .env_remove("GIT_COMMITTER_NAME")
+        .env_remove("GIT_COMMITTER_EMAIL")
         .current_dir(dir)
         .args(args)
         .output()
