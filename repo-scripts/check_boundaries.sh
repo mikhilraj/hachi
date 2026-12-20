@@ -11696,6 +11696,48 @@ elif [ -f ios/swift-sdk/Package.swift ] && is_tracked ios/swift-sdk/Package.swif
   violation "ios/swift-sdk/Package.swift requires a tracked Swift SDK graph checker at ios/swift-sdk/Scripts/check_boundaries.py"
 fi
 
+# Resolve literal SwiftPM path arguments against their manifest directory.
+# Package roots can be absent in a partial checkout. Use the registry rather
+# than filesystem existence or a list of sibling names.
+swiftpm_path_edges() {
+  local file="$1" src dst path lineno resolved
+  src="$(target_for_path "$file")"
+  LC_ALL=C awk '
+    {
+      text = $0
+      while (length(text)) {
+        if (depth) found = match(text, /\/\*|\*\//)
+        else found = match(text, /\/\/|\/\*|"([^"\\]|\\.)*"|[[:alnum:]_]+|[^[:space:]]/)
+        if (!found) break
+        token = substr(text, RSTART, RLENGTH)
+        text = substr(text, RSTART + RLENGTH)
+        if (token == "/*") { depth++; continue }
+        if (token == "*/") { depth--; continue }
+        if (token == "//") break
+        if (label == "path" && prev == ":" && token ~ /^"/)
+          print FNR "\t" substr(token, 2, length(token)-2)
+        label = prev
+        prev = token
+      }
+    }
+  ' "./$file" > "$TMP/swiftpm_paths"
+  while IFS=$'\t' read -r lineno path; do
+    case "$path" in
+      /*) resolved="$(normalize_path "$path")" ;;
+      *../*) resolved="$(normalize_path "$ROOT_ABS/${file%/*}/$path")" ;;
+      *) continue ;;
+    esac
+    [[ "$resolved" == "$ROOT_ABS/"* ]] || continue
+    dst="$(target_for_path "${resolved#"$ROOT_ABS"/}")"
+    [[ -n "$dst" && "$dst" != "$src" ]] || continue
+    # The SDK's own Rust and contract edges are built artefacts only.
+    if [[ "$dst" == swift-sdk ]] && edge_allowed "$src" "$dst"; then continue; fi
+    # The general Apple source scan already diagnoses these lines.
+    if grep -q "^$lineno:" "$TMP/ios_refs"; then continue; fi
+    violation "$file:$lineno: SwiftPM path '$path' reaches another workspace ($src -> $dst)"
+  done < "$TMP/swiftpm_paths"
+}
+
 utf8_bom="$(printf '\357\273\277')"
 matching_files '^(ios|macos/macos-app)/.*\.(swift|c|h|toml|py|sh)$'
 while IFS= read -r file; do
@@ -11731,6 +11773,7 @@ while IFS= read -r file; do
     violation "$file:$lineno: an $platform file reaches another workspace" \
       "(the swift-sdk edge is artefact-only: [dependency_flow.edges])"
   done < "$TMP/ios_refs"
+  if [[ "$file" == */Package.swift ]]; then swiftpm_path_edges "$file"; fi
 done < "$TMP/matches"
 
 # -------------------------------------------- ts-sdk & wasm/worker (S-71/S-72) ----

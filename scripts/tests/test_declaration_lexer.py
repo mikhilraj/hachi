@@ -6291,6 +6291,31 @@ class RepositoryScriptTests(unittest.TestCase):
         self.assertIn("reaches another workspace",
                       "\n".join(self.check_script("check_boundaries.sh", 1)))
 
+    def test_swiftpm_paths_obey_apple_source_edges(self):
+        ios = "ios/swift-app/Package.swift"
+        mac = "macos/macos-app/Package.swift"
+        watch = "ios/watchos-app/Package.swift"
+        sdk = "ios/swift-sdk/Package.swift"
+        valid = {
+            ios: '.package(path: "../swift-sdk")\n',
+            mac: '.package(name: "BooksSdk", path: "../../ios/swift-sdk")\n',
+            watch: '.package(path: "Vendor/../cpp-sdk")\n/* .package(path: "../../c") */\n',
+            sdk: '.package(path: "Vendor/c-sdk")\n// .package(path: "../../cpp-runtime")\n',
+            "ios/swift-sdk/Scripts/check_boundaries.py": "raise SystemExit(0)\n",
+        }
+        self.write_files(valid)
+        self.check_script("check_boundaries.sh", 0)
+        self.write_files({
+            ios: '.package(path: "../../macos/macos-app")\n.package(path: "../../cpp-runtime")\n',
+            mac: '.package(name: "Remote", path: "../../c-backend")\n',
+            watch: '.package(path: "../../c")\n.package(path:\n  "../../cpp-sdk")\n',
+            sdk: '.package(path: "../../goose-runtime")\n.package(path: "../../sdk")\n',
+        })
+        output = self.check_script("check_boundaries.sh", 1)
+        sites = [line.split(": ")[1] for line in output if "reaches another workspace" in line]
+        self.assertCountEqual(sites, [f"{ios}:1", f"{ios}:2", f"{mac}:1", f"{watch}:1",
+                                     f"{watch}:3", f"{sdk}:1", f"{sdk}:2"])
+
     def test_module_declarations_across_physical_lines(self):
         self.write_files({"sdk/src/mod.rs": "pub mod\nchild;\npub (crate) mod one;\n",
                           "pkg/__init__.py": "from . import a; from . import b\rfrom .import first\r"})
