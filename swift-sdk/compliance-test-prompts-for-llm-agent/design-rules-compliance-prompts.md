@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts for LLM Agent
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan `ios/swift-sdk/` for violations of the swift-sdk design
 rules. The folder `.code-generation-config/stack/swift-sdk/` is authoritative; this file tells you where
 to look, what passes, and which mechanical check already covers a rule. One row per `rule_id` of

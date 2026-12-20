@@ -171,7 +171,7 @@ Enforced by `@{project}/eslint-config` (`eslint-plugin-boundaries` element types
 
 ### 3.3 Package graph
 
-`apps/*` → `ui`, `api-client`, `i18n`, `generated-types`, (`wasm-redactor`, `audio`: user web app only), (`charts` for the user web app and `wasm-graphics` for non-desktop apps by adoption). `ui` → `i18n`. `api-client` → `generated-types`. `i18n` → `generated-types`. `charts` → `ui`. `audio` → `generated-types`. `generated-types`, `wasm-redactor`, `wasm-graphics` → nothing in `web/`. No cycle; `tooling/*` are dev dependencies only. The graph is checked from `package.json` `dependencies` by `scripts/check_boundaries.sh` (change request X10) and from imports by ESLint.
+`apps/*` → `ui`, `api-client`, `i18n`, `generated-types`, (`wasm-redactor`, `audio`: user web app only), (`charts` for the user web app and `wasm-graphics` for non-desktop apps by adoption). `ui` → `i18n`. `api-client` → `generated-types`. `i18n` → `generated-types`. `charts` → `ui`. `audio` → `generated-types`. `generated-types`, `wasm-redactor`, `wasm-graphics` → nothing in `web/`. No cycle; `tooling/*` are dev dependencies only. The graph is checked from `package.json` `dependencies` by `hachi boundaries` (change request X10) and from imports by ESLint.
 
 ### 3.4 Composition root and the feature-versus-entity rule
 
@@ -396,7 +396,7 @@ No `shared/_template` mirror (`mirror = false`): the target has no module/shared
 
 ### 9.2 Registry row and scope verdicts (onboarding steps 3–5)
 
-Registry row (`repo.toml [targets.react-web]`): `roots = ["web/"]`, `languages = ["typescript"]`, `builds = ["web"]`, `status = "later"` until `stack/react-web/` exists, `mirror = false`. `[tree] root_entries` gains `"web/"`. `[dependency_flow.edges]` gains `react-web → _cross_target` (generated contracts types), `react-web → rust-sdk` (the built wasm package only), `react-web → rust-backend` (the generated staff types only; HTTP at run time is not a source edge), and, when the `graphics-core` target is onboarded, `react-web → graphics-core` (the built web renderer package only, L-150). Each edge is artefact-only: `check_boundaries.sh` fails any `package.json` dependency, TS import specifier, `tsconfig` path or Vite alias under `web/` that resolves outside `web/`.
+Registry row (`repo.toml [targets.react-web]`): `roots = ["web/"]`, `languages = ["typescript"]`, `builds = ["web"]`, `status = "later"` until `stack/react-web/` exists, `mirror = false`. `[tree] root_entries` gains `"web/"`. `[dependency_flow.edges]` gains `react-web → _cross_target` (generated contracts types), `react-web → rust-sdk` (the built wasm package only), `react-web → rust-backend` (the generated staff types only; HTTP at run time is not a source edge), and, when the `graphics-core` target is onboarded, `react-web → graphics-core` (the built web renderer package only, L-150). Each edge is artefact-only: `hachi boundaries` fails any `package.json` dependency, TS import specifier, `tsconfig` path or Vite alias under `web/` that resolves outside `web/`.
 
 | Rule (`rule_id`) | Verdict for `react-web` | Reason |
 |---|---|---|
@@ -438,7 +438,7 @@ Against `_cross_target`:
 - **X7** `versioning-compatibility.toml [[seams]]` row `wasm` (`wasm_api_version() -> u32`, home `shared-wasm-bindings`).
 - **X8** `project-identity.toml [enforcement] positions` gains the package scope `@{project}/`.
 - **X9** `[justfile_recipes.by_workspace]` gains `export-ts-types` (contracts), `export-staff-ts-types` (backend), `build-wasm-redactor` (sdk), `build-graphics-web` (the `graphics` workspace, deferred, L-150); `check-drift` gains the two TS outputs.
-- **X10** `scripts/check_boundaries.sh` reads `web/**/package.json` dependencies (`workspace:` only for `@{project}/*`; no `file:`/`link:`), `tsconfig` `paths`, and import specifiers.
+- **X10** `hachi boundaries` reads `web/**/package.json` dependencies (`workspace:` only for `@{project}/*`; no `file:`/`link:`), `tsconfig` `paths`, and import specifiers.
 
 Against `rust-backend`:
 

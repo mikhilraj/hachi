@@ -3,6 +3,9 @@ use super::*;
 use shared_serialization_infrastructure::serde_json;
 use std::os::unix::fs::symlink;
 
+#[path = "native/dispatch.rs"]
+mod dispatch;
+
 fn fixture() -> (TempDir, PathBuf, PathBuf) {
     let tmp = TempDir::new("native");
     let app = tmp.path().join("app");
@@ -175,9 +178,9 @@ fn configuration_runs_all_checks_once_and_queries_scopes_with_no_interpreter() {
     let (tmp, app, bin) = fixture();
     let stack = tmp.path().join("stack");
     write_file(&stack.join("STACK.md"), "Stack version 1.4.6.\n");
-    let source = stack.join("scripts/check_config.py");
+    let source = stack.join("repo-scripts/gates.toml");
     fs::create_dir_all(source.parent().unwrap()).unwrap();
-    fs::copy(real_stack_root().join("scripts/check_config.py"), &source).unwrap();
+    fs::copy(real_stack_root().join("repo-scripts/gates.toml"), &source).unwrap();
     write_file(
         &stack.join("_cross_target/folder-structures/repo.toml"),
         "[targets.rust-sdk]\nstatus='active'\nroots=['sdk/']\nlanguages=['rust']\nbuilds=['sdk']\n",
@@ -213,6 +216,7 @@ fn configuration_runs_all_checks_once_and_queries_scopes_with_no_interpreter() {
     let issue = run(&[]);
     assert_eq!(issue.status.code(), Some(1), "{issue:?}");
     let text = String::from_utf8(issue.stdout).unwrap();
+    assert!(text.contains("dependency_flow.module_policy"), "{text}");
     assert_eq!(
         text.lines()
             .filter(|s| s.starts_with("PASS  ") || s.starts_with("FAIL  "))
@@ -241,7 +245,11 @@ fn configuration_runs_all_checks_once_and_queries_scopes_with_no_interpreter() {
     assert_eq!(gate["stdout"], text);
     session.finish();
     // A customized source is never interpreted by a built-in reader.
-    fs::write(&source, "# customized --stack-root\n").unwrap();
+    fs::remove_file(&source).unwrap();
+    write_file(
+        &stack.join("scripts/check_config.py"),
+        "# customized --stack-root\n",
+    );
     let legacy = run(&["--binds", "rust-sdk"]);
     assert!(!legacy.status.success(), "{legacy:?}");
     assert!(!String::from_utf8_lossy(&legacy.stdout).contains("ownership"));

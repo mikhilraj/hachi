@@ -4,7 +4,7 @@ use rename_domain::{Identity, excluded};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{Dir, EntryKind};
 use shared_platform_infrastructure::proc::MAX_OUTPUT_BYTES;
-use shared_repository_infrastructure::tracked::{Worktree, read_bytes};
+use shared_repository_infrastructure::tracked::{Index, Worktree, read_bytes};
 use shared_serialization_infrastructure::cargo_toml::{Document, Item};
 use std::{
     fs::File,
@@ -35,7 +35,7 @@ fn error(message: impl std::fmt::Display) -> Report {
     }
 }
 
-fn inspect(root: &Path, stack: &Path, check: bool, debug: bool) -> Result<Report> {
+fn inspect(root: &Path, stack: &Path, check: bool, debug: bool, index: Index) -> Result<Report> {
     let dir = Dir::open(root)?;
     let cfg = if dir.kind(".hachi")?.is_none() && dir.kind(".code-generation-config")?.is_some() {
         ".code-generation-config"
@@ -81,7 +81,7 @@ fn inspect(root: &Path, stack: &Path, check: bool, debug: bool) -> Result<Report
     let rules = Positions::new(&id).map_err(|_| {
         HachiError::InvalidManifest("project identity exceeds pattern limits".into())
     })?;
-    let tree = Worktree::open(root)?;
+    let tree = Worktree::open(root, index)?;
     let mut scan = Scan::new(&id, debug, MAX_OUTPUT_BYTES);
     tree.visit(
         |path| !excluded(path),
@@ -142,7 +142,17 @@ fn executable(_: &File, _: &str) -> Result<bool> {
 }
 
 pub fn run(root: &Path, stack: &Path, check: bool, debug: bool) -> Result<Report> {
-    match inspect(root, stack, check, debug) {
+    run_with_index(root, stack, check, debug, Index::Git)
+}
+
+pub fn run_with_index(
+    root: &Path,
+    stack: &Path,
+    check: bool,
+    debug: bool,
+    index: Index,
+) -> Result<Report> {
+    match inspect(root, stack, check, debug, index) {
         Err(HachiError::GateScope(message)) => Ok(error(message)),
         Err(HachiError::Git(message)) => {
             let Some(git) = message.strip_prefix("git ls-files failed or incomplete: ") else {

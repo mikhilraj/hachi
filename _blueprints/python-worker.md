@@ -187,7 +187,7 @@ inherited rules, `.code-generation-config/stack/_cross_target/design-rules/`.
 - **Logging.** Only `_cross_target` §9.2.7's allow-listed fields; no audio, transcript, phone number or secret.
 - **Configuration.** `{PROJECT}_*` environment keys only; no file-based secrets.
 - **Build.** `workers` joins `repo.toml [justfile_recipes.fan_out.workers]` (ruff check/format, mypy strict,
-  pytest) and `[ci.jobs.workers]`; the target is verified by `check_config.py --binds python-worker`.
+  pytest) and `[ci.jobs.workers]`; the target is verified by `hachi check --binds python-worker`.
 
 ## 10. Decisions and assumptions
 

@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`c-runtime`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Scan `c-runtime/` against `.code-generation-config/stack/c-runtime/design-rules/`.
 
 ## Scan Roots

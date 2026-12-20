@@ -7,6 +7,8 @@ use configuration_domain::{
         ARBITER, BUILTIN, LAYOUT, MIRRORS, REGISTRY, REGISTRY_KEYS, root_entry, target_folder,
     },
 };
+use shared_architecture_domain::gates::{self, Operation};
+use shared_digest_infrastructure::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn scripts(ctx: &Context<'_>, result: &mut Report) {
@@ -19,7 +21,18 @@ fn scripts(ctx: &Context<'_>, result: &mut Report) {
         }
     }
     if !ctx.dirs.contains("repo-scripts") {
-        result.failures.push("repo-scripts/: missing; the stack ships the repo-root scripts a new app copies (STACK.md)".into());
+        // With the directory missing, use the stack's layout to distinguish
+        // current recovery advice from the script-era diagnostic.
+        let message = if doc(ctx, LAYOUT)
+            .dig("dependency_flow.module_policy")
+            .as_str()
+            == Some(gates::MODULE_POLICY)
+        {
+            "repo-scripts/: missing; restore the stack's gate definitions (STACK.md)"
+        } else {
+            "repo-scripts/: missing; the stack ships the repo-root scripts a new app copies (STACK.md)"
+        };
+        result.failures.push(message.into());
         return;
     }
     let names: BTreeSet<_> = ctx
@@ -31,6 +44,46 @@ fn scripts(ctx: &Context<'_>, result: &mut Report) {
         .filter(|p| !p.contains('/'))
         .collect();
     let (mut files, mut compared, mut same) = (0, 0, 0);
+    if names.contains(gates::FILE) {
+        if !ctx
+            .citation_files
+            .get(gates::PATH)
+            .is_some_and(|text| gates::supported(text.as_bytes()))
+        {
+            result
+                .failures
+                .push(format!("{}: invalid native gate manifest", gates::PATH));
+            return;
+        }
+        for name in &names {
+            if *name != gates::FILE {
+                result.failures.push(format!(
+                    "repo-scripts/{name}: unexpected file alongside {}",
+                    gates::PATH
+                ));
+            }
+        }
+        for op in Operation::REPOSITORY {
+            let path = format!("scripts/{}", op.script());
+            if ctx.repo_links.contains(path.as_str()) {
+                result
+                    .failures
+                    .push(format!("{path}: refusing a symbolic link"));
+            } else if let Some(copy) = ctx.repo_files.get(path.as_str()) {
+                compared += 1;
+                if format!("{:x}", Sha256::digest(copy.as_bytes())) == op.digest() {
+                    same += 1;
+                } else {
+                    result.failures.push(format!("{path}: differs from the last supported legacy copy. Review local changes and switch to hachi {}",op.name()));
+                }
+            }
+        }
+        result.notes.push(format!(
+            "native gate manifest: {}, {compared} legacy copies compared, {same} byte-identical",
+            gates::PATH
+        ));
+        return;
+    }
     for name in names {
         let key = format!("repo-scripts/{name}");
         let Some(&shipped) = ctx.citation_files.get(key.as_str()) else {
@@ -243,6 +296,18 @@ pub fn registry(ctx: &Context<'_>) -> Report {
     }
     if !ctx.app_is_example {
         scripts(ctx, &mut result);
+    }
+    if ctx.citation_files.contains_key(gates::PATH)
+        && doc(ctx, LAYOUT)
+            .dig("dependency_flow.module_policy")
+            .as_str()
+            != Some(gates::MODULE_POLICY)
+    {
+        result.failures.push(format!(
+            "{LAYOUT}: {} requires dependency_flow.module_policy = {:?}",
+            gates::PATH,
+            gates::MODULE_POLICY
+        ));
     }
     let registry = ctx.registry();
     let listed = if registry.is_some() {

@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`desktop`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan the `desktop/` target for violations of the desktop rules
 in `.code-generation-config/stack/desktop/design-rules/`. Every path is relative to the repo root.
 The target is the Tauri 2 shell at `desktop/`: a fifth Cargo workspace whose pure composition root is
@@ -57,7 +59,7 @@ root), `SD` = `desktop/crates/shell/domain/src` (`shell-domain`), `SA` =
 8. **Read-only UI**: `web/apps/desktop/**` is react-web's app and is consumed here as the built
    `dist`. Scan it for the accessibility, model-opacity, single-client-path and IPC-transport rules;
    a finding is fixed in react-web, never in `desktop/`.
-9. **Inherited scans.** `check_config.py --binds desktop` lists 37 scopes that bind `desktop/`.
+9. **Inherited scans.** `hachi check --binds desktop` lists 37 scopes that bind `desktop/`.
    Run those rows from `.code-generation-config/stack/_cross_target/compliance-test-prompts-for-llm-agent/`
    and cite them; a desktop row below names only the desktop-specific scan it owns and says when it
    delegates. The ones this target meets most are `model-opacity.toml [grep_patterns]`,

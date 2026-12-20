@@ -1,11 +1,10 @@
 # The reusable stack
 
-The 1.x stack covers eighteen platform folders, the `_cross_target` rules they
-share, the checker, the standalone `hachi` CLI and scoped MCP server (S-67), the reusable agent
-skill, the bootstrap templates and checked examples. An app pins a release in
-`.code-generation-config/hachi.toml` backed by a shared read-only local cache (or, in legacy mode,
-vendors this folder as a pinned `git subtree`; see "Distribution"), writes its own `config/` and
-`product/`, and edits nothing here.
+The registry has 28 active targets, including the shared `_cross_target` rules and
+27 platform folders. Consumers keep their own `config/` and `product/` under `.hachi/`.
+Hachi also recognizes an existing `.code-generation-config/` directory. If both exist,
+`.hachi/` wins. Paths below that use the older name refer to the selected directory.
+The shared stack comes from a pinned manifest or a vendored Git subtree.
 
 ## 1.x long-term support
 
@@ -124,13 +123,9 @@ One line per folder under `stack/`:
 - `macos-app/` — the SwiftUI macOS app: rules for `macos/macos-app/` (S-19).
 - `watchos-app/` — the watchOS companion: rules for `ios/watchos-app/` (S-20).
 - `wear-app/` — the Wear OS app: rules for `android/wear/` (S-21).
-- `scripts/` — `check_config.py`, the migration helpers, `clean_targets.txt`, and check 19's
-  `declarations_allow.toml` (platform and library type names).
-- `repo-scripts/` — `check_boundaries.sh`, `check_module_files.sh` and `rename.sh`; each honors
-  `HACHI_STACK_ROOT` (defaulting to `.code-generation-config/stack`, S-67). Repos pinned with
-  `hachi.toml` invoke them via `hachi boundaries`, `hachi module-files` and `hachi rename --check`
-  without copying them into `scripts/`; check 9 still verifies byte-identity for any root copy that
-  exists.
+- `scripts/` — data used by the checker and regression tests. This includes
+  `clean_targets.txt`, `declarations_allow.toml` and the boundary lexer corpus.
+- `repo-scripts/gates.toml` — selects the built-in Rust operations. See **Gate selection**.
 - `cli/` — the standalone Rust `hachi` CLI (`init`, `fetch`, `check`, `boundaries`, `module-files`,
   `rename`, `upgrade`, `mcp`) and scoped stdio MCP server backed by the shared versioned cache
   (S-67).
@@ -144,7 +139,7 @@ One line per folder under `stack/`:
   every run (check 18), so a broken example fails the main build.
 
 The two per-app layers live beside `stack/`, not inside it (a worked example keeps its own pair
-under `stack/examples/<name>/`, which `--app-root` reads):
+under `stack/examples/<name>/`, selected by `--example <name>`):
 
 - `config/` — identity (`project.toml`) and stakeholders (`mode.toml`, `developer.toml`,
   `reviewer.toml`).
@@ -255,7 +250,7 @@ through an absolute, `..` or `.` segment or a path whose real path leaves its ro
 target whose stack rules cite one and then deletes; the `.gitkeep` files are folder skeleton.
 `--todo` does not report either one missing.
 
-`check_config.py --todo` prints, in step order, the ordered fill list: each missing app copy, each
+`hachi check --todo` prints, in step order, the ordered fill list: each missing app copy, each
 `[fill]` left as `file:line`, and the delete items an unlisted target makes necessary, for the
 targets the app lists. It then runs every check 1–19 (check 18 included) and prints each failure
 under the step of the app file it names; failures that name no file of this app's plan, check
@@ -264,8 +259,7 @@ list, or covered by a delete item, is not printed twice. It ends with one summar
 actually ran and says how many of the 19 checks passed. It exits 0 only when no fill is left
 **and** the full run passes; 1 when anything is left, including a TOML parse error in the app
 (that is check-1 content, not a usage error); 2 only for a usage error (bad flags, missing config
-or app root, missing or malformed plan). It reads the same `--config-root` and `--app-root` as
-the checks.
+or app root, missing or malformed plan). It resolves the same repository, stack and application as `hachi check`.
 
 ## The worked example
 
@@ -279,14 +273,14 @@ swift-app, macos-app, react-web, c-lib, python-worker, graphics, browser-extensi
 watchos-app or wear-app, and its `[[modules]]` rows, feature cells and contract files for those
 targets are gone. It has no `[fill]` and no `[confirm]` marker; every answer is a real one.
 
-`check_config.py --app-root PATH` reads `config/` and `product/` from PATH while `stack/` still
-comes from the config root. PATH may live outside the config root: an app may keep its layers
-elsewhere, and the checker stays read-only. Every path read through `onboarding.toml` or app data
-stays inside its own root, checked on the path's real path: a linked parent directory that
-points outside is a failure and is never read. Every check works in that mode; checks 11, 13,
-and 16 exclude the example app layers under `stack/examples/` (Check 18 validates each example
-with its own vocabulary), while Check 6 scans `stack/examples/` for literal identity, provider,
-and forbidden names.
+To check a reference product, run `HACHI_LOCAL_PATH="$PWD" hachi --offline check --example library --all`
+in the stack checkout. Select an immediate, real directory under `examples/` by name.
+A consumer uses `hachi check` in its own repository or `hachi --repo-dir PATH check`.
+The application and stack each have their own roots. Paths declared by onboarding or
+product data cannot escape them through a linked parent. Checks 11, 13 and 16 exclude
+the other examples' product layers. Check 6 also scans example material for identity,
+provider and forbidden names.
+
 Check 18 `examples` runs checks 1–17 against each folder under `stack/examples/`, failing with
 the example's name, the check and the message on any failure. Each example is checked only
 against itself: the other examples' app layers are dropped from the scan. The check fails when
@@ -359,7 +353,7 @@ constraints and signatures. A green snippet scan alone cannot establish those pr
 
 ## What the stack expects of `product/`
 
-Every file below is read by `stack/scripts/check_config.py`. The check number is the one that
+The configuration gate reads the files below. The check number is the one that
 fails when the file or a required key is missing. A target the app does not list is skipped: it
 owes no product data, module, exemption or companion.
 
@@ -398,24 +392,48 @@ data file or key only when a listed target's rule references it. The `_cross_tar
 always listed and always checked. Check 12's prose product paths follow the same list: an
 unlisted target's companion blueprint is not the app's debt.
 
+## Gate selection
+
+`repo-scripts/gates.toml` contains the single line `engine = "hachi-native-v1"`.
+The CLI and stdio MCP use the same Rust operations. Each current stack declares
+`module_policy = "ddd-v1"` in the layout's `[dependency_flow]` table. Every feature
+keeps the same direction of dependencies, with language-specific directory spellings
+and documented composition roots. A missing or unknown policy fails validation.
+See [the Rust implementation and measurements](cli/RUST_PERFORMANCE_PLAN.md).
+
+The descriptor cannot supply commands. A malformed or mixed descriptor fails.
+For a script-era pin, Hachi checks the exact bytes first. Known compatible copies use
+the built-in operation. Older or customized scripts run as private sealed copies
+and can require Bash or Python 3.11+. Use only trusted pins. A failed, timed-out
+or cancelled gate is final. There is no fallback after a gate starts.
+
+For migration, install a matching CLI, then pin a reviewed native revision. Change
+Justfile and CI commands to the four gates below. Check 9 compares any retained
+copies of the three former root scripts against the final supported script bytes.
+Review local edits before removing stale copies. The native engine never runs them.
+Keep the previous pin and CLI together for rollback. Older upgrade entries below
+describe their own releases, including any then-required copy steps.
+
 ## Bootstrap for a new app
 
-### Recommended: `hachi` CLI + `.code-generation-config/hachi.toml` (clone-independent, S-67)
+### A pinned CLI and `.hachi/hachi.toml` (S-67)
 
 1. Install the standalone `hachi` Rust binary once per machine or CI image:
 
 ```sh
-cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
+repo=https://github.com/mikhilraj/hachi.git
+revision=$(git ls-remote --exit-code "$repo" refs/heads/main | cut -f1)
+test -n "$revision" && cargo install --git "$repo" --rev "$revision" --locked hachi
 ```
 
 2. Initialize a new app repository. `hachi init` fetches the pinned stack once into the shared
    read-only cache (`${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`), copies the
    starter `config/` and `product/` templates, and then writes
-   `.code-generation-config/hachi.toml` (recording the version and deterministic tree `sha256`).
+   `.hachi/hachi.toml` (recording the version and deterministic tree `sha256`).
    The pin is written last, so an `init` that fails can be rerun as it is. Concurrent `init` runs
    on one directory take turns, whatever cache directory each uses: the first publishes its pin,
    and the others stop without copying anything. On Unix the directory itself is locked; on
-   Windows the turns are taken on a lock file, `.code-generation-config/.hachi-init.lock`, which
+   Windows the turns are taken on a lock file, `.hachi/.hachi-init.lock`, which
    stays in place. Templates are read only from regular files of the stack, and written through
    directory handles held on the destination, never through a symlink. `init --force` gives every
    file it replaces the access control of the file it replaces, or stops with that file
@@ -428,11 +446,11 @@ cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v1.0.0
+hachi init --version "$revision"
 ```
 
-No `git subtree` and no copied `scripts/` files are required; only `.code-generation-config/hachi.toml`,
-`.code-generation-config/config/` and `.code-generation-config/product/` are committed to the app
+No `git subtree` and no copied `scripts/` files are required; only `.hachi/hachi.toml`,
+`.hachi/config/` and `.hachi/product/` are committed to the app
 repository.
 
 3. Work down `hachi check --todo` step by step until it prints `todo: nothing left`:
@@ -445,7 +463,7 @@ hachi check --todo
    the literal identity values: `hachi rename --check` fails a bare identity value in tracked
    product text.
 
-4. Stage the files and run all four mechanical gates (each must exit 0). The shell gates scan
+4. Stage the files and run all four mechanical gates (each must exit 0). Repository checks scan
    every tracked file of the git work tree, so they run only when git names the app's root as
    the work tree's top level; a directory that is not a git work tree is refused:
 
@@ -465,34 +483,24 @@ hachi rename --check
    (calling `hachi boundaries`, `hachi module-files` and `hachi rename --check`) and generate code
    target by target.
 
-### Legacy: `git subtree` mode (still fully supported)
+### Vendored `git subtree` mode
 
-1. Add the stack as a subtree at the pinned release, copy the two templates and copy the repo-root
-   scripts the stack's checks run from `stack/repo-scripts/`. Keep the folder name `stack/`.
+1. Add the reviewed stack at the fixed `stack/` path. For a new subtree, copy only
+   the two product templates. Keep the Hachi CLI on PATH for both checkout modes.
 
 ```sh
-mkdir -p .code-generation-config/config .code-generation-config/product scripts
 git init
 git commit --allow-empty -m "chore: start the app repository"
-git subtree add --prefix=.code-generation-config/stack <stack-repo-url> <tag>
+git subtree add --prefix=.code-generation-config/stack <stack-repo-url> <ref>
+mkdir -p .code-generation-config/config .code-generation-config/product
 cp -R .code-generation-config/stack/templates/config/. .code-generation-config/config/
 cp -R .code-generation-config/stack/templates/product/. .code-generation-config/product/
-cp .code-generation-config/stack/repo-scripts/check_boundaries.sh scripts/check_boundaries.sh
-cp .code-generation-config/stack/repo-scripts/check_module_files.sh scripts/check_module_files.sh
-cp .code-generation-config/stack/repo-scripts/rename.sh scripts/rename.sh
 ```
-
-`git init` and the empty initial commit matter: `git subtree add` needs a commit to attach the
-subtree to, and `check_boundaries.sh`, `check_module_files.sh` and `rename.sh --check` read the
-files git tracks. The stack itself arrives as the subtree the "Distribution" section describes,
-pinned to one release; an app never copies another app's checkout. The three scripts come from the
-stack's `repo-scripts/`. The stack has no build-box entry point: an app may add its own, and it is
-not part of the stack.
 
 2. Run `--todo` from the new repository root:
 
 ```sh
-python3 .code-generation-config/stack/scripts/check_config.py --todo
+hachi check --todo
 ```
 
 It prints the fill order and then every check failure under the step that owns the app file.
@@ -503,22 +511,22 @@ product companions, the routes and vocabularies, the per-target contracts, priva
 observability, and the optional folders. A step whose `needs_targets` are all absent from
 `product/product.toml [targets] active` is skipped in the fill list, and its existing app copies
 are `delete:` items. In `product/**`, write `{project}`, `{display_name}`, `{PROJECT}` and
-`{c_prefix}` tokens, never the literal identity values: `rename.sh --check` fails a bare identity
+`{c_prefix}` tokens, never the literal identity values: `hachi rename --check` fails a bare identity
 value in tracked product text.
 
-3. Stage the files, then run the checks and the repo-root scripts. All four must exit 0:
+3. Stage the files and run the four gates. Each must exit 0.
 
 ```sh
 git add -A
-python3 .code-generation-config/stack/scripts/check_config.py
-bash scripts/check_module_files.sh
-bash scripts/check_boundaries.sh
-bash scripts/rename.sh --check
+hachi check
+hachi module-files
+hachi boundaries
+hachi rename --check
 ```
 
-`rename.sh --check` reads the tracked files, so stage or commit first. Check 17 must report no
+`hachi rename --check` reads the tracked files, so stage or commit first. Check 17 must report no
 `[fill]`, check 18 runs the worked example, and every later check reads the answers the steps
-wrote. The checker needs Python 3.11 or later; it reads TOML with `tomllib`.
+wrote. A native stack uses the same Rust checker in both distribution modes.
 
 4. Generate the `Justfile` from `stack/_cross_target/` (`repo.toml [justfile_recipes]`), then run
    the Justfile recipes. They need the generated Justfile, so they come after it exists:
@@ -536,7 +544,7 @@ The stack lives in its own repository, so every app pins the same reviewed tree.
 
 ### Pinned manifest + shared versioned cache (`hachi.toml`, recommended, S-67)
 
-Each consumer repo commits `.code-generation-config/hachi.toml`:
+The selected config directory holds `hachi.toml`. For a native checkout, use the full reviewed commit ID until a native tag is available. The historical `v1.0.0` example below selects a script-era release.
 
 ```toml
 [hachi]
@@ -641,7 +649,7 @@ cannot be determined either, every section from the old version on is listed, in
 section of the latest earlier patch release when the old one has none (`0.8.0` for `0.8.1`).
 
 In legacy `git subtree` mode, pull the newer release into the subtree (see "Distribution") and rerun
-`check_config.py --todo`. `config/` and `product/` are not touched in either mode. A new template
+`hachi check --todo`. `config/` and `product/` are not touched in either mode. A new template
 file or a new required product key appears in its step, and the checks report the rest. A new
 required product key fails check 14 with its file and key named, and a new manifest rule fails
 check 12. New stack rows use `S-n` and new product rows use `P-n`. Moved rows keep their `L-n`

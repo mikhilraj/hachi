@@ -60,7 +60,9 @@ pub fn parse(repo: &str, layout: &str) -> Result<Registry, String> {
         .and_then(|v| v.get("module_policy"))
     {
         None => ModulePolicy::Legacy,
-        Some(v) if v.as_str() == Some("ddd-v1") => ModulePolicy::DddV1,
+        Some(v) if v.as_str() == Some(shared_architecture_domain::gates::MODULE_POLICY) => {
+            ModulePolicy::DddV1
+        }
         Some(_) => {
             return Err(format!(
                 "{LAYOUT}: unsupported dependency_flow.module_policy (expected ddd-v1)"

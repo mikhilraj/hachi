@@ -6,6 +6,7 @@ use crate::context::Context;
 use configuration_application::targets::count;
 use configuration_domain::report::Report;
 use layer::{Layer, app_file, example_file, ignored};
+use shared_architecture_domain::gates::{self, Operation};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{Dir, EntryKind};
 use shared_repository_infrastructure::tracked::read_bytes;
@@ -116,12 +117,20 @@ impl Inventory {
             Some(EntryKind::Dir) => repo.open_dir("scripts")?,
             _ => None,
         };
-        let names = self
+        let mut shipped = self
             .stack
             .files
             .keys()
             .filter_map(|p| p.strip_prefix("repo-scripts/"))
-            .filter(|n| !n.contains('/'))
+            .filter(|n| !n.contains('/') && *n != gates::FILE)
+            .collect::<BTreeSet<_>>();
+        if self.stack.files.contains_key(gates::PATH) {
+            // A migrated consumer may retain copies of the three old gates.
+            // Check for drift, but never dispatch to consumer files.
+            shipped.extend(Operation::REPOSITORY.map(Operation::script));
+        }
+        let names = shipped
+            .into_iter()
             .filter_map(|n| Some((scripts.as_ref()?, n, format!("scripts/{n}"))));
         let lock = shared_architecture_domain::paths::CONTRACTS_LOCK;
         for (dir, name, path) in names.chain(std::iter::once((&repo, lock, lock.to_owned()))) {

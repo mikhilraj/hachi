@@ -3,13 +3,14 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::{
     dir::{Dir, EntryKind},
     proc::{
-        ENV_GIT_TIMEOUT_SECS, check_cancelled, clear_git_repo_env, run_scoped_command,
-        timeout_from_env,
+        ENV_GIT_TIMEOUT_SECS, SealedScriptCopy, check_cancelled, clear_git_repo_env,
+        run_scoped_command, timeout_from_env,
     },
 };
 
@@ -18,7 +19,7 @@ use shared_platform_infrastructure::{
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn listing(cwd: &Path) -> Result<Vec<u8>> {
+fn listing(cwd: &Path, remaining: Duration) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd)
         .args(["ls-files", "-z", "--cached", "--full-name"]);
@@ -33,7 +34,7 @@ fn listing(cwd: &Path) -> Result<Vec<u8>> {
     }
     let output = run_scoped_command(
         &mut cmd,
-        timeout_from_env(ENV_GIT_TIMEOUT_SECS, 30),
+        timeout_from_env(ENV_GIT_TIMEOUT_SECS, 30).min(remaining),
         MAX_INDEX_BYTES,
         |e| HachiError::io(cwd, e),
     )?;
@@ -50,6 +51,45 @@ fn listing(cwd: &Path) -> Result<Vec<u8>> {
         )));
     }
     Ok(output.stdout)
+}
+
+/// Run Git directly under the host's cancellation and timeout scope. A
+/// nested supervisor in a worker would put Git in a second process group
+/// that the host cannot reap when cancelling the worker.
+pub fn capture_index(root: &Path, remaining: Duration) -> Result<SealedScriptCopy> {
+    let (mut data, status) = match listing(root, remaining) {
+        Ok(bytes) => (bytes, b'+'),
+        // Preserve diagnostic order. In particular rename validates the
+        // product identity before it consumes the index.
+        Err(HachiError::Git(message)) => (message.into_bytes(), b'-'),
+        Err(error) => return Err(error),
+    };
+    check_cancelled()?;
+    // A trailing status also distinguishes an empty Git index from EOF.
+    data.push(status);
+    SealedScriptCopy::create("index", &data)
+}
+
+fn captured(input: impl Read) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    input
+        .take(MAX_INDEX_BYTES as u64 + 2)
+        .read_to_end(&mut data)
+        .map_err(|e| HachiError::io("gate input", e))?;
+    match data.pop() {
+        Some(b'+') if data.len() <= MAX_INDEX_BYTES => Ok(data),
+        Some(b'-') if data.len() <= MAX_INDEX_BYTES => {
+            Err(HachiError::Git(String::from_utf8_lossy(&data).into_owned()))
+        }
+        _ => Err(HachiError::Git("missing or incomplete gate index".into())),
+    }
+}
+
+/// Standalone inspections own Git. Supervised workers only read a previously
+/// captured listing, including any Git failure, from their private input.
+pub enum Index {
+    Git,
+    Captured,
 }
 
 fn parse(output: &[u8]) -> Result<BTreeSet<String>> {
@@ -78,9 +118,13 @@ pub struct Worktree {
 }
 
 impl Worktree {
-    pub fn open(root: &Path) -> Result<Self> {
+    pub fn open(root: &Path, index: Index) -> Result<Self> {
         let root = Dir::open(root)?;
-        let paths = parse(&listing(root.path())?)?;
+        let bytes = match index {
+            Index::Git => listing(root.path(), Duration::MAX)?,
+            Index::Captured => captured(std::io::stdin().lock())?,
+        };
+        let paths = parse(&bytes)?;
         Ok(Self { root, paths })
     }
 
@@ -127,6 +171,15 @@ pub fn read_bytes(file: File, path: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_listing_never_treats_missing_input_or_git_errors_as_empty() {
+        assert!(captured(&b""[..]).is_err());
+        assert!(captured(&b"foo\0"[..]).is_err());
+        assert_eq!(captured(&b"+"[..]).unwrap(), b"");
+        assert_eq!(captured(&b"+\0-\0+"[..]).unwrap(), b"+\0-\0");
+        assert!(matches!(captured(&b"failed-"[..]), Err(HachiError::Git(e)) if e == "failed"));
+    }
 
     #[test]
     fn literal_paths_are_sorted_deduplicated_and_never_unquoted() {

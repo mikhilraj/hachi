@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan the wear-app target (`android/wear/` and the `wear/`
 plugin sub-package) for violations of
 `.code-generation-config/stack/wear-app/design-rules/`. Generated 5th-Nov-2026 against

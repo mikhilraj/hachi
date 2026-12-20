@@ -32,9 +32,19 @@ pub fn dispatch(cli: Cli) -> Result<i32> {
             print_sha256,
             print_root,
         } => commands::cmd_fetch(&cli.repo_dir, offline, print_sha256, print_root),
-        Command::Check { todo, all, binds } => {
-            commands::cmd_check(&cli.repo_dir, todo, all, binds.as_deref(), offline)
-        }
+        Command::Check {
+            todo,
+            all,
+            binds,
+            example,
+        } => commands::check_configuration(
+            &cli.repo_dir,
+            todo,
+            all,
+            binds.as_deref(),
+            offline,
+            example.as_deref(),
+        ),
         Command::CheckCommits {
             guidelines,
             message,

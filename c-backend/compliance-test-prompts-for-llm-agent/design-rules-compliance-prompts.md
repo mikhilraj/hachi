@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`c-backend`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Scan `c-backend/` against `.code-generation-config/stack/c-backend/design-rules/`.
 
 ## Scan Roots

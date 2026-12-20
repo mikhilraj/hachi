@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+pub use shared_architecture_domain::gates::{self, Operation};
 use shared_kernel_domain::error::{HachiError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,22 @@ pub enum ScriptRequest<'a> {
 }
 
 impl<'a> ScriptRequest<'a> {
+    /// A name alone must never authorize a different operation or a write.
+    pub fn operation(self) -> Option<Operation> {
+        match self {
+            Self::Check(_) => Some(Operation::Check),
+            Self::Repository { gate, script, args } => {
+                let operation = Operation::REPOSITORY
+                    .into_iter()
+                    .find(|op| op.script() == script)?;
+                let normal = gate == operation.name() && args.is_empty();
+                let check =
+                    operation == Operation::Rename && gate == "rename-check" && args == ["--check"];
+                (normal || check).then_some(operation)
+            }
+        }
+    }
+
     pub fn name(self) -> &'a str {
         match self {
             Self::Check(options) if options.todo => "todo",
@@ -112,18 +129,24 @@ pub struct StackLayout<'a> {
 }
 
 impl CheckOptions<'_> {
+    pub fn native_arguments(self, layout: StackLayout<'_>) -> Vec<OsString> {
+        let mut args = vec![
+            "--config-root".into(),
+            layout.app.into(),
+            "--stack-root".into(),
+            layout.stack.into(),
+            "--app-root".into(),
+            layout.app.into(),
+        ];
+        self.flags(&mut args);
+        args
+    }
+
     /// Derive compatibility from the exact bytes the interpreter will execute.
     pub fn arguments(self, layout: StackLayout<'_>, script: &[u8]) -> Result<Vec<OsString>> {
         let mut args: Vec<OsString> = vec!["--config-root".into()];
         if contains(script, b"--stack-root") {
-            // Anchor the config root even when the pinned script can infer its own.
-            args.extend([
-                layout.app.into(),
-                "--stack-root".into(),
-                layout.stack.into(),
-                "--app-root".into(),
-                layout.app.into(),
-            ]);
+            return Ok(self.native_arguments(layout));
         } else if let Some(cache) = layout.cache_version {
             args.extend([cache.into(), "--app-root".into(), layout.app.into()]);
         } else if layout.legacy_subtree {
@@ -139,6 +162,11 @@ impl CheckOptions<'_> {
                 layout.stack.display()
             )));
         }
+        self.flags(&mut args);
+        Ok(args)
+    }
+
+    fn flags(self, args: &mut Vec<OsString>) {
         if self.todo {
             args.push("--todo".into());
         }
@@ -149,7 +177,6 @@ impl CheckOptions<'_> {
             args.push("--binds".into());
             args.push(target.into());
         }
-        Ok(args)
     }
 }
 

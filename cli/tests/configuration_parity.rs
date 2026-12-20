@@ -126,7 +126,7 @@ fn replay(case: &Json, inventory: &Inventory) -> Vec<String> {
     if let Some(option) = case["option"].as_str() {
         let (code, out, err) = if option == "binds" {
             let target = label(&case["target"]);
-            display::bindings(target, binds(&ctx, target))
+            display::bindings("check_config.py", target, binds(&ctx, target))
         } else {
             assert_eq!(option, "todo");
             let mut reports = Vec::new();
@@ -136,7 +136,7 @@ fn replay(case: &Json, inventory: &Inventory) -> Vec<String> {
                 }
                 plan.finish(&reports)
             });
-            display::todo(result, &reports)
+            display::todo("check_config.py", result, &reports)
         };
         compare("code", &case["code"].to_string(), &code.to_string());
         compare("out", label(&case["out"]), &out);

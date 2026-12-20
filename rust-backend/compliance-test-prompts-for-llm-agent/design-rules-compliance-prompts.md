@@ -1,5 +1,7 @@
 # Design Rules Compliance Checks
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts to check the workspace against the design rules.
 
 ## Scan Roots

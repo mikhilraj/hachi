@@ -3,14 +3,10 @@ use configuration_application::{Report, SUBFOLDERS, inventory::Inventory, target
 use std::fmt::Write;
 use std::path::Path;
 
-pub fn roots(config: &Path, app: &Path, todo: bool) -> String {
-    let name = if todo {
-        "check_config.py --todo"
-    } else {
-        "check_config.py"
-    };
+pub fn roots(command: &str, config: &Path, app: &Path, todo: bool) -> String {
+    let suffix = if todo { " --todo" } else { "" };
     format!(
-        "{name}: config root {}\n{name}: app root {}\n",
+        "{command}{suffix}: config root {}\n{command}{suffix}: app root {}\n",
         config.display(),
         app.display()
     )

@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts for LLM Agent
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan the `react-web` target (`web/`) for violations of
 `.code-generation-config/stack/react-web/design-rules/`. The target is one pnpm workspace with three apps
 (`staff-console`, `web`, `desktop`) and the packages they share; the generated types under
@@ -21,7 +23,7 @@ Count each task failure once. Explain any manual finding that contradicts a pass
 
 `tsc --noEmit`, the flat ESLint config (`boundaries`, the L-148 barrel rule, `jsx-a11y`, the
 no-inline-literal rules), the i18n parity script, `check-budgets`, the Playwright header and axe
-specs and `scripts/check_boundaries.sh` are the mechanical enforcement of several rules below.
+specs and `hachi boundaries` are the mechanical enforcement of several rules below.
 Read their output first.
 
 ## Scan Roots

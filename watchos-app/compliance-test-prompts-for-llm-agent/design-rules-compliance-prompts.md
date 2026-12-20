@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts for LLM Agent
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan the watchOS companion target (`ios/watchos-app/`) for
 violations of `.code-generation-config/stack/watchos-app/design-rules/`. The table has 66 rows, one
 per `rule_id` of `watchos-app.md` section 7.2, plus four rows that cite `_cross_target` rules the

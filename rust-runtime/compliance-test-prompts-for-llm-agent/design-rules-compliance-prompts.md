@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`rust-runtime`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Scan `runtime/` against `.code-generation-config/stack/rust-runtime/design-rules/`.
 
 ## Scan Roots

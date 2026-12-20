@@ -6,19 +6,19 @@ use configuration_application::{
 };
 use std::fmt::Write;
 
-pub fn bindings(target: &str, result: Result<Bindings, String>) -> (u8, String, String) {
+pub fn bindings(
+    command: &str,
+    target: &str,
+    result: Result<Bindings, String>,
+) -> (u8, String, String) {
     let bindings = match result {
         Ok(value) => value,
         Err(message) => {
-            return (
-                2,
-                String::new(),
-                format!("check_config.py --binds: {message}\n"),
-            );
+            return (2, String::new(), format!("{command} --binds: {message}\n"));
         }
     };
     let mut text = format!(
-        "check_config.py --binds {target} (registry: {REGISTRY})\nstatus {}; roots {}; languages {}; builds {}\n",
+        "{command} --binds {target} (registry: {REGISTRY})\nstatus {}; roots {}; languages {}; builds {}\n",
         bindings.status, bindings.roots, bindings.languages, bindings.builds
     );
     for (title, items) in [
@@ -48,7 +48,11 @@ fn write_steps(text: &mut String, steps: &[(i64, String)], entries: &Sections) {
     }
 }
 
-pub fn todo(result: Result<Todo, Vec<String>>, reports: &[Report]) -> (u8, String, String) {
+pub fn todo(
+    command: &str,
+    result: Result<Todo, Vec<String>>,
+    reports: &[Report],
+) -> (u8, String, String) {
     let Todo {
         root,
         steps,
@@ -62,12 +66,12 @@ pub fn todo(result: Result<Todo, Vec<String>>, reports: &[Report]) -> (u8, Strin
                 String::new(),
                 errors
                     .into_iter()
-                    .map(|e| format!("check_config.py --todo: {e}\n"))
+                    .map(|e| format!("{command} --todo: {e}\n"))
                     .collect(),
             );
         }
     };
-    let mut text = format!("check_config.py --todo: fill order, app root {root}\n");
+    let mut text = format!("{command} --todo: fill order, app root {root}\n");
     write_steps(&mut text, &steps, &work.tasks);
     let items = work.tasks.values().map(Vec::len).sum::<usize>();
     let ran = count(work.steps_run, "step");

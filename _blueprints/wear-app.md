@@ -60,7 +60,7 @@ android/                                  # ONE Gradle build (all Android target
 
 Package roots: `{project_package}.wear` for `:wear:app`, `{project_package}.wear.core.{core_module}`, `{project_package}.wear.feature.{feature}`, `{project_package}.wear.tile` and, later, `{project_package}.wear.complication`. Each module's Android `namespace` equals its package root and is written by the `{project}.wear.*` convention plugins, never in a module's `build.gradle.kts`. The `applicationId` is the shared base package, so a Wear APK of a product with a phone app uses the same package and signing key as the phone app; a watch-only product uses its own base package, which is product data (S-21). Resource prefix `{project}_wear_`.
 
-**The SDK edge.** The watch declares exactly two SDK Gradle projects in `main` source sets: `:sdk:runtime` (the one coordinate that exposes `:sdk:kernel`, the four `:sdk:{module}:api` projects and `:sdk:shared:common:api` with `api(...)`) and `:sdk:kernel` (declared directly only by `:wear:core:common`, `:wear:core:data` and `:wear:tile`, which are pure Kotlin, need kernel enums or read the snapshot's enums). Test source sets declare exactly one test-time project, `:sdk:testing-android`, and only through `:wear:core:testing`, which re-exports it with `api` (L-21). `:sdk:testing` is never declared. Every other `:sdk:*` project is forbidden, by kotlin-sdk's names: `:sdk:{module}:{domain,application,infrastructure}` for `lending`, `members`, `kiosk`, `entry`, `:sdk:shared:core:{domain,infrastructure}`, `:sdk:shared:gate:domain`, `:sdk:shared:common:{infrastructure,api}`, `:sdk:shared:ffi`, `:sdk:shared:observability`, `:sdk:shared:keystore`, `:sdk:testing` and `:sdk:fixture`. The edge is narrower than `_cross_target` §2.2, and a narrower edge never fails `check_boundaries`.
+**The SDK edge.** The watch declares exactly two SDK Gradle projects in `main` source sets: `:sdk:runtime` (the one coordinate that exposes `:sdk:kernel`, the four `:sdk:{module}:api` projects and `:sdk:shared:common:api` with `api(...)`) and `:sdk:kernel` (declared directly only by `:wear:core:common`, `:wear:core:data` and `:wear:tile`, which are pure Kotlin, need kernel enums or read the snapshot's enums). Test source sets declare exactly one test-time project, `:sdk:testing-android`, and only through `:wear:core:testing`, which re-exports it with `api` (L-21). `:sdk:testing` is never declared. Every other `:sdk:*` project is forbidden, by kotlin-sdk's names: `:sdk:{module}:{domain,application,infrastructure}` for `lending`, `members`, `kiosk`, `entry`, `:sdk:shared:core:{domain,infrastructure}`, `:sdk:shared:gate:domain`, `:sdk:shared:common:{infrastructure,api}`, `:sdk:shared:ffi`, `:sdk:shared:observability`, `:sdk:shared:keystore`, `:sdk:testing` and `:sdk:fixture`. The edge is narrower than `_cross_target` §2.2, and a narrower edge never fails `hachi boundaries`.
 
 **What this target's code must never contain:**
 
@@ -892,7 +892,7 @@ No new `[tree]` entry and no new top-level folder. The settings include is a `_c
 
 ### 9a.3 `[coverage]` cells
 
-No new `[coverage]` cell or projection is owed: `_element_map.toml`, `_rendering.toml`, `naming-translation.toml` and `shared-vocabularies.toml` are keyed by language, Kotlin already has a cell in each, and the target adds no language and no new vocabulary column. The Kotlin cells that name this target are part of the merged comment-table change request: `_element_map.toml:17` adds `wear-app` to the Kotlin prose, `_rendering.toml:31` writes `targets = ["kotlin-sdk", "kotlin-app", "wear-app"]`, `_rendering.toml:43` says "in all three Kotlin targets' code-structure [formatting]", and the `composable`/`string-entry` cells at `_element_map.toml:75` and `:119` become "the Kotlin app targets". The Kotlin `[coverage.projections]` entries already name the generator or mirror test (`ErrorCodes.kt`, `FeatureFlags.kt`, the committed bindings and `CoreConstants.kt`), and the watch consumes the same generated files through `:sdk:kernel` or `:sdk:runtime`. Step 5 therefore adds no cell; `check_config.py --binds wear-app` must still show the Kotlin cells as owed and satisfied.
+No new `[coverage]` cell or projection is owed: `_element_map.toml`, `_rendering.toml`, `naming-translation.toml` and `shared-vocabularies.toml` are keyed by language, Kotlin already has a cell in each, and the target adds no language and no new vocabulary column. The Kotlin cells that name this target are part of the merged comment-table change request: `_element_map.toml:17` adds `wear-app` to the Kotlin prose, `_rendering.toml:31` writes `targets = ["kotlin-sdk", "kotlin-app", "wear-app"]`, `_rendering.toml:43` says "in all three Kotlin targets' code-structure [formatting]", and the `composable`/`string-entry` cells at `_element_map.toml:75` and `:119` become "the Kotlin app targets". The Kotlin `[coverage.projections]` entries already name the generator or mirror test (`ErrorCodes.kt`, `FeatureFlags.kt`, the committed bindings and `CoreConstants.kt`), and the watch consumes the same generated files through `:sdk:kernel` or `:sdk:runtime`. Step 5 therefore adds no cell; `hachi check --binds wear-app` must still show the Kotlin cells as owed and satisfied.
 
 ### 9a.4 Seam hosts and `[[seams]]` rows
 
@@ -947,7 +947,7 @@ wear_apk_budget_bytes = 0  # [confirm] (S-27): provisional until measured; 0 mea
 
 ### 9a.6 The 20 `_cross_target` design-rules files: exact lines
 
-The five ids are applied by `stack/scripts/add_target_verdicts.py` (S-16); this table is the `wear-app` row of that one migration. The script is in the worktree and has been applied in A3; it refuses a second run, so the table is a record, not a to-do.
+The A3 migration (S-16) applied all five ids in one pass. This table records the `wear-app` row of that migration.
 
 | File (path under `design-rules/`) | Line | Edit |
 |---|---:|---|
@@ -1014,7 +1014,7 @@ The five ids are applied by `stack/scripts/add_target_verdicts.py` (S-16); this 
 1. `cross-workspace-owners:banned.rust_workspaces`: `android/wear/` has no Cargo manifest.
 2. `redaction:redaction_points`: the watch logs and exports through the SDK and hosts no redaction point.
 
-Check 10 accepts an exclusion from either only with a ledger row whose text names `wear-app` and the full scope (`_cross_target.md` §7.2.1; L-110; `check_config.py` `check_pair`). S-21 does not contain either clause, and the research memo expected a separate row only for the redaction one. A cited reason is not enough for the rust-workspaces exclusion because it is an inner scope of a safety-critical file.
+The scope check in `hachi check` requires a ledger row naming `wear-app` and the full scope for either exclusion (`_cross_target.md` §7.2.1, L-110). The original S-21 lacked both clauses, and the research memo expected a separate row only for the redaction one. A cited reason is not enough for the rust-workspaces exclusion because it is an inner scope of a safety-critical file.
 
 Before onboarding step 4, S-21 was amended (applied in A3) with the sentence:
 

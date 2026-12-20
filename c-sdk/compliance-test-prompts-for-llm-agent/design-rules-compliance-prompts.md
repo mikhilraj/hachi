@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`c-sdk`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Scan `c-sdk/` against `.code-generation-config/stack/c-sdk/design-rules/`.
 
 ## Scan Roots

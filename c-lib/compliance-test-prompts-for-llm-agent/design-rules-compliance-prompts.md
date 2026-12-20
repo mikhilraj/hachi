@@ -1,11 +1,11 @@
 # Design Rules Compliance Test Prompts (`c-lib`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts to scan the repository for violations of the c-lib rules in
 `.code-generation-config/stack/c-lib/design-rules/`. Every path is relative to the repo root. Run the
 mechanical checks first and read their exit codes: `just lint`, `just check-boundaries`,
-`just check-drift`, `just rename-check` (and, for the config tree itself,
-`/opt/homebrew/bin/python3 .code-generation-config/stack/scripts/check_config.py` on Python 3.11+). Only
-then run the prompts below.
+`just check-drift`, `just rename-check` and `hachi check` for the config tree. Then run the prompts below.
 
 ## Scan Roots
 

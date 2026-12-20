@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts for LLM Agent
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan the `browser-extension` target
 (`web/extensions/browser-extension/`) for violations of
 `.code-generation-config/stack/browser-extension/design-rules/`. The target is one private pnpm
@@ -29,7 +31,7 @@ Read the `manifest:check`, `i18n:check`, `check-budgets` and e2e output first: `
 `tsconfig.json` and `tsconfig.worker.json`, the flat ESLint config (context boundaries,
 `no-restricted-imports`, `no-restricted-globals`, `jsx-a11y`, the L-148 barrel rule and the
 no-inline-literal rules), the manifest snapshot parity, the per-locale key parity, the bundle
-budgets, the Playwright header and axe specs and `scripts/check_boundaries.sh` are the mechanical
+budgets, the Playwright header and axe specs and `hachi boundaries` are the mechanical
 enforcement of many rules below. Reconcile every manual finding with those results: a finding a task
 already reports is a failing task, not a new issue, and a manual scan never overrides a green
 mechanical check without a reason.

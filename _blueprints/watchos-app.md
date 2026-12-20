@@ -1021,12 +1021,9 @@ decode time on the simulator, and the contract test asserts both against the cap
 The 20 verdicts below are the proposal for onboarding step 4. Sixteen bind `watchos-app`; four exclude
 it at file level. Four of the inner-scope exclusions are from safety-critical scopes (`redaction:redaction_points`,
 `security-privacy:play_policy`, `cross-workspace-owners:banned.rust_workspaces` and
-`cross-workspace-owners:banned.android_manifests`), and S-20 does not name a scope; §9a requests
-**S-23** to record them,
-mirroring S-7 for the two Swift targets. Until that row is written, `check_config.py` will reject those
-four inner-scope verdicts, as it should. The sweep itself is one script, `stack/scripts/add_target_verdicts.py`
-(S-16), over these 20 files and their inner scopes; the other targets' design-rules files keep the id
-lists they were generated with and are not swept.
+`cross-workspace-owners:banned.android_manifests`). **S-23** names the target and scopes for
+`hachi check`, mirroring S-7 for the two Swift targets. The A3 migration (S-16) covered these
+20 files and their inner scopes. The other targets retained their original id lists.
 
 ### 9.1 The 20 file verdicts
 
@@ -1124,9 +1121,9 @@ not scaffolded yet)`.
 | `:227-234` | `[android_build.excludes]` | add `watchos-app = "§2.1, S-20: ios/watchos-app/ builds with SwiftPM and Xcode, never with the Gradle build"` |
 | `:118-122` | `test_time_reads` | add two rows: the relay fixture (readers `ios/swift-app/Tests/{Project}AppShellTests/Platform/WatchRelayTests.swift` and `ios/watchos-app/Tests/{Project}WatchRelayTests/Contract/**`), and `.code-generation-config/product/contracts/observability.toml [log_field_allowlist]` (reader `ios/watchos-app/Tests/{Project}WatchCommonTests/Logging/LogFieldParityTests.swift`) |
 
-`scripts/check_boundaries.sh` (`:441-447`) gains the watch's package check in the iOS block, and `:459`'s
-`git ls-files 'ios/*'` loop already covers `ios/watchos-app/`; the script reads `build_time_edges` and
-fails an embed the list lacks.
+Run `hachi boundaries` for the repository, including `ios/watchos-app/`. The watchOS lint job
+checks the package locally. Verify the embed against `build_time_edges` and run the project and
+archive checks in §2.7.
 
 **4. The verdict edits and the `[coverage]` cells** — the 20 files of §9.1, by line (append
 `"watchos-app"` to `binds`, or add one exclusion entry with the reason §9.1/§9.2 gives):
@@ -1272,7 +1269,7 @@ no row here is confirm-later (see the header).
 | D21 | The snapshot carries counts, renewal ids, a short object label (≤ 64 characters, never a person name), a status, a deadline and a correlation id; never a transcript, message, amount, token or free-text note; the complication renders only the count, the label and the deadline | The watch is a glance, and a complication is visible without unlocking; the field set is the smallest that renders the four surfaces |
 | D22 | File header `//` with bare `#`/`##` text lines; element docs DocC `///`; no `/** */`; no block tags; stakeholder lines last; 100 columns | The `swift-app` rule, unchanged; DocC's directives swallow the stakeholder block when a colon is missing |
 | D23 | File names PascalCase = primary declaration; config category spelling lower_snake; emitted folders use `{category_dir}` | The Swift conventions and the config's 1:1 category map |
-| D24 | The identity derives as `{bundle_id}.watchkitapp` (app), `{bundle_id}.watchkitapp.widgets` (widget) and `group.{bundle_id}.watchkitapp` (App Group); `{display_name}` expands only into the watch app's `CFBundleDisplayName`; `{Project}Watch*` is added to `project-identity.toml` position 15 | One configured base, one derivation, and a rename that rewrites positions rather than files |
+| D24 | The identity derives as `{bundle_id}.watchkitapp` (app), `{bundle_id}.watchkitapp.widgets` (widget) and `group.{bundle_id}.watchkitapp` (App Group); `{display_name}` expands only into the watch app's `CFBundleDisplayName`; `{Project}Watch*` is added to `project-identity.toml` position 15 | One configured base, one derivation, and a small set of positions to update manually and verify with `hachi rename --check` |
 | D25 | The build: one project with synchronized folders, three xcconfigs, one scheme, one test plan and three scripts; no XcodeGen/Tuist, no run-script build phase and no generated source at build time | One build definition, reviewable in a diff; the embed is the one cross-project setting and it is checked by a script |
 | D26 | The iOS app embeds the watch app through a workspace reference, a target dependency and an Embed Watch Content phase; `just archive-ios` runs `check-embed.sh project` before `xcodebuild archive` and `check-embed.sh archive` on the produced `.xcarchive` right after it, so the version parity is asserted on the two Info.plists inside the archive; the watch job never builds the SDK | S-20's build-time edge; the watch compiles in its own job, and the archive is the one place the two roots meet |
 

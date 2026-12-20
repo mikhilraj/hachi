@@ -8,7 +8,12 @@ use hachi::error::{HachiError, Result};
 use shared_cli_presentation::CheckInvocation;
 use std::{ffi::OsString, path::Path};
 
-pub fn run(stack: &Path, args: &[OsString]) -> Result<u8> {
+pub fn run(stack: &Path, args: &[OsString], current: bool) -> Result<u8> {
+    let command = if current {
+        "hachi check"
+    } else {
+        "check_config.py"
+    };
     let args = CheckInvocation::parse_gate(args).map_err(HachiError::InvalidArgument)?;
     if args.stack_root != stack || !args.config_root.is_absolute() || !args.app_root.is_absolute() {
         return Err(HachiError::InvalidArgument(
@@ -23,25 +28,26 @@ pub fn run(stack: &Path, args: &[OsString]) -> Result<u8> {
             "an app"
         };
         eprintln!(
-            "check_config.py: {} is not {label} root (no config/project.toml)",
+            "{command}: {} is not {label} root (no config/project.toml)",
             app.display()
         );
         return Ok(2);
     }
     if let Some(target) = args.binds {
-        let (code, out, err) = render::bindings(&target, Inventory::bindings(stack, app, &target));
+        let (code, out, err) =
+            render::bindings(command, &target, Inventory::bindings(stack, app, &target));
         print!("{out}");
         eprint!("{err}");
         return Ok(code);
     }
     let inventory = Inventory::open(stack, app)?;
     let ctx = inventory.primary();
-    let mut text = report::roots(&args.config_root, app, args.todo);
+    let mut text = report::roots(command, &args.config_root, app, args.todo);
     let plan = if args.todo {
         match Plan::prepare(&ctx) {
             Ok(plan) => Some(plan),
             Err(errors) => {
-                let (code, _, err) = render::todo(Err(errors), &[]);
+                let (code, _, err) = render::todo(command, Err(errors), &[]);
                 print!("{text}");
                 eprint!("{err}");
                 return Ok(code);
@@ -73,7 +79,7 @@ pub fn run(stack: &Path, args: &[OsString]) -> Result<u8> {
         pending: Vec::new(),
     });
     let code = if let Some(plan) = plan {
-        let (code, out, _) = render::todo(Ok(plan.finish(&reports)), &reports);
+        let (code, out, _) = render::todo(command, Ok(plan.finish(&reports)), &reports);
         text.push_str(&out);
         code
     } else {

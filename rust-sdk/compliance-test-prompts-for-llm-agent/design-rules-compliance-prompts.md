@@ -1,5 +1,7 @@
 # Design Rules Compliance Checks
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these checks to scan the on-device core for violations of the rust-sdk design rules. Every prompt is written for the `sdk/` Cargo workspace; the backend, the Android and Kotlin clients, the C host and `contracts/` are outside every scan root.
 
 ## Scan Roots

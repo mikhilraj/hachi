@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts for LLM Agent
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan the `graphics` target for violations of
 `.code-generation-config/stack/graphics/design-rules/`. The target is the optional heavy-graphics
 stack: the Cargo workspace `graphics/`, the Gradle project `android/graphics/` and its convention
@@ -54,7 +56,7 @@ with those results: a finding a task already reports is a failing task, not a ne
 
 `cargo xtask check` verifies layer edges, dependency owners, the banned list, unsafe placement,
 the shader set, binding layouts and JNI source without a built Android library. Read its output
-and that of `scripts/check_boundaries.sh` first. For an adopted Android target, verify that
+and that of `hachi boundaries` first. For an adopted Android target, verify that
 `just build-graphics-android` runs the Android size gate after stripping. Derive required ABIs from
 the `cargo ndk` targets. Reject empty or incomplete `[graphics] abis` even if the same ABIs are
 missing from the budgets. Require a size budget for each target and check each stripped library

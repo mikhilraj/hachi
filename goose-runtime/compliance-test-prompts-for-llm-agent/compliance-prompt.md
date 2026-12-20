@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`goose-runtime`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Scan `goose-runtime/` against `.code-generation-config/stack/goose-runtime/design-rules/`.
 
 ## Scan Roots

@@ -1,79 +1,63 @@
-# Hachi validation performance plan
+# Native validation and performance
 
-**Proposal for the existing Rust CLI and MCP server.** Speed up the checks people repeat on every edit. Keep the same rules, results, target layouts and repository pins. No migration has shipped.
+The current stack runs its four repository gates in the Rust CLI and MCP server. A consumer needs Git and a compatible Hachi binary. The stack's TOML rules and worked examples stay readable and versioned independently of the binary.
 
-**Start condition.** Finish the current correctness work, merge all three pending target batches, then fix and verify the integrated stack. Repeat the baseline on that merged revision before porting any code.
-
-### First measurement
-
-One local Python 3.14 run on macOS took 362.6 seconds for all 19 checks with the library example as the app root. The timer wrapped each check in process, including the nested runtime example. This is a single observation on a shared machine. It is not a release benchmark.
-
-| Work | Seconds | Share |
-|---|---:|---:|
-| Declaration validation across targets | 214.5 | 59% |
-| Product-word matching across both examples | 73.6 | 20% |
-| Inventory, setup and remaining checks | 74.5 | 21% |
-
-Measure declaration extraction, symbol indexing, cross-target resolution and diagnostics independently before choosing a kernel to port. Then examine matching each example's vocabulary against the same stack text. The nested example took 73.8 seconds in total, including 41.8 seconds of the product-word work already counted above. Optimizing declarations alone still leaves about 148 seconds of this run.
-
-## What to move
-
-The working tree has roughly 43,534 Rust, 13,429 Python and 7,080 shell/AWK implementation lines. This excludes tests, comments, blank lines, generated documents and rule data. The largest script, `scripts/check_config.py`, accounts for 11,901 Python lines. Line counts describe maintenance scope. Use elapsed time to choose the first port.
-
-| Current owner | Proposed destination | Reason |
-|---|---|---|
-| `scripts/check_config.py` | Native Rust validation shared by `check`, `todo` and the applicable subset for `--binds` | Reuse parsing, avoid repeated scans, and preserve each command's distinct reporting. |
-| `repo-scripts/check_boundaries.sh` | Rust checks of manifests, project graphs and source references | Eliminate repeated shell process startup. Keep target-specific Swift and Gradle validation where the package owns it. |
-| `repo-scripts/check_module_files.sh`, `rename.sh` | Rust module and identity checks, then the existing rename workflow | Reuse source facts. Keep the write path separate until previews, rollback and edits match. |
-| `cli/src/compile/scaffold/verify_contracts.py` | Retain standalone verification in exported CI | Consumers can verify pinned bundles without installing Hachi. Compare it with the Rust verifier on shared valid and invalid bundles. |
-| Generators, migration utilities, local docs server and test harnesses | Keep initially | No evidence that rewriting these improves interactive feedback. |
-
-## Flow and ownership
+## What runs where
 
 ```text
-CLI commands                 MCP requests
-       \                        /
-        existing gate dispatch and cancellation
-                      |
-         select engine for pinned stack
-             /                   \
- legacy script adapter       native validation
-                              |             |
-                    repository view     selected rules
-                              \             /
-                         ordered findings
-                      /         |          \
-                    check      todo       MCP
+CLI or MCP
+   └── resolve stack and hold its lease
+       └── choose the engine from that stack
+           ├── current descriptor → supervised Rust worker
+           └── legacy script → known fingerprint or sealed interpreter copy
+                    ↓
+                one result, in rule order
 ```
 
-Extend `cli/src/gates.rs` at its existing dispatch point. Keep the current process supervision in `cli/src/proc.rs`. Start with a small Rust module per migrated rule family. Keep domain policy independent of Git, paths on disk, subprocesses and JSON formatting. The application layer selects active targets and schedules checks. Infrastructure reads files and invokes external tools. Presentation formats existing diagnostics and exit codes. Keep module declarations and re-exports in `mod.rs`.
+| Owner under `cli/crates` | Responsibility |
+|---|---|
+| `shared/architecture/domain` | Recognized operations, engine format, layer directions and target roles |
+| `gates` | Validate requests, choose one engine and report status, timeouts and truncation |
+| `shared/platform`, `shared/repository`, `shared/stack` | Hold directory handles, supervise children, read tracked paths and verify the pin |
+| `configuration`, `declarations` | Run the 19 checks, prepare onboarding steps, inspect bindings and resolve declarations |
+| `boundaries`, `module-files`, `rename` | Enforce ownership, module contents and project identity |
+| `structures` | Generate the structure maps and serve the local preview through `hachi-devtools` |
 
-- Build one immutable inventory per validation. Reuse graph facts only where their scope and inputs match. The query graph can omit inactive targets that a full stack check must inspect.
-- Parse each distinct input once per parser and version. Keep source spans for exact diagnostics. Share stack data across examples and keep each example's vocabulary, overrides and product files isolated.
-- Start with serial correctness. Benchmark bounded CPU workers on independent files. Cap parallelism across simultaneous MCP requests and limit retained bytes. Propagate deadlines and cancellation into workers. Sort findings by the existing check and source order before applying output limits.
-- Use async I/O for concurrent waits only where measurement justifies it. Keep CPU work off the request loop. Prefer standard Rust and existing dependencies. A C or C++ component would need a measured end-to-end gain large enough to justify its ABI, build and distribution costs.
+Each full check parses one inventory. Up to four example products at a time share immutable stack inputs. Each sees its own application configuration. Output stays in inventory order. Declaration checking retains the source snippets it needs and releases the rest of the inventory before resolving uses. A binding query reads the cross-target data first and opens the full inventory when its rules need other layers.
 
-## Migration sequence
+A new gate request reads its inputs again. There is no cross-request cache of passing gate results. For tracked-file gates the host supervises Git directly and passes the worker a private, bounded listing with an explicit status. Both share the gate deadline. A missing status, failed Git process, incomplete listing or cancellation cannot produce a pass. Bare `hachi rename` prints a plan, returns 2 and makes no edits.
 
-| Phase | Deliverable | Evidence required to advance |
-|---|---|---|
-| 0. Measure | Time inventory, each of the 19 checks, nested examples, shell subprocesses, CPU and peak memory. Capture existing outputs in isolated fixtures. | Baselines for both worked examples, a real consumer and the boundary fixtures. Separate cold CLI runs from repeated MCP calls. |
-| 1. Reduce repeated work | Share immutable reads within one run. Port the most expensive measured check first, using the same inputs as the script. | Identical pass/fail results, findings, line numbers, exclusions and nested-example behavior. Show the gain on the entire command. |
-| 2. Complete configuration parity | Move remaining checks in measured order. Keep all 19 checks for both `check` and `todo`. Keep the fill list, step grouping and binding queries intact. | Compare clean and broken inputs across every registry scope, including _cross_target. Exercise missing files, stale locks and product overrides. |
-| 3. Move repository gates | Start with read-only module checks. Migrate manifests, then language-specific boundary rules, then rename checks and finally approved edits. | Replay the shell self-tests, Python repository tests and every allowed and forbidden dependency edge. Verify filenames, comments, strings, barrels, platform exceptions and rollback. |
-| 4. Reuse work between requests | Add bounded reuse in the running MCP process only after cold runs agree. Recompute dependent rules when inputs change. | Warm results equal a fresh uncached run after changes, deletions, renames, branch switches, pin updates and edits to reference examples. |
-| 5. Switch defaults | Enable native checks for stack versions with proven parity. Document each supported version and fallback. | A release candidate passes the complete gate suite and the performance criteria below. Verify the installed binary and MCP capabilities on a disposable consumer. |
+## Architecture and parity
 
-## Prevent architecture drift
+The registry includes 27 platform targets and the common `_cross_target` arbiter. A domain module owns policy. Application depends on domain. Infrastructure may depend on application and domain. Presentation depends on application. Several SDKs spell their public surface `api`. Thin platform hosts, contract bundles and composition roots have specific roles. The target matrix checks these roles and the workspace test checks Hachi's own package edges, including aliases and optional, build, test and target-specific dependencies.
 
-Keep the four-layer dependency matrix in `scripts/tests/test_declaration_lexer.py`. It covers all 12 directed, distinct-layer pairs in seven Rust roots, the TypeScript SDK and the Wasm Worker. Application can use domain. Infrastructure can use domain and application. Presentation can use application. The TypeScript SDK calls its public layer `api`. Test composition roots, shared capabilities, SDK bindings, hosts, UI projects, and test-only code separately using their own rules. The matrix cannot substitute for those checks.
+| Evidence in the Rust suite | Coverage |
+|---|---|
+| [Configuration fixtures](tests/configuration_parity.rs) | 295 archived scenarios including broken inputs, registry reports, bindings and onboarding |
+| [Repository fixtures](tests/repository_parity.rs) | 745 original boundary fixtures, 88 additional repositories, 22 additional lexer inputs, 62 module cases and 92 rename cases |
+| [Declaration fixtures](crates/declarations/infrastructure/tests/parity) | Language parsing, masking, type uses, locations and reported findings |
+| [Compiler checks](tests/compiler_fixtures.rs) | C, C++ and Goose templates, runtime behavior, public headers and bridges with local test doubles |
+| [Dispatch checks](tests/gates/native/dispatch.rs) | Native stacks, malformed descriptors, example selection, Git supervision and cancellation |
+| [Workspace ownership](tests/workspace_ownership.rs) | Physical Cargo ownership and direct dependency direction |
 
-Use the same verified stack root, tracked file semantics, symlink rules, command limits and offline policy for both engines. Keep cross-repository contracts, generated artifacts and upstream compatibility checks independent of the source cache. A changed pin, invalidated snapshot, interrupted read or failed worker must never yield a cached pass.
+The migration also replayed 5,443 declaration snippets. The original 4,931-line report matched byte for byte. The contributor commands in the [README](../README.md) run the suite and the release binary against the current checkout. Language-specific compilers remain necessary to test generated projects. The browser regression exercises real JavaScript. The exported contract verifier is a standalone locked Rust project. Its CI uses Cargo and curl without installing Hachi.
 
-## Proposed release criteria and rollback
+## Compatibility and recovery
 
-1. Compare engines on identical snapshots using at least 10 alternating cold runs and 30 warm calls per workload on the same machine. Report median, p95, peak resident memory, CPU time and subprocess count. Run one-worker and bounded-worker variants. Record toolchain, revision, target set and cache state.
-2. Require zero unexplained result differences. Include deliberate rule violations, cancellation, incomplete input, concurrent requests and a mid-run file change. Compare full diagnostics before truncation. Exercise changes in a disposable repository.
-3. Aim for at least 2× faster median full checks and 5× faster repeated checks with unchanged inputs. Investigate any p95 latency or peak memory regression over 10%. Treat these as proposed targets until measured.
-4. During development, compare both engines in CI. Once a native rule is authoritative, propagate its failures. Never retry a failed check under a different engine to obtain a pass. For unsupported stack versions use the existing sealed script path from the start.
-5. Roll back by restoring the previous engine selection for the affected stack release and invalidating native caches. Preserve pins and lockfiles. Keep the scripts available for older consumers until a deliberate compatibility decision retires them.
+- Current stacks declare exactly `engine = "hachi-native-v1"` in `repo-scripts/gates.toml` and use `dependency_flow.module_policy = "ddd-v1"`. The descriptor selects built-ins. An unsupported format, symlink or competing script is rejected.
+- Script-era pins retain their dispatch rules. An exact match for a supported script can use Rust. Other pinned scripts require their original interpreter and run from the previously checked, sealed bytes. A failed gate never retries under a different engine.
+- Install the CLI and pin the stack at the same reviewed commit. The existing `v1.4.6` tag predates the native descriptor. To roll back, restore the previous reviewed CLI and stack pin together, keep the consumer's product files and verify the previous checks. A recovered old pin may require Python or Bash again.
+- Historical scripts, including the completed one-time `migrate_paths.py` and `add_target_verdicts.py` migrations, are available at `56b5e3b3`. No current gate, map generator or preview depends on them.
+
+## Measurement method
+
+The baseline uses the same frozen `d2b7bfc4` stack, its library example and its Python 3.14.7 checker for both sides of each comparison. The first Rust release build measured here is `883e9bce` with a four-worker limit. The machine was a 10-core Apple M5 with 32 GB of memory running macOS 26.6. Other work shared the machine.
+
+Each run starts one process directly at the gate. This excludes pin resolution, CLI supervision and MCP transport. Runs rotate execution order and check the entire output, exit status and empty error stream before recording a sample. Fresh runs get separate home directories. Warm runs reuse a home directory. Neither group flushes the OS file cache. CPU is user plus system time. Peak resident memory is measured per process. The p95 uses the nearest rank.
+
+| Query | Runs per engine | Python median / p95 | Rust median / p95 | Median CPU, Python / Rust | Median peak RSS, Python / Rust |
+|---|---:|---:|---:|---:|---:|
+| `--binds rust-backend`, fresh | 10 | 22.287 / 24.386 s | 0.024 / 0.031 s | 21.588 / 0.021 s | 213.9 / 11.7 MiB |
+| `--binds rust-backend`, warm | 30 | 18.047 / 23.640 s | 0.026 / 0.089 s | 17.686 / 0.019 s | 214.3 / 11.7 MiB |
+
+All 80 binding outputs matched at 6,015 bytes each. The binding path skips most of the work in a full check. Its timing applies only to that query.

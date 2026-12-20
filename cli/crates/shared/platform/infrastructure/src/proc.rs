@@ -202,8 +202,40 @@ pub fn run_scoped_command_with_stdout(
     sink: Option<StdoutSink<'_>>,
     on_error: impl FnOnce(io::Error) -> HachiError,
 ) -> shared_kernel_domain::error::Result<BoundedOutput> {
+    run_scoped(cmd, timeout, max_bytes, Stdio::null(), sink, on_error)
+}
+
+/// Pass an already opened input to a worker. A worker never inherits the
+/// supervising process's own standard input, which may carry an MCP session.
+pub fn run_scoped_command_with_input(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+    input: Option<File>,
+    on_error: impl FnOnce(io::Error) -> HachiError,
+) -> shared_kernel_domain::error::Result<BoundedOutput> {
+    run_scoped(
+        cmd,
+        timeout,
+        max_bytes,
+        input.map_or_else(Stdio::null, Stdio::from),
+        None,
+        on_error,
+    )
+}
+
+fn run_scoped(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+    input: Stdio,
+    sink: Option<StdoutSink<'_>>,
+    on_error: impl FnOnce(io::Error) -> HachiError,
+) -> shared_kernel_domain::error::Result<BoundedOutput> {
     check_cancelled()?;
-    pipe_command(cmd);
+    cmd.stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let out = imp::run(
         cmd,
         deadline_after(timeout),

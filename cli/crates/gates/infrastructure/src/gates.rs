@@ -1,10 +1,11 @@
-//! Execute pinned scripts and report gate results.
+//! Supervise native gates and sealed legacy scripts for the resolved stack.
 
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use serde::Serialize;
 
@@ -12,13 +13,14 @@ use crate::python::{PythonRunner, discover_python_cancellable};
 use gates_application::dispatch::{self, Interpreter, Invocation, Runtime};
 use gates_domain::outcome::{Outcome, Status};
 pub use gates_domain::request::ContractGate;
-use gates_domain::request::{CheckOptions, ScriptRequest, StackLayout};
+use gates_domain::request::{CheckOptions, Operation, ScriptRequest, StackLayout, gates};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::proc::{
     CancelScope, DEFAULT_TIMEOUT_SECS, ENV_GATE_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS,
     MAX_OUTPUT_BYTES, SealedScriptCopy, check_cancelled, clear_git_repo_env, run_scoped_command,
-    timeout_from_env,
+    run_scoped_command_with_input, timeout_from_env,
 };
+use shared_repository_infrastructure::tracked::capture_index;
 use shared_stack_infrastructure::cache::is_offline;
 use shared_stack_infrastructure::resolution::{ResolutionMode, ResolvedStack};
 
@@ -163,6 +165,56 @@ impl Runtime for PinnedScripts<'_> {
         SealedScript::seal(self.0, folder, name)
     }
 
+    fn native_manifest(&self) -> Result<bool> {
+        check_cancelled()?;
+        let stack = self.0.stack_dir();
+        let Some(dir) = stack.open_dir(gates::DIRECTORY)? else {
+            return Ok(false);
+        };
+        if dir.kind(gates::FILE)?.is_none() {
+            return Ok(false);
+        }
+        let (input, _) = dir.open_file(gates::FILE)?.ok_or_else(|| {
+            HachiError::InvalidManifest(format!("{} must be a regular file", gates::PATH))
+        })?;
+        let mut bytes = Vec::new();
+        input
+            .take(gates::FORMAT.len() as u64 + 3)
+            .read_to_end(&mut bytes)
+            .map_err(|e| HachiError::io(dir.path().join(gates::FILE), e))?;
+        if !gates::supported(&bytes) {
+            return Err(HachiError::InvalidManifest(format!(
+                "unsupported {}. Update Hachi or restore the pinned stack",
+                gates::PATH
+            )));
+        }
+        if NATIVE.get().is_none() {
+            return Err(HachiError::InvalidManifest(
+                "this stack requires the native Hachi executable".into(),
+            ));
+        }
+        dir.for_each_entry(&mut |name| {
+            if name != gates::FILE {
+                return Err(HachiError::InvalidManifest(format!(
+                    "{} conflicts with unexpected entry {:?}",
+                    gates::PATH,
+                    name
+                )));
+            }
+            Ok(())
+        })?;
+        if let Some(scripts) = stack.open_dir("scripts")?
+            && scripts.kind(Operation::Check.script())?.is_some()
+        {
+            return Err(HachiError::InvalidManifest(format!(
+                "{} conflicts with {}",
+                gates::PATH,
+                Operation::Check.script()
+            )));
+        }
+        Ok(true)
+    }
+
     fn python(&self, offline: bool) -> Result<Self::Python> {
         let offline = is_offline(offline);
         let runner = discover_python_cancellable(CancelScope::current().as_deref())?;
@@ -174,11 +226,7 @@ impl Runtime for PinnedScripts<'_> {
         NATIVE.get().is_some_and(|supports| supports(name, bytes))
     }
 
-    fn execute(
-        &self,
-        script: SealedScript,
-        invocation: Invocation<'_, Self::Python>,
-    ) -> Result<Outcome> {
+    fn execute(&self, invocation: Invocation<'_, Self::Sealed, Self::Python>) -> Result<Outcome> {
         let resolved = self.0;
         let Invocation {
             gate,
@@ -186,41 +234,57 @@ impl Runtime for PinnedScripts<'_> {
             args,
             default_timeout_secs,
         } = invocation;
-        let max_bytes = if matches!(&interpreter, Interpreter::Native { repository: false })
-            && args.iter().any(|a| a == "--all")
+        let max_bytes = if matches!(
+            &interpreter,
+            Interpreter::Native {
+                operation: Operation::Check,
+                ..
+            }
+        ) && args.iter().any(|a| a == "--all")
         {
             VERBOSE_CHECK_BYTES
         } else {
             MAX_OUTPUT_BYTES
         };
-        let (mut cmd, mut shown) = match interpreter {
-            Interpreter::Native { repository } => {
-                let executable =
-                    std::env::current_exe().map_err(|e| HachiError::io(&script.shown, e))?;
-                let mut cmd = Command::new(executable);
-                cmd.arg("__native-gate")
-                    .arg(
-                        script
-                            .copy
-                            .path()
-                            .file_name()
-                            .expect("a sealed script has a name"),
+        // Borrow the selected program so a sealed interpreter input lives
+        // through completion, cancellation and child cleanup.
+        let (mut cmd, mut shown, path) = match &interpreter {
+            Interpreter::Native { operation, current } => {
+                let repository = *operation != Operation::Check;
+                let (id, path) = if *current {
+                    (operation.name(), resolved.stack_root.join(gates::PATH))
+                } else {
+                    let folder = if repository {
+                        gates::DIRECTORY
+                    } else {
+                        "scripts"
+                    };
+                    (
+                        operation.script(),
+                        resolved.stack_root.join(folder).join(operation.script()),
                     )
-                    .arg(&resolved.stack_root);
+                };
+                let executable = std::env::current_exe().map_err(|e| HachiError::io(&path, e))?;
+                let mut cmd = Command::new(executable);
+                cmd.arg("__native-gate").arg(id).arg(&resolved.stack_root);
                 isolate_gate_env(&mut cmd);
                 if repository {
                     let top = ensure_work_tree_is_the_project(resolved, gate)?;
                     confine_git_discovery(&mut cmd, &top, gate)?;
                 }
                 check_cancelled()?;
-                (cmd, vec![format!("hachi {gate} (native pin)")])
+                (cmd, vec![format!("hachi {gate} (native pin)")], path)
             }
-            Interpreter::Python((runner, offline)) => {
-                let mut cmd = runner.command_for_script(script.copy.path(), offline);
+            Interpreter::Python(script, (runner, offline)) => {
+                let mut cmd = runner.command_for_script(script.copy.path(), *offline);
                 isolate_gate_env(&mut cmd);
-                (cmd, vec![runner.display_label(offline)])
+                (
+                    cmd,
+                    vec![runner.display_label(*offline)],
+                    script.shown.clone(),
+                )
             }
-            Interpreter::Bash => {
+            Interpreter::Bash(script) => {
                 let top_level = ensure_work_tree_is_the_project(resolved, gate)?;
                 check_cancelled()?;
                 let mut cmd = Command::new("bash");
@@ -234,16 +298,50 @@ impl Runtime for PinnedScripts<'_> {
                         format!("{ENV_STACK_ROOT}={}", resolved.stack_root.display()),
                         "bash".into(),
                     ],
+                    script.shown.clone(),
                 )
             }
         };
         cmd.args(&args).current_dir(&resolved.repo_root);
         // Only the displayed command uses the original path and lossy text.
-        shown.push(script.shown.display().to_string());
+        shown.push(path.display().to_string());
         shown.extend(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
         let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, default_timeout_secs);
-        let output = run_scoped_command(&mut cmd, timeout, max_bytes, |e| {
-            HachiError::io(&script.shown, e)
+        let started = Instant::now();
+        let index = match interpreter {
+            Interpreter::Native {
+                operation: Operation::ModuleFiles | Operation::Boundaries,
+                ..
+            } => Some(capture_index(&resolved.repo_root, timeout)?),
+            Interpreter::Native {
+                operation: Operation::Rename,
+                ..
+            } if !args.is_empty() => Some(capture_index(&resolved.repo_root, timeout)?),
+            _ => None,
+        };
+        let input = index
+            .as_ref()
+            .map(|snapshot| {
+                fs::File::open(snapshot.path()).map_err(|e| HachiError::io(snapshot.path(), e))
+            })
+            .transpose()?;
+        check_cancelled()?;
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            return Ok(Outcome {
+                gate: gate.to_owned(),
+                command: shown.join(" "),
+                status: Status::TimedOut {
+                    seconds: timeout.as_secs(),
+                    open_pipe: false,
+                },
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            });
+        };
+        let output = run_scoped_command_with_input(&mut cmd, remaining, max_bytes, input, |e| {
+            HachiError::io(&path, e)
         })?;
         let status = if output.timed_out {
             Status::TimedOut {

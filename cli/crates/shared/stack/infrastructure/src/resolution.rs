@@ -73,6 +73,18 @@ impl ResolvedStack {
     pub fn stack_dir(&self) -> &Dir {
         &self.stack_dir
     }
+
+    /// Choose a single named example under the same verified stack and lease.
+    pub fn select_example(&mut self, name: &str) -> Result<()> {
+        let example = self.stack_dir.walk(&["examples", name])?.ok_or_else(|| {
+            shared_kernel_domain::error::HachiError::NotFound(format!(
+                "missing stack example '{name}'"
+            ))
+        })?;
+        self.app_root = example.path().to_owned();
+        self.app_dir = Some(Arc::new(example));
+        Ok(())
+    }
 }
 
 /// A single lookup holds the configuration directory from the first manifest read

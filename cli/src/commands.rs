@@ -1129,7 +1129,7 @@ fn write_output(
     }
 }
 
-/// Run `check_config.py` against the consumer repo using the resolved stack.
+/// Run the resolved configuration gate against the consumer.
 pub fn cmd_check(
     repo_dir: &Path,
     todo: bool,
@@ -1137,8 +1137,22 @@ pub fn cmd_check(
     binds: Option<&str>,
     offline: bool,
 ) -> Result<i32> {
+    check_configuration(repo_dir, todo, all, binds, offline, None)
+}
+
+pub fn check_configuration(
+    repo_dir: &Path,
+    todo: bool,
+    all: bool,
+    binds: Option<&str>,
+    offline: bool,
+    example: Option<&str>,
+) -> Result<i32> {
     let repo_root = discover_repo_root(repo_dir)?;
-    let resolved = resolve_stack(&repo_root, offline)?;
+    let mut resolved = resolve_stack(&repo_root, offline)?;
+    if let Some(name) = example {
+        resolved.select_example(name)?;
+    }
     let out = run_check_config(&resolved, todo, all, binds, offline)?;
     emit_gate_output(&out)
 }

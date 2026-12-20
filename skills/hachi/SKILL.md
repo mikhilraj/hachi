@@ -48,8 +48,8 @@ Hosts with prompt support can use `prompts/list` and `prompts/get` for `hachi_mo
    - One tool result carries at most 8 MiB of file text. If a call is refused as too large, narrow it (a `category`, one `rule_id` or one template `path`).
 
 4. **Run mechanical gates before compliance review**
-   Run deterministic gates through `hachi_run_gates(repo_path, gate)` (or the equivalent CLI commands). Unlike the ten read-only query tools (including the four graph tools `hachi_task_pack`, `hachi_check_file`, `hachi_review_diff`, and `hachi_impact`), this tool executes the resolved stack's gate scripts as subprocesses, so an MCP client may ask for approval before it runs:
-   - `check` (`hachi check`) — all 19 checks of `check_config.py`.
+   Run `hachi_run_gates(repo_path, gate)` or the equivalent CLI command. Native stacks use supervised Rust checks. A trusted historical pin can still execute its own scripts with the server's permissions. Respect the client's approval settings.
+   - `check` (`hachi check`) — all 19 configuration and declaration checks.
    - `todo` (`hachi check --todo`) — ordered onboarding fill checklist plus all 19 checks.
    - `boundaries` (`hachi boundaries`) — cross-target and 4-layer DDD boundary checks.
    - `module-files` (`hachi module-files`) — L-148 module-file enforcement.

@@ -76,10 +76,12 @@ sequenceDiagram
 
 ### ▸ 1. Install the `hachi` CLI
 
-Requires **Rust >= 1.89** (`2024` edition) and **Python >= 3.11** (only needed for `hachi check`, `hachi upgrade` unless `--no-check`, `hachi boundaries` on consumers that ship `ios/swift-sdk/Scripts/check_boundaries.py`, and `hachi_run_gates` `check`/`todo`).
+Install **Git** and **Rust 1.89 or newer** to build from source. Use the same reviewed commit for the CLI and the stack. The commands below select the current main revision once. Keep its full hash if you want to reproduce the build.
 
 ```sh
-cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
+repo=https://github.com/mikhilraj/hachi.git
+revision=$(git ls-remote --exit-code "$repo" refs/heads/main | cut -f1)
+test -n "$revision" && cargo install --git "$repo" --rev "$revision" --locked hachi
 hachi --version
 ```
 
@@ -90,10 +92,12 @@ Inside a product repository:
 ```sh
 git init
 git commit --allow-empty -m "chore: start the app repository"
-hachi init --version v1.4.6
+hachi init --version "$revision"
 ```
 
-`hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.hachi/config/` and `.hachi/product/`, and writes `.hachi/hachi.toml`.
+The native stack declares `hachi-native-v1` in [repo-scripts/gates.toml](repo-scripts/gates.toml). The four gates use Rust and Git. Each supported product language still needs its own build tools. Older pins, including `v1.4.6`, contain scripts and may need Python 3.11+ and Bash. Until a native release is tagged, supply the full revision explicitly. Installing the CLI alone preserves existing pins.
+
+`hachi init` caches the pinned stack revision in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.hachi/config/` and `.hachi/product/`, and writes `.hachi/hachi.toml`.
 
 Starting with CLI 1.1, existing repositories keep `.code-generation-config/` automatically. If both directories exist, `.hachi/` takes precedence. Stack rules can use either spelling for root-anchored references.
 
@@ -368,7 +372,7 @@ cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- serve --s
 
 | Resource | Link |
 |---|---|
-| Stack architecture, workflow & legacy `git subtree` guide | [`STACK.md`](STACK.md) |
+| Stack architecture, workflow & `git subtree` guide | [`STACK.md`](STACK.md) |
 | Interactive Structure Explorer (UI / HTML index) | [`_blueprints/structures/explorer.html`](_blueprints/structures/explorer.html) · [`_blueprints/structures/index.html`](_blueprints/structures/index.html) |
 | Architectural Decisions Ledger | [`_blueprints/DECISIONS.md`](_blueprints/DECISIONS.md) |
 | Code-Generation Specification | [`_blueprints/GENERATION.md`](_blueprints/GENERATION.md) |
@@ -388,8 +392,10 @@ cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- serve --s
 | `_cross_target/` | Arbiter rules shared across two or more targets, target registry, contract layouts, comment schemas |
 | [Registered target folders](#supported-targets) | Per-target `folder-structures/`, `design-rules/`, `code-structures/`, `comment-structures/`, and `compliance-test-prompts-for-llm-agent/` |
 | `cli/` | Standalone Rust `hachi` binary (`init`, `fetch`, `check`, `boundaries`, `module-files`, `rename`, `upgrade`, `mcp`) |
-| `scripts/` | `check_config.py` (19 stack/product consistency & declaration checks), structure map generators, migration utilities, `declarations_allow.toml` |
-| `repo-scripts/` | Mechanical shell gates (`check_boundaries.sh`, `check_module_files.sh`, `rename.sh`) invoked directly or via `hachi` |
+| `scripts/` | Declaration vocabulary, target data and the boundary lexer corpus |
+| `repo-scripts/gates.toml` | Versioned native gate selection shared by CLI and MCP |
+| `cli/crates/` | Domain rules, application logic, infrastructure and presentation grouped by capability |
+| `cli/xtask/` | Rust commands for structure maps and local preview |
 | `skills/` | Reusable coding-agent skill (`skills/hachi/SKILL.md`) and MCP client registration guide (`skills/hachi/mcp-setup.md`) |
 | `templates/` | Starter `config/` and `product/` skeletons plus `onboarding.toml` fill order |
 | `examples/` | The library, runtime, C, C++ and Goose reference products exercised by the full configuration check |
@@ -406,16 +412,16 @@ Both `check` and `todo` run all 19 configuration checks and allow ten minutes by
 |---|---|
 | `hachi init [--version <tag>] [--repo <url>] [--force]` | Pin stack release in `.hachi/hachi.toml` and copy starter `config/` + `product/` templates |
 | `hachi fetch [--print-sha256 \| --print-root]` | Cache and verify the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/` |
-| `hachi check [--todo \| --all \| --binds <target>]` | Run all 19 `check_config.py` checks, guided onboarding todo list, or target bindings report |
+| `hachi check [--example <name>] [--todo \| --all \| --binds <target>]` | Run all 19 checks, show the onboarding list or query target bindings. Select a single named product under the pinned stack’s `examples/`. |
 | `hachi expand --ids <ids>` | Read selected sections returned in a task pack |
 | `hachi contracts sync --strict-pin --write-lock` | Verify pinned bundles from `.hachi/contracts.toml`, populate `.contracts-cache/` and write the consumer lock. Downgrades require explicit permission. |
 | `hachi contracts verify --strict-pin` | Verify lock parity, artifact identities, upstream dependencies and compatibility |
 | `hachi contracts check-drift --strict-pin` | Verify generated files against the pinned bundles |
 | `hachi contracts check-compat` and `check-fixtures` | Compare release surfaces and verify consumer conformance receipts |
 | `hachi check-commits [--guidelines] [--message <MSG>] [--base <REF>] [--count <N>] [--format json\|text]` | Print the guidelines or validate a proposed message or local history. Violations exit with code 1. |
-| `hachi boundaries` | Run `check_boundaries.sh` across tracked workspace files |
-| `hachi module-files` | Run `check_module_files.sh` (L-148 module-file rule) |
-| `hachi rename [--check]` | Without `--check`, print the proposed project-identity rewrite plan and exit 2 without changing files; with `--check`, run `rename.sh` to enforce the identity conventions |
+| `hachi boundaries` | Verify target ownership, layer placement, dependencies and contracts in the Git worktree |
+| `hachi module-files` | Enforce L-148 on tracked module files |
+| `hachi rename [--check]` | `--check` verifies tracked project identity references. Without it, print a plan and exit 2. Neither form writes files. |
 | `hachi upgrade <version> [--sha256 <hash>] [--no-check]` | Bump `hachi.toml` to a new stack tag/commit, print `STACK.md` upgrade notes, and run `hachi check --todo` |
 | `hachi audit [--scope ...] [--from ...] [--to ...] [--format text\|json\|sarif] [--fail-on ...]` | Audit repo/local/stack-upgrade drift with CI-consumable JSON/SARIF reports and exit codes |
 | `hachi export --output <DIR> [--dry-run] [--git-init] [--tag <TAG>]` | Export product files outside the repository to a new or empty directory |
@@ -467,22 +473,17 @@ Omit `--dry-run` to write the tree. With `--git-init`, the export starts a new h
 When working inside a clone of this repository:
 
 ```sh
-# 1. Run all 19 stack, template, cross-reference, mirror, and declaration checks
-python3 -B scripts/check_config.py --stack-root . --app-root examples/library --all
+# Build the binary being tested. Run these commands in the Hachi checkout.
+cargo build --manifest-path cli/Cargo.toml --locked --release -p hachi
+binary="${CARGO_TARGET_DIR:-cli/target}/release/hachi"
+HACHI_LOCAL_PATH="$PWD" "$binary" --offline check --example library --all
+HACHI_LOCAL_PATH="$PWD" "$binary" --offline module-files
 
-# 2. Run the boundary-checker self-test suite and module-file check
-HACHI_STACK_ROOT=. bash repo-scripts/check_boundaries.sh --self-test
-bash repo-scripts/check_module_files.sh
-(cd scripts && python3 -B -m unittest tests.test_declaration_lexer.RepositoryScriptTests tests.test_worker_boundaries tests.test_module_profiles)
-
-# 3. Run the hachi CLI & scoped MCP server unit/integration test suite
+# Include real C, C++ and Goose compiler checks when their tools are present.
 cargo fmt --manifest-path cli/Cargo.toml --all -- --check
 cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets --locked -- -D warnings
 cargo test --manifest-path cli/Cargo.toml --workspace --locked
-
-# 4. Compile the rendered native examples and check their layer boundaries
-python3 -B -m unittest discover -s scripts/tests -p 'test_c*.py' -v
-GOOSE=/path/to/goose python3 -B -m unittest discover -s scripts/tests -p 'test_goose*.py' -v
+cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- structures --stack-root . --check
 ```
 
 CI pins the [Goose v2026.6 compiler](https://github.com/aardappel/goose/releases/tag/v2026.6).
@@ -492,7 +493,7 @@ Compiler tests use offline builds and local C doubles for the host bridges. They
 module layouts, daemon startup and shutdown, and the SDK's generated header and shared
 library. Production databases and network services are outside these tests.
 
-The boundary self-test builds temporary consumer repositories. The plain boundary check expects a consumer's root layout. Run it in an application or SDK repository with `HACHI_LOCAL_PATH=/path/to/hachi hachi boundaries --offline` to test local stack changes without a tag (see [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)).
+The Rust repository tests build temporary consumer repositories. The [performance and compatibility report](cli/RUST_PERFORMANCE_PLAN.md) explains the replay fixtures and measurements. The plain boundary check expects a consumer's root layout. Run it in an application or SDK repository with `HACHI_LOCAL_PATH=/path/to/hachi hachi boundaries --offline` to test local stack changes without a tag (see [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)).
 
 </details>
 

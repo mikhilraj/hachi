@@ -557,7 +557,7 @@ No `'unsafe-eval'`, no `'unsafe-inline'`, no remote script, no `sandbox` page. `
 
 Every item below was a change request; the branch applies those that do not wait for activation. The line numbers are the files at the 4th-Nov-2026 writing, before the edits they request; the named table or key is authoritative where one is given.
 
-The A3 pass adds `stack/scripts/add_target_verdicts.py` (S-16), and step 4 applies these verdicts through it, in the one migration S-16 names: one literal verdict table that refuses a second run and fails if an id is already present. Only the 20 `_cross_target` design-rules files and their inner scopes are in scope; the other targets' design-rules files keep the id lists they were generated with and are not swept.
+The A3 migration (S-16) applied the five target verdicts in one pass and refused duplicate ids. It covered only the 20 `_cross_target` design-rules files and their inner scopes. Other targets retained their original id lists.
 
 ### 9a.1 Registry row and `[tree]`
 

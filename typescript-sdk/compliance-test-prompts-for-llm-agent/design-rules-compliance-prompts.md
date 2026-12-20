@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`typescript-sdk`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Scan `ts-sdk/` against `.code-generation-config/stack/typescript-sdk/design-rules/`.
 
 ## Scan Roots

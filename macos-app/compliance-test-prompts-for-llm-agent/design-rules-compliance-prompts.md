@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts for LLM Agent
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan the macos-app target (`macos/macos-app/`) for violations of
 `.code-generation-config/stack/macos-app/design-rules/`.
 

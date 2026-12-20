@@ -72,7 +72,7 @@ From `stack/_blueprints/_cross_target.md` §2.1 — what the config generates in
 ├── .gitignore                            # ignores the built native outputs, jniLibs/ (main and debug), c/lib/ and the iOS XCFramework (§4.5), never *.so
 ├── .github/                              # the CI workflows of repo.toml [ci] (L-106)
 ├── .code-generation-config/              # this config: config/, product/, stack/_cross_target/, the registered target folders, stack/_blueprints/, stack/scripts/, stack/repo-scripts/
-├── scripts/                              # repo-root shell scripts only (check_boundaries.sh, check_module_files.sh, rename.sh, box_gate.sh); no product code
+├── scripts/                              # optional product-owned build helpers, no product code
 │
 ├── contracts/                            # CARGO WORKSPACE 1 (members only, no root package; S-65, S-66): cross-target vocabulary + wire contract
 │   ├── Cargo.toml                        # [workspace] members = the seven strictly DDD-layered crates below + xtask; [workspace.dependencies] thiserror, serde, serde_json (+ ts-rs behind ts-export)

@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts (`wasm-runtime`)
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Scan `wasm/` against `.code-generation-config/stack/wasm-runtime/design-rules/`.
 
 ## Scan Roots

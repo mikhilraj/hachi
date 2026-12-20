@@ -1,4 +1,4 @@
-//! Bind built-in readers to the exact pinned script revisions they implement.
+//! Native gates for current stacks and compatible script-era pins.
 //! A supervised child runs one gate and cannot dispatch another CLI command.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -8,28 +8,14 @@ use hachi::error::{HachiError, Result};
 use shared_digest_infrastructure::{Digest, Sha256};
 mod configuration;
 
-const PINS: &[(&str, &str)] = &[
-    (
-        "check_config.py",
-        "7d9e62dd73fc626e536c1ee8e37bdf8064c6c3f2e02255600c4ca183c744e50a",
-    ),
-    (
-        "check_boundaries.sh",
-        "17790d032a4aaabef64f90d68f419182e01c275a66fa3828f17b7ddbdde4193b",
-    ),
-    (
-        "check_module_files.sh",
-        "0f166ae837014434874f1dca08eafabf9f3dc0039b0259ded0bdc2d5e7b09448",
-    ),
-    (
-        "rename.sh",
-        "883e0aec244e2db7abec7971a52b3b23dff2852b00cf3cf0598bc272b819f0f6",
-    ),
-];
+use shared_architecture_domain::gates::Operation;
+use shared_repository_infrastructure::tracked::Index;
 
 pub fn supports(name: &str, bytes: &[u8]) -> bool {
-    PINS.iter()
-        .any(|&(file, digest)| name == file && format!("{:x}", Sha256::digest(bytes)) == digest)
+    [Operation::Check]
+        .into_iter()
+        .chain(Operation::REPOSITORY)
+        .any(|op| op.script() == name && format!("{:x}", Sha256::digest(bytes)) == op.digest())
 }
 
 pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -55,9 +41,14 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
 fn dispatch(file: &str, stack: &Path, args: &[OsString]) -> Result<u8> {
     let root = std::env::current_dir().map_err(|e| HachiError::io(".", e))?;
     match file {
-        "check_config.py" => configuration::run(stack, args),
-        "check_boundaries.sh" if args.is_empty() => {
-            let report = boundaries_infrastructure::repository::run(&root, stack)?;
+        "check" | "check_config.py" => configuration::run(stack, args, file == "check"),
+        "boundaries" | "check_boundaries.sh" if args.is_empty() => {
+            let report = boundaries_infrastructure::repository::run_with_index(
+                &root,
+                stack,
+                file == "boundaries",
+                Index::Captured,
+            )?;
             for message in &report.violations {
                 println!(
                     "VIOLATION: {}",
@@ -72,8 +63,9 @@ fn dispatch(file: &str, stack: &Path, args: &[OsString]) -> Result<u8> {
                 Ok(1)
             }
         }
-        "check_module_files.sh" if args.is_empty() => {
-            let issues = module_files_infrastructure::repository::run(&root)?;
+        "module-files" | "check_module_files.sh" if args.is_empty() => {
+            let issues =
+                module_files_infrastructure::repository::run_with_index(&root, Index::Captured)?;
             if issues.is_empty() {
                 println!("check_module_files: no violations");
                 Ok(0)
@@ -88,9 +80,15 @@ fn dispatch(file: &str, stack: &Path, args: &[OsString]) -> Result<u8> {
                 Ok(1)
             }
         }
-        "rename.sh" if args.is_empty() || args == ["--check"] => {
+        "rename" | "rename.sh" if args.is_empty() || args == ["--check"] => {
             let debug = std::env::var_os("RENAME_CHECK_DEBUG").is_some_and(|s| !s.is_empty());
-            let report = rename_infrastructure::run(&root, stack, !args.is_empty(), debug)?;
+            let report = rename_infrastructure::run_with_index(
+                &root,
+                stack,
+                !args.is_empty(),
+                debug,
+                Index::Captured,
+            )?;
             print!("{}", report.stdout);
             eprint!("{}", report.stderr);
             Ok(u8::try_from(report.code).unwrap_or(2))
@@ -104,26 +102,22 @@ fn dispatch(file: &str, stack: &Path, args: &[OsString]) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared_architecture_domain::gates;
+
     #[test]
-    fn supported_pins_match_the_tree_and_reject_modified_or_misnamed_sources() {
-        for &(name, _) in PINS {
-            let folder = if name.ends_with(".py") {
+    fn current_stack_has_a_single_gate_source() {
+        let stack = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let bytes = std::fs::read(stack.join(gates::PATH)).unwrap();
+        assert!(gates::supported(&bytes));
+        for op in [Operation::Check].into_iter().chain(Operation::REPOSITORY) {
+            let folder = if op == Operation::Check {
                 "scripts"
             } else {
-                "repo-scripts"
+                gates::DIRECTORY
             };
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join(folder)
-                .join(name);
-            let mut bytes = std::fs::read(path).unwrap();
-            assert!(
-                supports(name, &bytes),
-                "{name} changed. Verify parity before registering its new fingerprint."
-            );
-            assert!(!supports("other", &bytes));
-            bytes.push(b' ');
-            assert!(!supports(name, &bytes));
+            assert!(!stack.join(folder).join(op.script()).exists());
+            assert!(!supports(op.script(), &bytes));
+            assert!(!supports(op.name(), &bytes));
         }
     }
 }

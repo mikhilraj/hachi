@@ -1,5 +1,7 @@
 # Design Rules Compliance Test Prompts for LLM Agent — the media worker
 
+For a cached stack, resolve `.code-generation-config/stack/` to the directory printed by `hachi fetch --print-root`.
+
 Use these prompts in **plan mode** to scan `workers/{worker_package}/` for violations of the worker's design
 rules. Every rule lives in `.code-generation-config/stack/python-worker/design-rules/`; every rule that
 inherits a cross-target obligation cites it under `[cross_cutting] must_read`.
@@ -45,9 +47,9 @@ directory: a sibling rule (`../layer-dependencies.toml`, or a bare file name for
 `design-rules/_cross_cutting/` root), a layer rule (`../../api/_api_layer_rules.toml`), or a
 cross-target rule, which resolves up to `.code-generation-config/stack/_cross_target/design-rules/`
 (`../../../../_cross_target/design-rules/observability/observability-correlation.toml`). A moved
-rule file therefore breaks visibly rather than silently: `check_config.py` (without `--binds`)
+rule file therefore breaks visibly rather than silently: `hachi check` (without `--binds`)
 verifies the config files and fails on broken `inherit_from` / `must_read` citations, while
-`check_config.py --binds python-worker` lists which cross-target scopes bind or exclude `python-worker`.
+`hachi check --binds python-worker` lists which cross-target scopes bind or exclude `python-worker`.
 
 ---
 

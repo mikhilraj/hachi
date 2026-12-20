@@ -206,11 +206,9 @@ fn rename_check_exempts_only_marked_lines_in_both_config_layouts() {
         write_file(&repo.join("src/constants.rs"), marked);
         run_git(repo, &["add", "."]);
         let check = || {
-            Command::new("bash")
-                .arg(stack.join("repo-scripts/rename.sh"))
-                .arg("--check")
-                .current_dir(repo)
-                .env("HACHI_STACK_ROOT", stack)
+            hachi_cmd(repo)
+                .args(["rename", "--check", "--offline"])
+                .env("HACHI_LOCAL_PATH", stack)
                 .output()
                 .unwrap()
         };

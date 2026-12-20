@@ -1,11 +1,15 @@
 //! Run one module-file inspection over the tracked files in a Git work tree.
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::EntryKind;
-use shared_repository_infrastructure::tracked::{Worktree, read_bytes};
+use shared_repository_infrastructure::tracked::{Index, Worktree, read_bytes};
 use std::path::Path;
 
 pub fn run(root: &Path) -> Result<Vec<String>> {
-    let worktree = Worktree::open(root)?;
+    run_with_index(root, Index::Git)
+}
+
+pub fn run_with_index(root: &Path, index: Index) -> Result<Vec<String>> {
+    let worktree = Worktree::open(root, index)?;
     let mut issues = Vec::new();
     // Worktree visits the index in path order. A module has no dependency on
     // another module's contents, so retain just one file's source at a time.

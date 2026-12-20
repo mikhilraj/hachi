@@ -73,8 +73,11 @@ pub enum Command {
         print_root: bool,
     },
 
-    /// Run all 19 mechanical checks of check_config.py against the pinned stack.
+    /// Run all 19 configuration checks against the pinned stack.
     Check {
+        /// Check a named worked example from the resolved stack instead of the consumer.
+        #[arg(long, value_name = "NAME")]
+        example: Option<String>,
         /// Print the ordered onboarding fill list before running all 19 checks.
         #[arg(long, conflicts_with = "binds")]
         todo: bool,
@@ -106,14 +109,14 @@ pub enum Command {
         format: String,
     },
 
-    /// Run check_boundaries.sh against the repository using HACHI_STACK_ROOT.
+    /// Check architecture boundaries in tracked project files.
     Boundaries,
 
-    /// Run check_module_files.sh (L-148) against the repository.
+    /// Check module files (L-148) in the repository.
     #[command(name = "module-files")]
     ModuleFiles,
 
-    /// Run rename.sh against the repository using HACHI_STACK_ROOT.
+    /// Inspect the repository's configured project identity and rename plan.
     Rename {
         /// Execute the project-identity scan (equivalent to `just rename-check`).
         #[arg(long)]

@@ -10,10 +10,18 @@ use std::collections::BTreeMap;
 fn todo(ctx: &Context<'_>, reports: impl FnOnce() -> Vec<Report>) -> (u8, String, String) {
     let plan = Plan::prepare(ctx);
     let rows = if plan.is_ok() { reports() } else { Vec::new() };
-    configuration_presentation::options::todo(plan.map(|p| p.finish(&rows)), &rows)
+    configuration_presentation::options::todo(
+        "check_config.py",
+        plan.map(|p| p.finish(&rows)),
+        &rows,
+    )
 }
 fn binds(ctx: &Context<'_>, target: &str) -> (u8, String, String) {
-    configuration_presentation::options::bindings(target, options::binds(ctx, target))
+    configuration_presentation::options::bindings(
+        "check_config.py",
+        target,
+        options::binds(ctx, target),
+    )
 }
 
 fn fixture(files: &[(&str, &str)], check: impl FnOnce(&Context<'_>)) {

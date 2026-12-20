@@ -5,4 +5,4 @@ mod positions;
 mod repository;
 mod xml;
 pub use rename_application::Report;
-pub use repository::run;
+pub use repository::{run, run_with_index};
