@@ -1,0 +1,100 @@
+//! Static Gradle dependency checks over the caller's tracked file snapshot.
+//! No build scripts, configuration callbacks, or project-local tooling run here.
+mod declarations;
+mod lexer;
+mod receiver;
+mod settings;
+
+use boundaries_domain::{Finding, android};
+use std::collections::{BTreeMap, BTreeSet};
+
+const SETTINGS: &str = "android/settings.gradle.kts";
+const RUNTIME: &str = "android/sdk/runtime/build.gradle.kts";
+
+fn project_name(path: &str) -> Option<String> {
+    let (dir, base) = path.strip_prefix("android/")?.rsplit_once('/')?;
+    if !matches!(base, "build.gradle.kts" | "build.gradle")
+        || dir == "build-logic"
+        || dir.starts_with("build-logic/")
+    {
+        return None;
+    }
+    let project = format!(":{}", dir.replace('/', ":"));
+    android::target(&project).map(|_| project)
+}
+
+pub fn is_input(path: &str) -> bool {
+    matches!(path, SETTINGS | "android/settings.gradle") || project_name(path).is_some()
+}
+
+pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'a str, Finding)> {
+    check_with_edges(files, android::default_edge)
+}
+
+/// Supply the active registry's dependency_flow.edges membership predicate.
+pub fn check_with_edges<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    edge_allowed: impl Fn(&str, &str) -> bool,
+) -> Vec<(&'a str, Finding)> {
+    let inputs: BTreeMap<_, _> = files
+        .into_iter()
+        .filter(|(path, _)| is_input(path))
+        .collect();
+    let mut out = Vec::new();
+    let mut includes = BTreeSet::new();
+    let mut public = BTreeSet::from([":sdk:runtime".to_string()]);
+    let mut projects = Vec::new();
+    for (&path, &source) in &inputs {
+        if path == "android/settings.gradle" && inputs.contains_key(SETTINGS) {
+            continue;
+        }
+        let tokens = lexer::lex(source, path.ends_with(".kts"));
+        let mut report = |line, message| out.push((path, Finding { line, message }));
+        for &(line, reason) in &tokens.errors {
+            report(line, reason.to_owned());
+        }
+        if let Some(project) = project_name(path) {
+            if let Some(reason) = android::project_problem(&project) {
+                report(1, reason);
+            }
+            let edges = declarations::extract(&tokens, &mut report);
+            projects.push((path, project, edges));
+        } else {
+            for (line, name) in settings::includes(&tokens) {
+                if let Some(reason) = android::project_problem(&name) {
+                    report(line, reason);
+                }
+                includes.insert(name);
+            }
+        }
+    }
+    for (path, project, edges) in &projects {
+        if project == ":sdk:runtime" && (*path == RUNTIME || !inputs.contains_key(RUNTIME)) {
+            for edge in edges {
+                if !edge.constraint && android::exported(&edge.project, edge.cfg, &includes) {
+                    public.insert(edge.project.clone());
+                }
+            }
+        }
+    }
+    for (path, project, edges) in projects {
+        for edge in edges {
+            for message in
+                android::violations(&project, &edge.project, edge.cfg, &public, &edge_allowed)
+            {
+                out.push((
+                    path,
+                    Finding {
+                        line: edge.line,
+                        message,
+                    },
+                ));
+            }
+        }
+    }
+    out.sort_by_key(|(path, f)| (*path, f.line));
+    out
+}
+
+#[cfg(test)]
+mod tests;
