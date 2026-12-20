@@ -11816,6 +11816,8 @@ done < "$TMP/matches"
 ts_layer() {
   if [[ "$1" =~ ^ts-sdk/src/(modules|shared)/[^/]+/(domain|application|infrastructure|api)(/|$) ]]; then
     printf '%s' "${BASH_REMATCH[2]}"
+  elif [[ "$1" == ts-sdk/src/kernel || "$1" == ts-sdk/src/kernel/* ]]; then
+    printf 'kernel'
   elif [[ "$1" =~ ^wasm/worker/src/(domain|application|infrastructure|presentation)(/|$) ]]; then
     printf '%s' "${BASH_REMATCH[1]}"
   elif [[ "$1" =~ ^(wasm/worker|ts-sdk)/src/(composition(/|$)|index(\.[cm]?[tj]s)?$) ]]; then
@@ -11828,8 +11830,19 @@ check_ts_edge() {
   src="$(ts_layer "$file")"
   dst="$(ts_layer "$target")"
   case "$src:$dst" in
+    # The public kernel types are imported directly by all SDK layers.
+    *:kernel) return 0 ;;
     :*|*:|composition:*|domain:domain) ;;
-    *:composition|domain:*|application:infrastructure|application:api|application:presentation|\
+    api:api|application:application)
+      # Preserve intra-module imports, including each category's own barrel.
+      if [[ "$file" =~ ^(ts-sdk/src/(modules|shared)/[^/]+)/ &&
+            "$target/" != "${BASH_REMATCH[1]}/"* &&
+            "$target/" != ts-sdk/src/shared/common/api/* &&
+            "$target/" != ts-sdk/src/shared/core/application/* ]]; then
+        violation "$file:$lineno: forbidden S-71 cross-module layer edge $src -> $dst via '$spec'"
+        return
+      fi ;;
+    kernel:*|*:composition|domain:*|application:infrastructure|application:api|application:presentation|\
     infrastructure:api|infrastructure:presentation|api:domain|api:infrastructure|\
     presentation:domain|presentation:infrastructure)
       violation "$file:$lineno: forbidden S-68/S-71/S-72 layer edge $src -> $dst via '$spec'"

@@ -6199,6 +6199,37 @@ class RepositoryScriptTests(unittest.TestCase):
                               if line.startswith("VIOLATION:") and "layer edge" in line}
                 self.assertEqual(violations, set() if legal else origins, output)
 
+    def test_typescript_sdk_kernel_and_same_layer_imports(self):
+        root = "ts-sdk/src"
+        api = f"{root}/modules/books/api/surfaces/api.ts"
+        app = f"{root}/modules/books/application/orchestration/use_case.ts"
+        kernel = f"{root}/kernel/kernel_types.ts"
+        direct = 'import type { SdkLoanId } from "../../../../kernel/kernel_types.js";\n'
+        legal = {
+            kernel: "export type SdkLoanId = string;\n",
+            api: direct + 'export * from "../errors/index.js";\n'
+                          'export * from "../../../../shared/common/api/errors/index.js";\n',
+            app: direct + 'export * from "../dtos/index.js";\n'
+                          'export * from "../../../../shared/core/application/errors/index.js";\n',
+            f"{root}/modules/books/domain/models/book.ts": direct,
+            f"{root}/modules/books/infrastructure/adapters/adapter.ts": direct,
+        }
+        self.write_files(legal)
+        self.check_script("check_boundaries.sh", 0)
+        forbidden = {
+            api: ("../../../loans/api/surfaces/index.js", "../../../../shared/core/api/errors/index.js"),
+            app: ("../../../loans/application/dtos/index.js", "../../../../shared/common/application/errors/index.js"),
+            kernel: ("../modules/books/domain/models/index.js", "../shared/common/api/errors/index.js",
+                     "../composition/index.js"),
+        }
+        self.write_files({path: "".join(f'export * from "{spec}";\n' for spec in specs)
+                          for path, specs in forbidden.items()})
+        output = self.check_script("check_boundaries.sh", 1)
+        for path, specs in forbidden.items():
+            for spec in specs:
+                self.assertTrue(any(path in line and spec in line and "layer edge" in line
+                                    for line in output), (path, spec, output))
+
     def test_apps_use_only_their_permitted_packages(self):
         for app, package in (("staff-console", "audio"), ("desktop", "wasm-redactor")):
             self.write_files({
