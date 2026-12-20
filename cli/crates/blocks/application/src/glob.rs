@@ -161,6 +161,7 @@ fn token_matches_char(tok: &SegToken, ch: char) -> bool {
 #[derive(Clone, Debug)]
 pub struct CargoGlob {
     segments: Vec<PathSegPattern>,
+    require_dir: bool,
 }
 
 impl CargoGlob {
@@ -171,28 +172,47 @@ impl CargoGlob {
         if raw.starts_with('/') {
             return Err("absolute glob path is not allowed".into());
         }
-        let mut segments = Vec::new();
+        let trailing_dir_marker = raw.ends_with('/')
+            || raw
+                .rsplit_once('/')
+                .is_some_and(|(_, tail)| tail.is_empty() || tail == ".");
+        let mut segments: Vec<PathSegPattern> = Vec::new();
         for seg in raw.split('/') {
             match seg {
                 "" | "." => continue,
                 ".." => return Err("parent '..' traversal is not allowed in glob".into()),
-                other => segments.push(PathSegPattern::parse(other)?),
+                other => {
+                    let parsed = PathSegPattern::parse(other)?;
+                    if matches!(parsed, PathSegPattern::DoubleStar)
+                        && matches!(segments.last(), Some(PathSegPattern::DoubleStar))
+                    {
+                        continue;
+                    }
+                    segments.push(parsed);
+                }
             }
         }
         if segments.is_empty() {
             return Err("empty glob pattern".into());
         }
-        Ok(Self { segments })
+        let require_dir =
+            trailing_dir_marker || matches!(segments.last(), Some(PathSegPattern::DoubleStar));
+        Ok(Self {
+            segments,
+            require_dir,
+        })
     }
 
     /// Evaluates the NFA state vector `dp[0..=segments.len()]` after consuming `path`.
-    /// `dp[pi]` is `true` iff `self.segments[0..pi]` can match `path` (with `**` epsilon closure).
+    /// `dp[pi]` is `true` iff `self.segments[0..pi]` can match `path` (with `**` epsilon closure
+    /// for non-final `**` segments; a trailing `**` requires >= 1 descendant segment, matching
+    /// Cargo's `glob` crate semantics).
     fn eval_prefix(&self, path: &[&str]) -> Vec<bool> {
         let n = self.segments.len();
         let mut dp = vec![false; n + 1];
         dp[0] = true;
         for pi in 0..n {
-            if dp[pi] && matches!(self.segments[pi], PathSegPattern::DoubleStar) {
+            if dp[pi] && pi + 1 < n && matches!(self.segments[pi], PathSegPattern::DoubleStar) {
                 dp[pi + 1] = true;
             }
         }
@@ -205,6 +225,9 @@ impl CargoGlob {
                 match &self.segments[pi] {
                     PathSegPattern::DoubleStar => {
                         next[pi] = true;
+                        if pi + 1 == n {
+                            next[n] = true;
+                        }
                     }
                     other => {
                         if other.matches(seg) {
@@ -214,7 +237,8 @@ impl CargoGlob {
                 }
             }
             for pi in 0..n {
-                if next[pi] && matches!(self.segments[pi], PathSegPattern::DoubleStar) {
+                if next[pi] && pi + 1 < n && matches!(self.segments[pi], PathSegPattern::DoubleStar)
+                {
                     next[pi + 1] = true;
                 }
             }
@@ -223,10 +247,20 @@ impl CargoGlob {
         dp
     }
 
-    /// Returns `true` iff `path` itself matches this glob pattern completely.
+    /// Returns `true` iff directory path `path` itself matches this glob pattern completely.
     pub fn matches_segments(&self, path: &[&str]) -> bool {
         let dp = self.eval_prefix(path);
         dp[self.segments.len()]
+    }
+
+    /// Returns `true` iff filesystem entry `path` (directory or regular file per `is_dir`)
+    /// matches this glob pattern under Cargo's `glob` crate rules (`extras/*/` and `extras/**`
+    /// match directories only and never regular files).
+    pub fn matches_entry(&self, path: &[&str], is_dir: bool) -> bool {
+        if self.require_dir && !is_dir {
+            return false;
+        }
+        self.matches_segments(path)
     }
 
     /// Returns `true` iff some proper descendant directory (`path` followed by >= 1 segment)
@@ -262,15 +296,38 @@ pub fn normalize_workspace_exclude(raw: &str) -> std::result::Result<String, Str
     }
 }
 
+/// Returns `true` when normalized relative path `rel_path` equals or is nested underneath
+/// normalized relative directory `prefix` (where `"."` is an ancestor of every workspace path).
+pub fn path_starts_with_rel(rel_path: &str, prefix: &str) -> bool {
+    prefix == "."
+        || rel_path == prefix
+        || (rel_path.starts_with(prefix) && rel_path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
 /// Returns `true` when `rel_path` equals or is nested underneath any literal normalized
 /// directory path in `excludes` (Cargo `[workspace].exclude` semantics; never glob matching).
 pub fn is_excluded_path(rel_path: &str, excludes: &[String]) -> bool {
-    excludes.iter().any(|excl| {
-        excl == "."
-            || rel_path == excl
-            || (rel_path.starts_with(excl.as_str())
-                && rel_path.as_bytes().get(excl.len()) == Some(&b'/'))
-    })
+    is_excluded_path_with_literals(rel_path, excludes, &[])
+}
+
+/// Cargo-exact `[workspace].exclude` precedence: a path is excluded iff it is covered by a
+/// literal entry in `excludes` AND NOT covered by any literal (non-glob) entry in
+/// `literal_members` (`WorkspaceRootConfig::is_excluded` semantics).
+pub fn is_excluded_path_with_literals(
+    rel_path: &str,
+    excludes: &[String],
+    literal_members: &[String],
+) -> bool {
+    let excluded = excludes
+        .iter()
+        .any(|excl| path_starts_with_rel(rel_path, excl));
+    if !excluded {
+        return false;
+    }
+    let overridden_by_literal = literal_members
+        .iter()
+        .any(|mem| path_starts_with_rel(rel_path, mem));
+    !overridden_by_literal
 }
 
 #[cfg(test)]
@@ -307,10 +364,46 @@ mod tests {
 
         let g_tail = CargoGlob::parse("crates/**").unwrap();
         assert!(!g_tail.can_match_descendant(&["docs"]));
-        assert!(g_tail.matches_segments(&["crates"]));
+        assert!(
+            !g_tail.matches_entry(&["crates"], true),
+            "trailing ** requires at least one descendant directory (Cargo parity)"
+        );
         assert!(g_tail.can_match_descendant(&["crates"]));
-        assert!(g_tail.matches_segments(&["crates", "x", "y"]));
+        assert!(
+            !g_tail.matches_entry(&["crates", "README.md"], false),
+            "trailing ** matches directories only, never regular files"
+        );
+        assert!(g_tail.matches_entry(&["crates", "x"], true));
+        assert!(g_tail.matches_entry(&["crates", "x", "y"], true));
         assert!(g_tail.can_match_descendant(&["crates", "x", "y"]));
+    }
+
+    #[test]
+    fn cargo_glob_trailing_slash_and_doublestar_require_directories() {
+        let star = CargoGlob::parse("extras/*").unwrap();
+        assert!(star.matches_entry(&["extras", "README.md"], false));
+        assert!(star.matches_entry(&["extras", "sub"], true));
+
+        for pat in ["extras/*/", "extras/*//", "extras/*/."] {
+            let dir_only = CargoGlob::parse(pat).unwrap();
+            assert!(
+                !dir_only.matches_entry(&["extras", "README.md"], false),
+                "{pat} must NOT match regular files"
+            );
+            assert!(
+                dir_only.matches_entry(&["extras", "sub"], true),
+                "{pat} must match subdirectories"
+            );
+        }
+
+        let ss = CargoGlob::parse("extras/**").unwrap();
+        assert!(!ss.matches_entry(&["extras"], true));
+        assert!(!ss.matches_entry(&["extras", "README.md"], false));
+        assert!(ss.matches_entry(&["extras", "sub"], true));
+
+        let ss_file = CargoGlob::parse("extras/**/README.md").unwrap();
+        assert!(ss_file.matches_entry(&["extras", "README.md"], false));
+        assert!(ss_file.matches_entry(&["extras", "sub", "README.md"], false));
     }
 
     #[test]
@@ -377,5 +470,48 @@ mod tests {
 
         assert!(normalize_workspace_exclude("../outside").is_err());
         assert!(normalize_workspace_exclude("/abs/path").is_err());
+    }
+
+    #[test]
+    fn literal_members_override_exclude_for_self_and_descendant_subtrees() {
+        let excludes = vec!["crates/shared".to_string()];
+        let literals = vec![
+            "app".to_string(),
+            "crates/shared/observability/domain".to_string(),
+        ];
+        assert!(is_excluded_path_with_literals(
+            "crates/shared/legacy/api/src",
+            &excludes,
+            &literals
+        ));
+        assert!(!is_excluded_path_with_literals(
+            "crates/shared/observability/domain",
+            &excludes,
+            &literals
+        ));
+        assert!(!is_excluded_path_with_literals(
+            "crates/shared/observability/domain/src",
+            &excludes,
+            &literals
+        ));
+
+        // Literal `helper` overrides `exclude = ["helper/inner"]`, while glob `help*` (not in literals) does not.
+        assert!(!is_excluded_path_with_literals(
+            "helper/inner",
+            &["helper/inner".to_string()],
+            &["app".to_string(), "helper".to_string()]
+        ));
+        assert!(is_excluded_path_with_literals(
+            "helper/inner",
+            &["helper/inner".to_string()],
+            &["app".to_string()]
+        ));
+
+        // Explicit literal member equal to exclude path overrides exclude.
+        assert!(!is_excluded_path_with_literals(
+            "helper",
+            &["helper".to_string()],
+            &["helper".to_string()]
+        ));
     }
 }

@@ -390,7 +390,11 @@ pub fn tool_definitions(offline: bool) -> Value {
                     "target": {"type": "string", "minLength": 1},
                     "workspace_root": {"type": "string", "minLength": 1},
                     "mode": {"type": "string", "enum": ["reference", "copy"]},
-                    "reference_source": {"type": "string", "enum": ["git-rev", "version"], "default": "git-rev"},
+                    "reference_source": {
+                        "type": "string",
+                        "enum": ["git-rev", "version"],
+                        "description": "Reference pin source style ('git-rev' or 'version'). Omit to preserve the locked source on reapply (defaults to 'git-rev' on fresh install); pass explicitly to select or migrate the source."
+                    },
                     "reference_git_url": {"type": "string", "minLength": 1},
                     "features": {"type": "array", "items": {"type": "string", "minLength": 1}},
                     "msrv": {"type": "string", "minLength": 1},

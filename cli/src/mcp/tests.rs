@@ -29,6 +29,33 @@ fn gate_description_distinguishes_reports_from_setup_errors() {
 }
 
 #[test]
+fn blocks_install_reference_source_schema_matches_omission_preserves_locked_source() {
+    let tools = tool_definitions(true);
+    let install = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "hachi_blocks_install")
+        .expect("hachi_blocks_install tool definition");
+    let ref_source = &install["inputSchema"]["properties"]["reference_source"];
+    assert_eq!(ref_source["type"], "string");
+    assert_eq!(ref_source["enum"], json!(["git-rev", "version"]));
+    assert!(
+        ref_source.get("default").is_none(),
+        "reference_source schema must not declare default='git-rev' because omitting preserves the locked source on reapply: {ref_source}"
+    );
+    let desc = ref_source["description"]
+        .as_str()
+        .expect("reference_source description");
+    assert!(
+        desc.contains("Omit to preserve the locked source on reapply")
+            && desc.contains("fresh install")
+            && desc.contains("select or migrate"),
+        "unexpected reference_source description: {desc}"
+    );
+}
+
+#[test]
 fn list_rules_rejects_an_explicitly_blank_target() {
     let mut server = McpServer::new(true);
     for target in ["", " \t\n"] {

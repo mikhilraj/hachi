@@ -260,6 +260,9 @@ pub struct KernelCrateApi {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
     pub workspace_members: Vec<String>,
+    /// Validated literal (non-glob) `[workspace].members` entries (including `"."` if listed),
+    /// used to apply Cargo's exact literal-member-overrides-exclude precedence.
+    pub workspace_literal_members: Vec<String>,
     /// Validated raw `[workspace].members` glob patterns (e.g. `"crates/*"`).
     pub workspace_member_globs: Vec<String>,
     /// Raw filesystem hit count per `[workspace].members` glob BEFORE applying
@@ -274,6 +277,25 @@ pub struct WorkspaceWiringSnapshot {
     pub path_dep_crates: BTreeMap<String, LocalCrateObserved>,
     pub malformed_manifests: Vec<String>,
     pub owner_entries: BTreeMap<String, OwnerEntryObserved>,
+}
+
+/// Symlink-resolved, mount-case-aware physical path identity used to detect filesystem
+/// aliasing across case-insensitive mounts, symlinks, and hardlinks.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PhysicalPathKey {
+    /// Canonical slash-separated path (case-folded when its deepest existing ancestor lives
+    /// on a case-insensitive filesystem).
+    pub canonical_path: String,
+    /// Optional Unix `(dev, ino)` identity when the target path already exists on disk.
+    pub file_id: Option<(u64, u64)>,
+}
+
+impl PhysicalPathKey {
+    /// Returns `true` when two physical path keys refer to the exact same filesystem entry.
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.canonical_path == other.canonical_path
+            || (self.file_id.is_some() && self.file_id == other.file_id)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -323,12 +345,15 @@ pub struct WorkspaceDepObserved {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OwnerEntryObserved {
+    /// True when `[owners.<key>]` is a legacy string-array entry (`key = ["crate-a", ...]`)
+    /// rather than a `[owners.<key>]` TOML table.
+    pub is_legacy_array: bool,
     pub crate_path: Option<String>,
     pub package: Option<String>,
     pub block_id: Option<String>,
     pub mode: Option<String>,
     pub notice_sha256: Option<String>,
-    /// Crates declared via catalog-managed `owns_external = [...]`.
+    /// Crates declared via catalog-managed `owns_external = [...]` or a legacy string-array entry.
     pub owns_external: Vec<String>,
     /// Crates declared via legacy/SDK `external = [...]`.
     pub legacy_external: Vec<String>,
@@ -381,6 +406,7 @@ pub trait WorkspaceStore {
         entries: &[OwnerEntrySpec],
     ) -> Result<String>;
     fn inspect_workspace_wiring(&self, workspace_root: &str) -> Result<WorkspaceWiringSnapshot>;
+    fn resolve_physical_path_key(&self, repo_rel_path: &str) -> Result<PhysicalPathKey>;
     fn inspect_canonical_kernel_manifest(&self) -> Result<Option<KernelManifestObserved>>;
     fn inspect_canonical_kernel_api(
         &self,

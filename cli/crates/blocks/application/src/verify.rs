@@ -11,22 +11,23 @@ use crate::kernel::{
     normalize_joined_rel_path,
 };
 use crate::ports::{
-    CatalogStore, CrateDepKind, CrateDepObserved, DigestPort, WorkspacePackageFields,
-    WorkspaceStore, WorkspaceWiringSnapshot,
+    CatalogStore, CrateDepKind, CrateDepObserved, DigestPort, PhysicalPathKey,
+    WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use crate::validation::{
-    ExpectedReferencePin, canonical_infra_dep_edges, format_dep_edge,
+    ExpectedReferencePin, LockOwnership, canonical_infra_dep_edges, format_dep_edge,
     is_canonical_local_workspace_dep, is_supported_generated_edition,
     validate_copy_mode_no_stale_external_pin, validate_effective_workspace_msrv,
     validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
     validate_local_workspace_dep, validate_lock_managed_path_overlaps,
-    validate_managed_package_name_collisions, validate_owner_registry_conflicts,
-    validate_reference_crate_edges, validate_reference_workspace_dep,
-    validate_unmatched_workspace_member_globs, validate_workspace_package_edition,
+    validate_managed_package_name_collisions, validate_missing_workspace_dependencies,
+    validate_owner_registry_conflicts, validate_reference_crate_edges,
+    validate_reference_workspace_dep, validate_unmatched_workspace_member_globs,
+    validate_workspace_package_edition,
 };
 use blocks_domain::model::{
-    BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, join_workspace_rel_path,
-    normalize_repo_rel_path, normalize_workspace_root,
+    BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, WorkspaceLocalView,
+    join_workspace_rel_path, normalize_repo_rel_path, normalize_workspace_root,
 };
 use shared_kernel_domain::error::Result;
 use std::borrow::Cow;
@@ -112,7 +113,10 @@ pub fn verify_workspace_with_options(
     let mut wiring_drift_count = 0usize;
     let mut blocks = Vec::new();
     let mut block_keys: Vec<String> = Vec::new();
-    let mut lock_ownership_map: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+    let mut lock_ownership_map: BTreeMap<String, LockOwnership> = BTreeMap::new();
+    let mut wiring_cache: BTreeMap<PhysicalPathKey, (String, WorkspaceWiringSnapshot)> =
+        BTreeMap::new();
+    let mut local_owners_cache: BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView> =
         BTreeMap::new();
     let mut ok = true;
 
@@ -144,10 +148,17 @@ pub fn verify_workspace_with_options(
             Err(err) => (false, Some(err.to_string()), None),
         };
 
-        // Inspect live Cargo workspace/member/path-dep wiring before deriving expected Cargo.toml
-        // hashes so deterministic workspace-inheritance rendering matches `install.rs` byte-for-byte.
+        // Reuse ONE scanned workspace snapshot per physical workspace root instead of rescanning
+        // the same workspace on disk for every lock row.
         let ws_root = normalize_workspace_root(&locked.workspace_root);
-        let wiring = workspace.inspect_workspace_wiring(&ws_root)?;
+        let ws_phys = workspace.resolve_physical_path_key(&ws_root)?;
+        if !wiring_cache.contains_key(&ws_phys) {
+            let scanned = workspace.inspect_workspace_wiring(&ws_root)?;
+            wiring_cache.insert(ws_phys.clone(), (ws_root.clone(), scanned));
+        }
+        let (scanned_ws_root, wiring) = wiring_cache
+            .get(&ws_phys)
+            .expect("workspace snapshot inserted above");
 
         // 2. Independently derive expected managed file inventory & verify every locked file.
         let mut file_reports = Vec::new();
@@ -274,7 +285,10 @@ pub fn verify_workspace_with_options(
             locked,
             manifest_opt.as_ref(),
             workspace,
-            &wiring,
+            scanned_ws_root,
+            &ws_phys,
+            wiring,
+            &mut local_owners_cache,
             &mut wiring_issues,
         )?;
 
@@ -287,7 +301,9 @@ pub fn verify_workspace_with_options(
             ok = false;
         }
 
-        lock_ownership_map.insert(lock_key.clone(), (owned_crates, owned_files));
+        let lock_ownership =
+            LockOwnership::from_raw_with_workspace(&owned_crates, &owned_files, workspace)?;
+        lock_ownership_map.insert(lock_key.clone(), lock_ownership);
         block_keys.push(lock_key.clone());
         blocks.push(VerifyBlockReport {
             id: locked.id.clone(),
@@ -305,17 +321,16 @@ pub fn verify_workspace_with_options(
         });
     }
 
-    // Fail closed if ANY two distinct lock keys claim overlapping normalized managed crates
-    // or managed files (even when both entries have identical features/digests).
-    let overlap_by_key = validate_lock_managed_path_overlaps(&lock_ownership_map);
+    // Fail closed if ANY two distinct lock keys claim overlapping logical OR physical managed
+    // crates or managed files (including case-insensitive/symlink aliases), moving diagnostics
+    // instead of cloning them.
+    let mut overlap_by_key = validate_lock_managed_path_overlaps(&lock_ownership_map);
     for (idx, lock_key) in block_keys.iter().enumerate() {
-        if let Some(overlap_issues) = overlap_by_key.get(lock_key)
+        if let Some(overlap_issues) = overlap_by_key.remove(lock_key)
             && !overlap_issues.is_empty()
         {
             wiring_drift_count += overlap_issues.len();
-            blocks[idx]
-                .wiring_issues
-                .extend(overlap_issues.iter().cloned());
+            blocks[idx].wiring_issues.extend(overlap_issues);
             blocks[idx].wiring_ok = false;
             ok = false;
         }
@@ -769,11 +784,15 @@ fn expected_rendered_mapping_sha(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_live_workspace_wiring(
     locked: &LockedBlock,
     manifest_opt: Option<&BlockManifest>,
     workspace: &impl WorkspaceStore,
+    scanned_ws_root: &str,
+    ws_phys: &PhysicalPathKey,
     wiring: &WorkspaceWiringSnapshot,
+    local_owners_cache: &mut BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView>,
     wiring_issues: &mut Vec<String>,
 ) -> Result<()> {
     let ws_root_owned = normalize_workspace_root(&locked.workspace_root);
@@ -788,6 +807,9 @@ fn verify_live_workspace_wiring(
 
     for malformed in &wiring.malformed_manifests {
         wiring_issues.push(format!("malformed Cargo manifest: {malformed}"));
+    }
+    for (_, message) in validate_missing_workspace_dependencies(ws_root, wiring) {
+        wiring_issues.push(message);
     }
     wiring_issues.extend(validate_workspace_package_edition(
         ws_root, &locked.id, wiring,
@@ -1168,7 +1190,7 @@ fn verify_live_workspace_wiring(
     // 5. Detect any Cargo dependency cycle across `[dependencies]`, `[build-dependencies]`,
     //    `[target.<cfg>.dependencies]`, and `[target.<cfg>.build-dependencies]` across the
     //    workspace members and referenced local path crates (including `shared-kernel-domain`).
-    verify_workspace_dependency_cycles(ws_root, wiring, wiring_issues);
+    verify_workspace_dependency_cycles(scanned_ws_root, wiring, wiring_issues);
 
     // 6. Verify exact `[owners.<owner_key>]` entry in `<ws_root>/dependency-owners.toml` with
     //    exact normalized managed `owns_external`, matching crate_path/package/block_id/mode,
@@ -1235,7 +1257,14 @@ fn verify_live_workspace_wiring(
     if let Some(manifest) = manifest_opt
         && !manifest.incompatible_external_owners.is_empty()
     {
-        let local_view = workspace.scan_local_owners_in_workspace(&locked.target, ws_root)?;
+        let cache_key = (ws_phys.clone(), locked.target.clone());
+        if !local_owners_cache.contains_key(&cache_key) {
+            let scanned = workspace.scan_local_owners_in_workspace(&locked.target, ws_root)?;
+            local_owners_cache.insert(cache_key.clone(), scanned);
+        }
+        let local_view = local_owners_cache
+            .get(&cache_key)
+            .expect("local owners inserted above");
         for (_, message) in validate_incompatible_external_owners(
             ws_root,
             &locked.target,

@@ -258,6 +258,8 @@ pub enum BlocksAction {
         workspace_root: Option<String>,
         #[arg(long, value_parser = ["reference", "copy"])]
         mode: Option<String>,
+        /// Reference pin source style (`git-rev` or `version`). Omit to preserve the locked source
+        /// on reapply (defaults to `git-rev` on fresh install); pass explicitly to select or migrate.
         #[arg(long, value_parser = ["git-rev", "version"])]
         reference_source: Option<String>,
         #[arg(long)]

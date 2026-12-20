@@ -500,21 +500,47 @@ impl BlocksLock {
     }
 }
 
-/// Normalize a repo-relative path (`"./sdk/crates//a/"`, `"sdk/./a"`) into a canonical
-/// slash-separated form (`"."` for repository root, or `"sdk/crates/a"`).
+/// Normalize a repo-relative path (`"./sdk/crates//a/"`, `"sdk/./a"`, `"sdk/a /."`) into a
+/// strictly idempotent canonical slash-separated form (`"."` for repository root, or
+/// `"sdk/crates/a"`), guaranteeing `normalize_repo_rel_path(&normalize_repo_rel_path(x)) == normalize_repo_rel_path(x)`.
 pub fn normalize_repo_rel_path(raw: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.trim().split('/') {
-        match seg {
-            "" | "." => continue,
-            other => parts.push(other),
+    let mut current = raw.to_string();
+    loop {
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in current.trim().split('/') {
+            match seg {
+                "" | "." => continue,
+                other => parts.push(other),
+            }
         }
+        let next = if parts.is_empty() {
+            ".".to_string()
+        } else {
+            let joined = parts.join("/");
+            let trimmed = joined.trim();
+            if trimmed.is_empty() {
+                ".".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        if next == current {
+            return next;
+        }
+        current = next;
     }
-    if parts.is_empty() {
-        ".".to_string()
-    } else {
-        parts.join("/")
-    }
+}
+
+/// Returns `true` when two already-normalized slash-separated directory paths are identical
+/// or one is an ancestor of the other (zero allocations; handles `"."` and `"/"` roots).
+pub fn managed_crate_paths_overlap_normalized(na: &str, nb: &str) -> bool {
+    na == nb
+        || na == "."
+        || nb == "."
+        || na == "/"
+        || nb == "/"
+        || (na.starts_with(nb) && na.as_bytes().get(nb.len()) == Some(&b'/'))
+        || (nb.starts_with(na) && nb.as_bytes().get(na.len()) == Some(&b'/'))
 }
 
 /// Returns `true` when two normalized repo-relative directory paths are identical or one is an
@@ -522,11 +548,7 @@ pub fn normalize_repo_rel_path(raw: &str) -> String {
 pub fn managed_crate_paths_overlap(a: &str, b: &str) -> bool {
     let na = normalize_repo_rel_path(a);
     let nb = normalize_repo_rel_path(b);
-    na == nb
-        || na == "."
-        || nb == "."
-        || (na.starts_with(nb.as_str()) && na.as_bytes().get(nb.len()) == Some(&b'/'))
-        || (nb.starts_with(na.as_str()) && nb.as_bytes().get(na.len()) == Some(&b'/'))
+    managed_crate_paths_overlap_normalized(&na, &nb)
 }
 
 /// Normalize a repo-relative workspace root path (`""`, `"."`, `"./"`, `"./sdk/"`, `"sdk/."`)
@@ -537,24 +559,14 @@ pub fn normalize_workspace_root(raw: &str) -> String {
 }
 
 /// Join a workspace root (`"."` or `"sdk"`) with a workspace-relative path (`"Cargo.toml"`,
-/// `"crates/shared/observability/domain"`, `"."`) into a canonical repo-relative path with
-/// no leading `"./"`, no trailing `"/"`, and no duplicate slashes.
+/// `"crates/shared/observability/domain"`, `"."`) into a strictly normalized canonical
+/// repo-relative path with no leading `"./"`, no trailing `"/"`, and no duplicate slashes.
 pub fn join_workspace_rel_path(workspace_root: &str, rel: &str) -> String {
     let norm_ws = normalize_workspace_root(workspace_root);
-    let mut parts: Vec<&str> = Vec::new();
-    if norm_ws != "." {
-        parts.extend(norm_ws.split('/'));
-    }
-    for seg in rel.trim().split('/') {
-        match seg {
-            "" | "." => continue,
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        ".".to_string()
+    if norm_ws == "." {
+        normalize_repo_rel_path(rel)
     } else {
-        parts.join("/")
+        normalize_repo_rel_path(&format!("{norm_ws}/{rel}"))
     }
 }
 
@@ -590,5 +602,41 @@ mod tests {
             "sdk/crates/app/Cargo.toml"
         );
         assert_eq!(join_workspace_rel_path("sdk", "."), "sdk");
+    }
+
+    #[test]
+    fn repo_rel_path_normalization_is_idempotent_with_trailing_ascii_and_unicode_whitespace() {
+        let cases = [
+            "crates/shared/observability/domain /.",
+            "crates/shared/observability/domain\u{2009}/.",
+            "  ./crates/shared/observability/domain /./ ",
+            "sdk/crates/shared/observability/domain\u{2009}/./",
+            "./ / . /.",
+            "   ",
+            "/",
+            "sdk/crates/shared/observability/domain",
+        ];
+        for raw in cases {
+            let once = normalize_repo_rel_path(raw);
+            let twice = normalize_repo_rel_path(&once);
+            assert_eq!(once, twice, "not idempotent for {raw:?}");
+        }
+
+        let joined_ascii = join_workspace_rel_path("sdk", "crates/shared/observability/domain /.");
+        let joined_thin =
+            join_workspace_rel_path("sdk", "crates/shared/observability/domain\u{2009}/.");
+        let canonical = "sdk/crates/shared/observability/domain";
+        assert_eq!(joined_ascii, canonical);
+        assert_eq!(joined_thin, canonical);
+        assert_eq!(normalize_repo_rel_path(&joined_ascii), canonical);
+        assert_eq!(normalize_repo_rel_path(&joined_thin), canonical);
+        assert_eq!(
+            managed_crate_paths_overlap(canonical, &joined_ascii),
+            managed_crate_paths_overlap_normalized(canonical, &joined_ascii)
+        );
+        assert!(managed_crate_paths_overlap_normalized(
+            canonical,
+            &joined_thin
+        ));
     }
 }
