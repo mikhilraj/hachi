@@ -332,6 +332,16 @@ pub fn swift_product_problem(path: &str, module: &str) -> Option<&'static str> {
                 role == "SharedFFIInfrastructure"
             } else {
                 let dep = suffix.strip_prefix("Sdk")?;
+                // The first-party prefix identifies a local SwiftPM target.
+                // Unknown helper targets cannot relay an adapter to a layer.
+                if (role == "Kernel" || sdk_layer(role).is_some())
+                    && !matches!(dep, "" | "Kernel" | "Testing" | "TestingSurfaces")
+                    && sdk_layer(dep).is_none()
+                {
+                    return Some(
+                        "Swift SDK layer depends on a target without a recognized layer (S-68)",
+                    );
+                }
                 match role {
                     "CommonApi"
                     | "SharedCoreDomain"

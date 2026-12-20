@@ -85,6 +85,19 @@ impl<'a> Unit<'a> {
     }
 }
 
+/// Workspace src/ wires the modules together. SDK generated projections are
+/// separate from wiring, and module-local src/ directories stay in their layer.
+pub fn composition_problem(target: &str, source: Unit<'_>, dest: &str) -> Option<String> {
+    let rest = dest.strip_prefix(target)?.strip_prefix("/src/")?;
+    if source.layer.is_empty() || target.ends_with("-sdk") && rest.starts_with("generated/") {
+        return None;
+    }
+    Some(format!(
+        "forbidden {target} layer edge {} -> composition root via '{dest}'",
+        source.layer
+    ))
+}
+
 pub fn module_problem(
     target: &str,
     source: Unit<'_>,

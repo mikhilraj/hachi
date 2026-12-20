@@ -9,10 +9,19 @@ use resolve::{Headers, normalize};
 use std::collections::BTreeSet;
 
 pub fn is_input(path: &str) -> bool {
+    selected(path, true)
+}
+
+pub(crate) fn selected(path: &str, current: bool) -> bool {
     matches!(
         path.rsplit_once('.'),
         Some((_, "c" | "cc" | "cpp" | "cxx" | "h" | "hpp"))
     ) || (path.starts_with("cpp-") && path.ends_with(".hh"))
+        || (current
+            && matches!(path.rsplit_once('.'), Some((_, "hh" | "hxx")))
+            && path
+                .split_once('/')
+                .is_some_and(|(target, _)| native::native_target(target)))
         || (path.ends_with("/CMakeLists.txt")
             && path
                 .split_once('/')
@@ -41,9 +50,32 @@ pub fn check<'a, 'r>(
     target_for_path: impl Fn(&str) -> Option<&'r str>,
     edge_allowed: impl Fn(&str, &str) -> bool,
 ) -> Vec<(&'a str, Finding)> {
+    check_policy(
+        files,
+        artifact,
+        tracked,
+        root,
+        target_for_path,
+        edge_allowed,
+        false,
+    )
+}
+
+pub(crate) fn check_policy<'a, 'r>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    artifact: bool,
+    tracked: &BTreeSet<String>,
+    root: &str,
+    target_for_path: impl Fn(&str) -> Option<&'r str>,
+    edge_allowed: impl Fn(&str, &str) -> bool,
+    current: bool,
+) -> Vec<(&'a str, Finding)> {
     let headers = Headers::index(tracked, &target_for_path);
     let mut findings = Vec::new();
-    for (path, source) in files.into_iter().filter(|(path, _)| is_input(path)) {
+    for (path, source) in files
+        .into_iter()
+        .filter(|(path, _)| selected(path, current))
+    {
         let src = target_for_path(path).unwrap_or("");
         if path.ends_with("/CMakeLists.txt") {
             findings.extend(cmake::check(src, source).into_iter().map(|f| (path, f)));
@@ -70,7 +102,8 @@ pub fn check<'a, 'r>(
             let resolution =
                 headers.resolve(path, src, spelled, inc.quoted, root, &target_for_path);
             if native::native_target(src)
-                && let Some(reason) = headers.problem(path, src, spelled, resolution.as_deref())
+                && let Some(reason) =
+                    headers.problem(path, src, spelled, resolution.as_deref(), current)
             {
                 report(reason);
             }

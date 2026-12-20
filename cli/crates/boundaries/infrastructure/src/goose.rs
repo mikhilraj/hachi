@@ -50,6 +50,19 @@ fn sidecar(tokens: &[Token<'_>], mut check: impl FnMut(usize, &str)) {
     }
 }
 
+// A root-level leaf can shadow a standard library module, for example a
+// local os.goose with pure functions. It cannot introduce another import,
+// host operation or native dependency into the importing layer.
+fn local_leaf(target: &str, import: &str, source: &str, files: &BTreeMap<&str, &str>) -> bool {
+    !import.contains('.')
+        && !files.contains_key(format!("{target}/{import}.build").as_str())
+        && !lexer::lex(source).iter().any(|token| {
+            matches!(token.code, "import" | "extern")
+                || goose::thread(token.code)
+                || goose::host(token.code)
+        })
+}
+
 fn foreign<'a>(
     tokens: &'a [Token<'a>],
     i: usize,
@@ -107,6 +120,13 @@ fn foreign<'a>(
 }
 
 pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'a str, Finding)> {
+    check_policy(files, false)
+}
+
+pub(crate) fn check_policy<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    current: bool,
+) -> Vec<(&'a str, Finding)> {
     let files: BTreeMap<_, _> = files
         .into_iter()
         .filter(|(path, _)| is_input(path))
@@ -119,7 +139,11 @@ pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'
         let (target, rest) = path.split_once('/').unwrap();
         let unit = Unit::from_path(path);
         let layer = unit.layer;
-        if layer.is_empty() && rest.contains('/') && !rest.starts_with("src/") {
+        if layer.is_empty()
+            && rest.contains('/')
+            && !rest.starts_with("src/")
+            && (!current || goose::support_file(rest))
+        {
             continue;
         }
         let pure = goose::pure(target, layer);
@@ -192,6 +216,17 @@ pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'
                         let path = module.replace('.', "/");
                         if let Some(reason) =
                             native::module_problem(target, unit, Unit::from_modules(&path), &import)
+                        {
+                            report(line, reason);
+                        }
+                    } else if current && !layer.is_empty() && !import.starts_with('.') {
+                        // A leading dot resolves below this file. Other names
+                        // may be standard library packages unless tracked here.
+                        let local = format!("{target}/{}.goose", import.replace('.', "/"));
+                        if let Some(source) = files.get(local.as_str())
+                            && !local_leaf(target, &import, source, &files)
+                            && let Some(reason) =
+                                goose::local_import_problem(target, unit, &local, &import)
                         {
                             report(line, reason);
                         }

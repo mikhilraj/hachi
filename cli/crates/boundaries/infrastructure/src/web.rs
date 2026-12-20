@@ -503,6 +503,10 @@ impl<'a, 'b> Scan<'a, 'b> {
                     .is_some_and(|s| s.starts_with('/'))
             {
                 self.report(path,line,format!("{scope} import '{spec}' escapes {scope}/ or uses an unresolved symbolic link ({rule})"));
+            } else if self.current
+                && let Some(reason) = web::sdk_root_problem(path, target, spec)
+            {
+                self.report(path, line, reason);
             } else if let Some(reason) =
                 web::sdk_problem(path, target, spec, self.dirs.contains(target))
             {

@@ -1,6 +1,35 @@
 //! Goose module purity and foreign binding ownership (S-81..S-83).
 use crate::native::Unit;
 
+/// Unlayered production helpers still have to obey native library ownership.
+pub fn support_file(path: &str) -> bool {
+    matches!(
+        path.split_once('/'),
+        Some(("tests" | "examples" | "tools" | "scripts" | "benchmarks", _))
+    )
+}
+
+/// A tracked package-root helper cannot relay access to a different layer.
+/// The SDK also has a kernel, an API baseline and generated projections.
+pub fn local_import_problem(
+    target: &str,
+    source: Unit<'_>,
+    path: &str,
+    import: &str,
+) -> Option<String> {
+    let dest = Unit::from_path(path);
+    if !dest.layer.is_empty() {
+        return crate::native::module_problem(target, source, dest, import);
+    }
+    if target == "goose-sdk" && path.starts_with("goose-sdk/src/generated/") {
+        return None;
+    }
+    Some(format!(
+        "forbidden Goose import of unowned local file {import} from {}",
+        source.layer
+    ))
+}
+
 pub fn pure(target: &str, layer: &str) -> bool {
     matches!(layer, "domain" | "application" | "kernel" | "api")
         || target == "goose-runtime" && layer == "presentation"

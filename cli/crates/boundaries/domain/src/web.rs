@@ -294,6 +294,19 @@ fn layer(path: &str) -> Option<(&str, &str)> {
         .then_some(("composition", ""))
 }
 
+/// A flat helper next to the SDK barrel has no inward dependency policy.
+/// Keep tooling and composition free to use helpers, but prevent layers from
+/// importing such a helper as an alternative route to an adapter.
+pub fn sdk_root_problem(file: &str, target: &str, spec: &str) -> Option<String> {
+    let leaf = target.strip_prefix("ts-sdk/src/")?;
+    if leaf.contains('/') || layer(target).is_some() || (leaf.contains('.') && stem(leaf) == leaf) {
+        return None;
+    }
+    let (src, _) = layer(file)?;
+    (src != "composition")
+        .then(|| format!("forbidden S-71 layer edge {src} -> unowned SDK root file via '{spec}'"))
+}
+
 pub fn sdk_problem(file: &str, target: &str, spec: &str, directory: bool) -> Option<String> {
     let (dst, destination) = layer(target)?;
     if dst == "kernel" {

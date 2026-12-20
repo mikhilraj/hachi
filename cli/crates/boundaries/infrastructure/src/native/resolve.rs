@@ -143,12 +143,28 @@ impl<'a> Headers<'a> {
         self.installed(target, header).map(str::to_owned)
     }
 
+    // A build may put either the project or its src/ on the include path.
+    // Only infer a wiring header when it is tracked and no local header won.
+    fn wiring_header(&self, target: &str, header: &str) -> Option<&str> {
+        let relative = header.strip_prefix("src/").unwrap_or(header);
+        if !matches!(
+            relative.split_once('/')?.0,
+            "bootstrap" | "composition" | "wiring"
+        ) {
+            return None;
+        }
+        self.tracked
+            .get(&format!("{target}/src/{relative}"))
+            .map(String::as_str)
+    }
+
     pub fn problem(
         &self,
         path: &str,
         target: &str,
         header: &str,
         resolved: Option<&str>,
+        current: bool,
     ) -> Option<String> {
         let source = Unit::from_path(path);
         if let Some(contract) =
@@ -157,6 +173,15 @@ impl<'a> Headers<'a> {
             return native::owner_problem(target, source, contract);
         }
         let local = self.local(target, header, resolved);
+        if current
+            && let Some(dest) = local
+                .as_deref()
+                .or_else(|| self.wiring_header(target, header))
+                .or(resolved)
+            && let Some(reason) = native::composition_problem(target, source, dest)
+        {
+            return Some(reason);
+        }
         let module = source.module;
         let fallback;
         let dest = if let Some(physical) = local.as_deref() {

@@ -61,7 +61,7 @@ pub(crate) fn selected(path: &str, current: bool) -> bool {
         || gradle::is_input(path)
         || web::is_input(path)
         || worker::is_input(path)
-        || native::is_input(path)
+        || native::selected(path, current)
         || goose::is_input(path)
         || apple::is_input(path)
 }
@@ -115,15 +115,16 @@ pub fn check(snapshot: &Snapshot<'_>, rules: &Registry) -> Report {
         true
     });
     report.record(cargo::check(snapshot, tracked, rules, artifact));
-    report.record(native::check(
+    report.record(native::check_policy(
         files(),
         artifact,
         tracked,
         snapshot.root,
         owner,
         allowed,
+        current,
     ));
-    report.record(goose::check(files()));
+    report.record(goose::check_policy(files(), current));
     report.record(apple::check_policy(
         files(),
         tracked,
