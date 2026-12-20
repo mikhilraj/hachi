@@ -47,7 +47,7 @@ pub(super) fn statement_end(t: &Tokens<'_>, start: usize, end: usize, comma: boo
             && !(&t[j - 1] == ">" && t.pair(j - 1) == 0)
             && !matches!(
                 word,
-                "." | "?" | "|" | "&" | "as" | "satisfies" | "(" | "[" | "{"
+                "." | "?" | "|" | "&" | "as" | "satisfies" | "=>" | "(" | "[" | "{"
             )
         {
             return j;
@@ -301,7 +301,8 @@ pub(super) fn fields(t: &Tokens<'_>, sym: &mut Symbol, module: &mut Module, dept
                 "static" => static_member = true,
                 "get" | "set" => accessor = true,
                 "private" | "protected" | "#" => hidden = true,
-                "public" | "readonly" | "abstract" | "async" | "override" | "declare" | "*" => {}
+                "accessor" | "public" | "readonly" | "abstract" | "async" | "override"
+                | "declare" | "*" => {}
                 "@" => {
                     j += 1;
                     if &t[j] == "(" {

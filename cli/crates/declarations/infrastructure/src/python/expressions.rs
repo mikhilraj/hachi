@@ -1,3 +1,4 @@
+use super::collections::Collection;
 use super::*;
 
 fn root(expr: &Expr) -> Option<&ast::ExprName> {
@@ -74,7 +75,13 @@ impl Visitor<'_> {
                 if let Some(origin) = bound {
                     return origin.clone();
                 }
-                if !local && builtin_type(name.id.as_str()) {
+                if (!local || self.scopes.len() == 1)
+                    && (builtin_type(name.id.as_str())
+                        || matches!(
+                            name.id.as_str(),
+                            "range" | "min" | "max" | "sorted" | "next" | "sum" | "any" | "all"
+                        ))
+                {
                     return Origin::Imported(format!("builtins.{}", name.id));
                 }
                 Origin::Unknown
@@ -234,8 +241,13 @@ impl Visitor<'_> {
             }
             Expr::Attribute(attr) => {
                 if let Some(key) = self.key(attr) {
+                    self.invalidate();
                     self.attributes.insert(key, value);
                 }
+                return;
+            }
+            Expr::Subscript(sub) => {
+                self.assign_index(sub, &value);
                 return;
             }
             Expr::List(items) => &items.elts,
@@ -246,10 +258,13 @@ impl Visitor<'_> {
             }
             _ => return,
         };
-        let paired = if let Origin::Sequence(values) = value {
-            values
-        } else {
-            Vec::new()
+        let paired = match value {
+            Origin::Sequence(values) => values,
+            Origin::Collection(id) => self.collections[id].elements.clone(),
+            _ => {
+                self.consume(&value, false);
+                Rc::default()
+            }
         };
         for (i, item) in items.iter().enumerate() {
             let origin = paired.get(i).cloned().unwrap_or_default();
@@ -283,7 +298,20 @@ impl Visitor<'_> {
             );
         }
         let factory = self.typing(&call.func);
-        let function = self.expr(&call.func, "");
+        let mut receiver = None;
+        let function = if let Expr::Attribute(attr) = call.func.as_ref() {
+            let owner = self.expr(&attr.value, "");
+            if attr.attr.as_str() == "__value__"
+                && let Origin::Alias(index) = owner
+            {
+                self.first_access(index);
+            }
+            receiver = Some((owner, attr.attr.as_str()));
+            self.origin(callee)
+        } else {
+            self.expr(&call.func, "")
+        };
+        let mut first = Origin::Value;
         for (i, arg) in call.args.iter().enumerate() {
             let ctx = if i == 1 && factory == "NewType" || i > 0 && factory == "TypeVar" {
                 "type"
@@ -295,13 +323,12 @@ impl Visitor<'_> {
                 ""
             };
             let item = self.expr(arg, ctx);
-            if let Origin::Generator(writes) = item
-                && i == 0
-                && matches!(callee,Expr::Attribute(a) if a.attr.as_str()=="extend"&&matches!(self.origin(&a.value),Origin::Sequence(_)))
+            if i == 0 {
+                first = item;
+            } else if i == 1
+                && matches!(&function,Origin::Imported(path) if path=="builtins.list.extend")
             {
-                for (name, value) in writes {
-                    self.bind(&name, value)
-                }
+                self.consume(&item, false);
             }
         }
         for key in &call.keywords {
@@ -315,13 +342,50 @@ impl Visitor<'_> {
             self.expr(&key.value, if annotation { "type" } else { "" });
         }
         if let Origin::Function(id) = function {
-            self.function(id)
+            return self.invoke(id);
         }
         if let Origin::Class(id) = function {
             return Origin::Instance(id);
         }
-        if matches!(function,Origin::Imported(ref n) if n=="builtins.list") {
-            return Origin::Sequence(Vec::new());
+        if let Origin::Imported(ref path) = function
+            && let Some(builtin) = path.strip_prefix("builtins.")
+        {
+            match builtin {
+                "list" | "sorted" | "set" | "tuple" | "frozenset" | "dict" => {
+                    let n = if call.args.is_empty() {
+                        0
+                    } else {
+                        self.consume(&first, false)
+                    };
+                    return if matches!(builtin, "list" | "sorted") {
+                        self.list(n)
+                    } else {
+                        self.new_collection(Collection {
+                            len: n,
+                            ..Collection::default()
+                        })
+                    };
+                }
+                "next" => {
+                    self.consume(&first, true);
+                }
+                "min" | "max" | "sum" | "any" | "all"
+                    if call.args.len() == 1
+                        && !matches!(call.args.first(), Some(Expr::Starred(_))) =>
+                {
+                    self.consume(&first, false);
+                }
+                "range" => return Origin::Count(collections::range_len(&call.args)),
+                _ => (),
+            }
+        }
+        if matches!(function, Origin::Unknown)
+            && matches!(callee,Expr::Name(n) if self.resolve(n.id.as_str()).0.is_none())
+        {
+            return Origin::CallResult;
+        }
+        if let Some((owner, method)) = receiver {
+            return self.method(owner, method, &call.args, &first);
         }
         if typing_factory(&factory) {
             Origin::Generic
@@ -329,30 +393,51 @@ impl Visitor<'_> {
             Origin::Value
         }
     }
-    fn comprehension(&mut self, items: &[ast::Comprehension], values: &[&Expr]) {
-        self.scopes.push(Scope::default());
+    fn comprehension(&mut self, items: &[ast::Comprehension], values: &[&Expr]) -> usize {
+        self.scopes.push(Scope {
+            comprehension: true,
+            ..Scope::default()
+        });
+        let mut count = 1usize;
         for item in items {
-            self.expr(&item.iter, "");
+            let source = self.expr(&item.iter, "");
+            count = count.saturating_mul(self.consume(&source, false));
+            if count == 0 {
+                break;
+            }
             self.assign(&item.target, Origin::Value);
             for filter in &item.ifs {
                 self.expr(filter, "");
             }
         }
-        for value in values {
-            self.expr(value, "");
+        if count != 0 {
+            for value in values {
+                self.expr(value, "");
+            }
         }
         self.scopes.pop();
+        count
     }
     pub(super) fn expr(&mut self, expr: &Expr, ctx: &'static str) -> Origin {
         match expr {
             Expr::Name(n) => {
+                for call in &mut self.effects {
+                    if call.repeatable && !call.writes.contains(n.id.as_str()) {
+                        call.reads.insert(n.id.to_string());
+                    }
+                }
                 if !ctx.is_empty() {
                     self.record(n.id.as_str(), offset(n), ctx);
                 }
                 return self.origin(expr);
             }
             Expr::Attribute(n) => {
-                self.expr(&n.value, ctx);
+                let receiver = self.expr(&n.value, ctx);
+                if n.attr.as_str() == "__value__"
+                    && let Origin::Alias(index) = receiver
+                {
+                    self.first_access(index);
+                }
                 return self.origin(expr);
             }
             Expr::Subscript(n) => {
@@ -375,6 +460,15 @@ impl Visitor<'_> {
                 if matches!(origin, Origin::Class(_) | Origin::Imported(_)) {
                     return origin;
                 }
+                if matches!(n.slice.as_ref(), Expr::Slice(_)) {
+                    match origin {
+                        Origin::Collection(i) if self.collections[i].list => {
+                            return self.list(self.collections[i].len);
+                        }
+                        Origin::Unknown | Origin::CallResult => return origin,
+                        _ => (),
+                    }
+                }
             }
             Expr::Call(call) => return self.arguments(call),
             Expr::Constant(c) => {
@@ -392,8 +486,30 @@ impl Visitor<'_> {
                 }
             }
             Expr::BinOp(n) => {
-                self.expr(&n.left, ctx);
-                self.expr(&n.right, ctx);
+                let left = self.expr(&n.left, ctx);
+                let right = self.expr(&n.right, ctx);
+                let length = |origin| match origin {
+                    Origin::Collection(i) if self.collections[i].list => {
+                        Some(self.collections[i].len)
+                    }
+                    _ => None,
+                };
+                let repeated = |len: usize, factor: &Expr| {
+                    let times = collections::literal(factor)
+                        .and_then(|s| s.parse::<isize>().ok())
+                        .map_or(1, |n| n.max(0) as usize);
+                    len.saturating_mul(times)
+                };
+                match (n.op, length(left), length(right)) {
+                    (ast::Operator::Add, Some(a), Some(b)) => {
+                        return self.list(a.saturating_add(b));
+                    }
+                    (ast::Operator::Mult, Some(a), None) => {
+                        return self.list(repeated(a, &n.right));
+                    }
+                    (ast::Operator::Mult, None, Some(b)) => return self.list(repeated(b, &n.left)),
+                    _ => (),
+                }
             }
             Expr::BoolOp(n) => {
                 for value in &n.values {
@@ -418,32 +534,50 @@ impl Visitor<'_> {
                 return Origin::Sequence(n.elts.iter().map(|item| self.expr(item, ctx)).collect());
             }
             Expr::List(n) => {
-                return Origin::Sequence(n.elts.iter().map(|item| self.expr(item, ctx)).collect());
+                let elements = n
+                    .elts
+                    .iter()
+                    .map(|item| self.expr(item, ctx))
+                    .collect::<Rc<[_]>>();
+                return self.new_collection(Collection {
+                    list: true,
+                    len: elements.len(),
+                    elements,
+                    ..Collection::default()
+                });
             }
             Expr::Dict(n) => {
+                let mut collection = Collection::default();
                 for (key, value) in n.keys.iter().zip(&n.values) {
-                    self.opt(key.as_ref(), ctx);
+                    if let Some(key) = key {
+                        self.expr(key, ctx);
+                        collection.put(key);
+                    }
                     self.expr(value, ctx);
                 }
+                return self.new_collection(collection);
             }
             Expr::Set(n) => {
+                let mut collection = Collection::default();
                 for item in &n.elts {
                     self.expr(item, ctx);
+                    collection.put(item);
                 }
+                return self.new_collection(collection);
             }
-            Expr::ListComp(n) => self.comprehension(&n.generators, &[&n.elt]),
-            Expr::DictComp(n) => self.comprehension(&n.generators, &[&n.key, &n.value]),
-            Expr::SetComp(n) => self.comprehension(&n.generators, &[&n.elt]),
-            Expr::GeneratorExp(n) => {
-                self.comprehension(&n.generators, &[&n.elt]);
-                let mut changes = Vec::new();
-                if let Expr::NamedExpr(item) = n.elt.as_ref()
-                    && let Expr::Name(name) = item.target.as_ref()
-                {
-                    changes.push((name.id.to_string(), self.origin(&item.value)));
-                }
-                return Origin::Generator(changes);
+            Expr::ListComp(n) => {
+                let len = self.comprehension(&n.generators, &[&n.elt]);
+                return self.list(len);
             }
+            Expr::DictComp(n) => {
+                let len = self.comprehension(&n.generators, &[&n.key, &n.value]);
+                return Origin::Count(len);
+            }
+            Expr::SetComp(n) => {
+                let len = self.comprehension(&n.generators, &[&n.elt]);
+                return Origin::Count(len);
+            }
+            Expr::GeneratorExp(n) => return self.generator_expression(n),
             Expr::Await(n) => {
                 self.expr(&n.value, ctx);
             }
@@ -468,7 +602,12 @@ impl Visitor<'_> {
             }
             Expr::NamedExpr(n) => {
                 let value = self.expr(&n.value, ctx);
+                let mut nested = Vec::new();
+                while self.scopes.last().is_some_and(|s| s.comprehension) {
+                    nested.push(self.scopes.pop().unwrap());
+                }
                 self.assign(&n.target, value.clone());
+                self.scopes.extend(nested.into_iter().rev());
                 return value;
             }
             Expr::Lambda(n) => {

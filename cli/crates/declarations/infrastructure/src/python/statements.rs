@@ -21,7 +21,7 @@ fn variables(expr: &Expr, locals: &mut Names) {
 }
 
 impl<'a> Visitor<'a> {
-    pub(super) fn block(&mut self, body: &'a [Stmt]) {
+    pub(super) fn prepare(&mut self, body: &'a [Stmt]) {
         let scope = self.scopes.last_mut().unwrap();
         for statement in body {
             match statement {
@@ -70,8 +70,36 @@ impl<'a> Visitor<'a> {
                 _ => {}
             }
         }
+    }
+    pub(super) fn block(&mut self, body: &'a [Stmt]) {
+        self.prepare(body);
+        let mut completed = None;
         for statement in body {
-            self.stmt(statement)
+            // Reuse only consecutive, argument-free calls to a module function.
+            // Even a single intervening assignment may capture an old alias.
+            if let Stmt::Expr(stmt) = statement
+                && let Expr::Call(call) = stmt.value.as_ref()
+                && call.args.is_empty()
+                && call.keywords.is_empty()
+                && let Expr::Name(name) = call.func.as_ref()
+                && let Some(Origin::Function(id)) = self.resolve(name.id.as_str()).0.cloned()
+                && self.functions[id].parent == 0
+            {
+                if completed == Some(id) {
+                    continue;
+                }
+                self.effects.push(Effects {
+                    first_collection: self.collections.len(),
+                    reads: Names::new(),
+                    writes: Names::new(),
+                    repeatable: true,
+                });
+                self.stmt(statement);
+                completed = self.effects.pop().unwrap().repeatable.then_some(id);
+            } else {
+                completed = None;
+                self.stmt(statement);
+            }
         }
     }
     fn register(paths: &mut Names, mut name: &str) {
@@ -134,15 +162,17 @@ impl<'a> Visitor<'a> {
         }
     }
     pub(super) fn function(&mut self, i: usize) {
-        if self.active.len() >= 48 || !self.active.insert(i) {
+        if self.remaining == 0 || self.active.len() >= 48 || !self.active.insert(i) {
             return;
         }
+        self.remaining -= 1;
         self.visited.insert(i);
         let Function {
             args,
             body,
             params,
             parent,
+            ..
         } = self.functions[i];
         let saved = self.scopes.split_off((parent + 1).min(self.scopes.len()));
         self.scopes.push(Scope::default());
@@ -211,6 +241,7 @@ impl<'a> Visitor<'a> {
         }
         let id = self.functions.len();
         self.functions.push(Function {
+            steps: generators::plan(body),
             args,
             body,
             params,
@@ -218,7 +249,7 @@ impl<'a> Visitor<'a> {
         });
         self.bind(name, Origin::Function(id));
     }
-    fn stmt(&mut self, node: &'a Stmt) {
+    pub(super) fn stmt(&mut self, node: &'a Stmt) {
         match node {
             Stmt::FunctionDef(n) => self.definition(
                 n.name.as_str(),
@@ -237,6 +268,7 @@ impl<'a> Visitor<'a> {
                 n.returns.as_deref(),
             ),
             Stmt::ClassDef(n) => {
+                self.invalidate();
                 for expr in &n.decorator_list {
                     self.expr(expr, "");
                 }
@@ -330,6 +362,7 @@ impl<'a> Visitor<'a> {
                     self.declare(key.id.as_str(), "type");
                     let origin = match self.origin(&n.value) {
                         Origin::Class(id) => Origin::Class(id),
+                        _ if n.type_params.is_empty() => Origin::Alias(offset(n.value.as_ref())),
                         _ => Origin::Generic,
                     };
                     self.bind(key.id.as_str(), origin);
@@ -345,10 +378,15 @@ impl<'a> Visitor<'a> {
                 }
             }
             Stmt::Delete(n) => {
+                self.invalidate();
                 for target in &n.targets {
                     if let Expr::Name(name) = target {
                         let i = self.target(name.id.as_str());
                         self.scopes[i].bindings.remove(name.id.as_str());
+                    } else if let Expr::Subscript(sub) = target
+                        && let Origin::Collection(id) = self.origin(&sub.value)
+                    {
+                        self.collections[id].remove(Some(&sub.slice));
                     }
                 }
             }
@@ -448,9 +486,11 @@ impl<'a> Visitor<'a> {
         }
     }
     fn for_body(&mut self, iter: &Expr, target: &Expr, body: &'a [Stmt], otherwise: &'a [Stmt]) {
-        self.expr(iter, "");
-        self.assign(target, Origin::Unknown);
-        self.block(body);
+        let source = self.expr(iter, "");
+        if self.consume(&source, false) > 0 {
+            self.assign(target, Origin::Unknown);
+            self.block(body);
+        }
         self.block(otherwise);
     }
     fn with_body(&mut self, items: &[ast::WithItem], body: &'a [Stmt]) {
@@ -477,6 +517,7 @@ impl<'a> Visitor<'a> {
             }
             self.block(&h.body);
             if let Some(n) = &h.name {
+                self.invalidate();
                 let i = self.target(n.as_str());
                 self.scopes[i].bindings.remove(n.as_str());
                 self.scopes[i].locals.insert(n.to_string());

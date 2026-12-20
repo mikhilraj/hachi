@@ -317,3 +317,48 @@ fn prepared_scan_outlives_the_source_documents() {
         report.failures
     );
 }
+
+#[test]
+fn repeated_python_helpers_leave_room_for_following_calls() {
+    // Expanding this call tree would require millions of body visits. A
+    // fresh collection can be reset repeatedly until its identity escapes.
+    let mut code = String::from("def step0(): global items; items = []; items.append(1)\n");
+    for level in 1..=24 {
+        let prev = level - 1;
+        code.push_str(&format!("def step{level}(): step{prev}(); step{prev}()\n"));
+    }
+    code.push_str("step24()\ndef install(): global Factory; Factory = int\ninstall()\nFactory()");
+    let report = example("python", &code);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}
+
+#[test]
+fn deferred_iterators_resume_only_as_far_as_the_consumer() {
+    for iterator in ["outer()", "(x for x in inner())"] {
+        let code = format!(
+            "def inner(): global Factory; yield 1; Factory = int; yield 2\n\
+             def outer(): yield from inner()\n\
+             stream = {iterator}\nnext(stream)\nFactory()\nnext(stream)\nFactory()"
+        );
+        let report = example("python", &code);
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(
+            report.failures[0].contains(":6: K1 undeclared type `Factory`"),
+            "{:?}",
+            report.failures
+        );
+    }
+}
+
+#[test]
+fn python_collection_lengths_do_not_expand_large_sequences() {
+    let code = "items = [1] * 0\n[(Empty := int) for _ in items]\nEmpty()\n\
+                many = 1000000000 * [1]\n[(Present := int) for _ in many]\nPresent()";
+    let report = example("python", code);
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert!(
+        report.failures[0].contains("K1 undeclared type `Empty`"),
+        "{:?}",
+        report.failures
+    );
+}

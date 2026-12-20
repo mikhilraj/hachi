@@ -1,6 +1,8 @@
 //! Resolve Python names statically in the lexical scopes of the parsed suite.
 //! No code from a snippet is imported, compiled or executed.
+mod collections;
 mod expressions;
+mod generators;
 mod statements;
 use declarations_domain::{
     model::{Corpus, Names, PythonFacts, Snippet, Sources},
@@ -12,6 +14,7 @@ use shared_syntax_infrastructure::python::{
     suite,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 #[derive(Clone, Default, Debug)]
 enum Origin {
@@ -19,13 +22,17 @@ enum Origin {
     Module(String),
     Class(usize),
     Instance(usize),
-    Generator(Vec<(String, Origin)>),
+    Generator(usize),
+    Alias(usize),
+    Collection(usize),
+    Count(usize),
     Function(usize),
     Generic,
-    Sequence(Vec<Origin>),
+    Sequence(Rc<[Origin]>),
     #[default]
     Value,
     Unknown,
+    CallResult,
 }
 
 #[derive(Default, Clone)]
@@ -35,6 +42,7 @@ struct Scope {
     globals: Names,
     nonlocal: Names,
     class: bool,
+    comprehension: bool,
 }
 
 struct Function<'a> {
@@ -42,9 +50,22 @@ struct Function<'a> {
     body: &'a [Stmt],
     params: &'a [ast::TypeParam],
     parent: usize,
+    steps: Option<Rc<[generators::Step<'a>]>>,
+}
+
+// Adjacent calls to a helper may share a result when it overwrites the
+// same bindings without depending on their previous values. Track every
+// enclosing call so reads and mutations by nested helpers count as well.
+struct Effects {
+    first_collection: usize,
+    reads: Names,
+    writes: Names,
+    repeatable: bool,
 }
 
 struct Visitor<'a> {
+    effects: Vec<Effects>,
+    generator_depth: usize,
     facts: PythonFacts,
     snippet: &'a Snippet,
     allowed: &'a Sources,
@@ -53,6 +74,9 @@ struct Visitor<'a> {
     modules: Names,
     attributes: BTreeMap<String, Origin>,
     functions: Vec<Function<'a>>,
+    collections: Vec<collections::Collection>,
+    generators: Vec<Option<generators::Generator<'a>>>,
+    remaining: usize,
     pending: Vec<(usize, &'a Expr, &'static str)>,
     active: BTreeSet<usize>,
     visited: BTreeSet<usize>,
@@ -169,6 +193,11 @@ pub(super) fn parse(corpus: &mut Corpus) {
             modules: Names::new(),
             attributes: BTreeMap::new(),
             functions: Vec::new(),
+            collections: Vec::new(),
+            generators: Vec::new(),
+            effects: Vec::new(),
+            generator_depth: 0,
+            remaining: 16_384,
             pending: Vec::new(),
             active: BTreeSet::new(),
             visited: BTreeSet::new(),
@@ -177,6 +206,7 @@ pub(super) fn parse(corpus: &mut Corpus) {
         };
         v.block(tree);
         v.deferred(0);
+        v.finish_generators();
         corpus.python.insert(*id, v.facts);
     }
 }
@@ -217,8 +247,26 @@ impl<'a> Visitor<'a> {
         let root = &self.scopes[0];
         (root.bindings.get(name), root.locals.contains(name))
     }
+    fn invalidate(&mut self) {
+        for call in &mut self.effects {
+            call.repeatable = false;
+        }
+    }
     fn bind(&mut self, name: &str, origin: Origin) {
         let i = self.target(name);
+        if i == 0 {
+            for call in &mut self.effects {
+                if call.reads.contains(name)
+                    && !matches!((&origin, self.scopes[0].bindings.get(name)),
+                        (Origin::Collection(a), Some(Origin::Collection(b))) if a == b)
+                {
+                    call.repeatable = false;
+                }
+                call.writes.insert(name.to_owned());
+            }
+        } else if i + 1 != self.scopes.len() {
+            self.invalidate();
+        }
         self.scopes[i].bindings.insert(name.into(), origin);
     }
     fn declare(&mut self, name: &str, kind: &'static str) {
