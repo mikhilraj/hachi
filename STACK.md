@@ -400,11 +400,60 @@ keeps the same direction of dependencies, with language-specific directory spell
 and documented composition roots. A missing or unknown policy fails validation.
 See [the Rust implementation and measurements](cli/RUST_PERFORMANCE_PLAN.md).
 
+### One dependency rule across targets
+
+Arrows show which code may import which layer. The composition root wires the
+concrete adapters into the application. The domain owns business rules. A port
+belongs with the code that needs it. Infrastructure implements the port.
+
+```text
+presentation / api ──→ application ──→ domain
+                           ↑              ↑
+                       infrastructure ────┘
+```
+
+Presentation calls application services for business operations. It cannot
+depend directly on domain or infrastructure. Target rules allow the host
+interfaces that drive a particular adapter, such as JNI. A thin UI forwards
+operations through its SDK or relay. A same-layer import between features
+still needs explicit permission, such as access to a named shared capability.
+
+The [module policy](cli/crates/shared/architecture/domain/src/layers.rs) maps all
+28 registry entries to the roles below. The configuration gate and planner
+share that policy. The boundary gate also checks physical paths, manifests and
+the imports supported by each language reader.
+
+| Target IDs | What belongs in a product module's `layers` |
+|---|---|
+| `rust-backend`, `rust-runtime`, `rust-sdk`, `wasm-runtime`, `c-backend`, `c-runtime`, `cpp-backend`, `cpp-runtime`, `goose-backend`, `goose-runtime` | Start with `domain`. Add `application`, `infrastructure` and `presentation` as needed. A public surface requires `application`. For `rust-sdk`, set `exports` to true exactly when `presentation` is present. |
+| `kotlin-sdk`, `swift-sdk`, `typescript-sdk`, `c-sdk`, `cpp-sdk`, `goose-sdk` | Use the same dependency rule and spell the public surface `api`. |
+| `kotlin-app`, `wear-app`, `swift-app`, `macos-app`, `watchos-app` | Declare only `presentation`. The host displays state and forwards user actions. |
+| `desktop` | Use `commands` for a product module. The command handlers live in the desktop shell's presentation layer. |
+| `react-web` | Select one slice per row from `app`, `features` or `entities`. Shared packages have their own dependency rules. |
+| `python-worker` | Select from `api`, `application` and `infrastructure`. Application owns worker policy and ports. |
+| `graphics` | Use the owner directory as the name. `graphics` owns domain and application, `android` owns presentation, `vulkan` and the reserved `metal` owner use infrastructure, and `webgpu` can own infrastructure and presentation. |
+| `_cross_target`, `c-lib`, `browser-extension` | These have fixed owners. Use a reasoned target exemption in place of a product module. The boundary checks still run. |
+
+For example, a quotes API in `typescript-sdk` can declare
+`["domain", "application", "api"]`. Its Android screen declares
+`["presentation"]` in `kotlin-app`. A `rust-sdk` facade declares
+`["domain", "application", "presentation"]` and `exports = true`.
+Add `infrastructure` where that feature implements an adapter.
+
+### Physical ownership and tooling
+
 For Rust products, a library, binary or build script with an explicit source path
 must compile from its own package. A permitted dependency on another layer gives
 access to that crate's API. Put shared code in a named shared capability and
 depend on it through Cargo. Hachi checks these paths, including local symlinks,
 without running a product's build or package resolver.
+
+The Rust reader checks literal `#[path]` modules and `include!` code in tracked
+`src/` trees and conventional `build.rs` files. It reads conditional attributes
+across platforms and resolves links before `..`. It leaves data includes,
+generated paths, conditional inline module bases and custom target bodies
+outside these trees to the product build. The manifest check still verifies
+explicit target paths.
 
 An SDK can keep optional host dependencies in a separate Cargo workspace at
 `sdk/host/`. For example, `sdk/host/crates/orders/infrastructure/` can implement
@@ -414,6 +463,30 @@ module or layer under `sdk/crates/`. A product-specific external library has one
 shared infrastructure owner across both trees. Fixed exceptions stay with their
 declared packages. Only `sdk/crates/shared/cabi/presentation/` may front the
 other features' application facades through the C ABI.
+
+The Rust SDK's standalone WebAssembly redactor has a narrower role.
+`sdk/crates/shared/wasm/presentation/` may call the primary
+`sdk/crates/rules/application/` facade. Its other direct production dependencies
+are `shared-api-application`, `thiserror` and `wasm-bindgen`. Build it separately
+from the SDK root package. The SDK's own `xtask` verifies its transitive closure.
+
+[Contract mode](cli/crates/shared/architecture/domain/src/contracts.rs) also
+determines ownership. The `.hachi/` directory takes precedence over the entire
+legacy `.code-generation-config/` directory. A present `contracts.toml` in
+the selected directory defaults to `workspace` when it omits `mode`.
+An absent descriptor defers to `contracts.lock.json` at the repository root.
+The lock selects `artifact` mode and conflicts with a workspace descriptor.
+With neither file, use the workspace. Artifact consumers use versioned
+contracts and cannot import sibling contract sources by path. Before generating
+release files, [sync and commit the neutral lock](README.md#contract-ownership).
+The exported verifier reads that lock in a fresh checkout.
+
+The Swift SDK still pairs `ios/swift-sdk/Package.swift` with the tracked
+`ios/swift-sdk/Scripts/check_boundaries.py`. Hachi statically inspects the
+manifest and Swift imports in Rust. The product's separate SwiftPM check
+uses Python to inspect the evaluated package graph.
+
+### Engine selection and upgrades
 
 The descriptor cannot supply commands. A malformed or mixed descriptor fails.
 For a script-era pin, Hachi checks the exact bytes first. Known compatible copies use

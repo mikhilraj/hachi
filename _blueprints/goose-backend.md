@@ -70,7 +70,7 @@ send terminates the sample with code 1 to avoid repeating a partial response.
 ## 4. Contract Consumption & Boundaries
 
 - **Workspace mode (`mode = "workspace"`):** Consumes generated wire schemas, error-code registries, and contract fixtures from `../contracts/` (no direct imports into sibling workspace private sources).
-- **Polyrepo mode (`mode = "artifact"`, `S-69`):** Consumes pinned contract artefacts from `.contracts-cache/contract/` verified against `.hachi/contracts.toml` and `contracts.lock.json`, with zero canonicalized paths escaping the repository root.
+- **Polyrepo mode (`mode = "artifact"`, `S-69`):** Consumes pinned contract artefacts from `.contracts-cache/contract/` verified against `contracts.lock.json` and matched to `.hachi/contracts.toml` when present, with zero canonicalized paths escaping the repository root.
 - **Unconditional Layer & Library Firewalls:**
   - `modules/{module}/presentation/` imports `modules/{module}/application/` and `modules/shared/{web,json}/presentation/` ONLY (NEVER `*/domain/` or `*/infrastructure/`, and NEVER any domain entity struct or domain error enum).
   - `modules/{module}/infrastructure/` imports `modules/{module}/domain/` and `modules/shared/*/infrastructure/` ONLY (NEVER `*/presentation/` or `libh2o`).

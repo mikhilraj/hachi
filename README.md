@@ -355,7 +355,7 @@ to source-only generation. Some targets need product templates for rendering. Se
 | | [`browser-extension`](browser-extension/) | `web/extensions/browser-extension/` | Manifest V3 browser extension |
 | | [`desktop`](desktop/) | `desktop/` | Tauri 2 desktop shell |
 
-See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for the complete per-target directory index and monorepo layout map.
+See [the shared dependency rule and module roles](STACK.md#one-dependency-rule-across-targets) for the layers allowed on each target. The [structure index](_blueprints/structures/README.md) maps those roles to directories.
 
 From the repository root, use the Rust workspace tools to refresh the maps, check for
 stale pages, or preview the explorer at <http://127.0.0.1:8765/>. The preview reads
@@ -418,10 +418,11 @@ Both `check` and `todo` run all 19 configuration checks and allow ten minutes by
 | `hachi fetch [--print-sha256 \| --print-root]` | Cache and verify the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/` |
 | `hachi check [--example <name>] [--todo \| --all \| --binds <target>]` | Run all 19 checks, show the onboarding list or query target bindings. Select a single named product under the pinned stack’s `examples/`. |
 | `hachi expand --ids <ids>` | Read selected sections returned in a task pack |
-| `hachi contracts sync --strict-pin --write-lock` | Verify pinned bundles from `.hachi/contracts.toml`, populate `.contracts-cache/` and write the consumer lock. Downgrades require explicit permission. |
+| `hachi contracts sync --strict-pin --write-lock` | Verify pinned bundles, populate `.contracts-cache/` and create or refresh the root lock. Downgrades require explicit permission. |
 | `hachi contracts verify --strict-pin` | Verify lock parity, artifact identities, upstream dependencies and compatibility |
 | `hachi contracts check-drift --strict-pin` | Verify generated files against the pinned bundles |
-| `hachi contracts check-compat` and `check-fixtures` | Compare release surfaces and verify consumer conformance receipts |
+| `hachi contracts check-compat --baseline <old.json> --current <new.json>` | Compare the two release surfaces in both directions |
+| `hachi contracts check-fixtures --strict-pin --receipt <receipt.json>` | Verify that the consumer passed the applicable shared fixtures |
 | `hachi check-commits [--guidelines] [--message <MSG>] [--base <REF>] [--count <N>] [--format json\|text]` | Print the guidelines or validate a proposed message or local history. Violations exit with code 1. |
 | `hachi boundaries` | Verify target ownership, layer placement, dependencies and contracts in the Git worktree |
 | `hachi module-files` | Enforce L-148 on tracked module files |
@@ -430,6 +431,27 @@ Both `check` and `todo` run all 19 configuration checks and allow ten minutes by
 | `hachi audit [--scope ...] [--from ...] [--to ...] [--format text\|json\|sarif] [--fail-on ...]` | Audit repo/local/stack-upgrade drift with CI-consumable JSON/SARIF reports and exit codes |
 | `hachi export --output <DIR> [--dry-run] [--git-init] [--tag <TAG>]` | Export product files outside the repository to a new or empty directory |
 | `hachi mcp` | Start the target-scoped stdio MCP JSON-RPC 2.0 server |
+
+### Contract ownership
+
+A repository without a contract descriptor or root lock uses the local workspace.
+A root `contracts.lock.json` on its own selects artifact mode. A present
+`.hachi/contracts.toml` with no `mode` selects the workspace and conflicts with a lock.
+Hachi reads the legacy configuration directory only when `.hachi/` is absent.
+
+For a new artifact consumer, set `mode = "artifact"` and the bundle pins in the
+descriptor. Run `hachi contracts sync --strict-pin --write-lock`, review and commit
+`contracts.lock.json`, then generate release files. Strict offline verification
+needs the original archives in Hachi's cache. The extracted files in
+`.contracts-cache/` alone are insufficient.
+
+The OSS scaffold includes a standalone verifier for a locked consumer. From a
+fresh exported checkout without `.contracts-cache/`, run
+`cargo run --locked --manifest-path .github/contract-verifier/Cargo.toml`.
+It needs Rust 1.85 or newer, Cargo, curl and network access. It reads the public
+lock and builds its own verified cache. Export alone does not generate the verifier.
+
+### Commit rules and clean export
 
 ```sh
 hachi check-commits --guidelines
@@ -447,7 +469,12 @@ require_scope = true
 forbidden_patterns = ['(?i)internal only']
 ```
 
-Use `hachi export --output ../public --dry-run` to preview tracked and non-ignored files. The export omits both config trees, Git metadata, `target/` directories and symbolic links. Mark intentional protocol literals with a trailing `// hachi:identity-literal` or `# hachi:identity-literal`. The rename check skips those lines and export removes the markers. A standalone marker line is removed with its line ending. Review `remaining_traces` before sharing the result. `clean_export` covers references to Hachi and its configuration. Check for secrets separately.
+Use `hachi export --output ../public --dry-run` to preview tracked and non-ignored files.
+Export keeps the committed `contracts.lock.json`. It skips `.contracts-cache/` and
+`.contracts-sync.tmp/` even when tracked. It also omits both config trees, Git
+metadata, `target/` directories and symbolic links.
+
+Mark intentional protocol literals with a trailing `// hachi:identity-literal` or `# hachi:identity-literal`. The rename check skips those lines and export removes the markers. A standalone marker line is removed with its line ending. Review `remaining_traces` before sharing the result. `clean_export` covers references to Hachi and its configuration. Check for secrets separately.
 
 Omit `--dry-run` to write the tree. With `--git-init`, the export starts a new history on `main`. Use `--author-name` and `--author-email` to override the default `Project Authors <authors@example.invalid>` identity. The optional `--tag` creates an annotated tag.
 
@@ -486,6 +513,20 @@ HACHI_LOCAL_PATH="$PWD" "$binary" --offline module-files
 # Include real C, C++ and Goose compiler checks when their tools are present.
 cargo fmt --manifest-path cli/Cargo.toml --all -- --check
 cargo clippy --manifest-path cli/Cargo.toml --workspace --all-targets --locked -- -D warnings
+
+# The standalone verifier tests build offline with an independent lockfile.
+# Fetch its dependencies once on a new machine and after lockfile changes.
+(
+  set -eu
+  src=cli/crates/catalog/infrastructure/src/compile/scaffold/contract-verifier
+  verifier=$(mktemp -d)
+  trap 'rm -rf "$verifier"' EXIT
+  mkdir "$verifier/src"
+  cp "$src/Cargo.toml.in" "$verifier/Cargo.toml"
+  cp "$src/Cargo.lock.in" "$verifier/Cargo.lock"
+  cp "$src/main.rs.in" "$verifier/src/main.rs"
+  cargo fetch --locked --manifest-path "$verifier/Cargo.toml"
+)
 cargo test --manifest-path cli/Cargo.toml --workspace --locked
 cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- structures --stack-root . --check
 ```

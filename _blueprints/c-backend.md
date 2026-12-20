@@ -61,7 +61,7 @@ c-backend/
 ## 4. Contract Consumption & Boundaries
 
 - **Workspace mode (`mode = "workspace"`):** Consumes generated wire schemas, error-code registries, and contract fixtures from `../contracts/` (no direct `#include` into sibling workspace private sources).
-- **Polyrepo mode (`mode = "artifact"`, `S-69`):** Consumes pinned contract artefacts from `.contracts-cache/contract/` verified against `.hachi/contracts.toml` and `contracts.lock.json`, with zero canonicalized paths escaping the repository root.
+- **Polyrepo mode (`mode = "artifact"`, `S-69`):** Consumes pinned contract artefacts from `.contracts-cache/contract/` verified against `contracts.lock.json` and matched to `.hachi/contracts.toml` when present, with zero canonicalized paths escaping the repository root.
 - **Unconditional Layer & Library Firewalls:**
   - `{module}_presentation` links `{module}_application` and `shared_web_presentation` / `shared_json_presentation` ONLY (never `{module}_domain` or `{module}_infrastructure`).
   - `{module}_infrastructure` links `{module}_domain` and shared infrastructure owners ONLY (never `*_presentation`).
