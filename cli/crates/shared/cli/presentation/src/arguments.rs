@@ -223,6 +223,7 @@ pub enum BlocksAction {
         mode: Option<String>,
         #[arg(long)]
         installable_only: bool,
+        /// Filter by search capability tags declared in `entries[].features` (e.g. `wall-clock`, `http`, `uds`).
         #[arg(long = "feature")]
         features: Vec<String>,
         #[arg(long)]
@@ -261,6 +262,7 @@ pub enum BlocksAction {
         reference_source: String,
         #[arg(long)]
         reference_git_url: Option<String>,
+        /// Enable Cargo optional features declared in `[reference]` (reference mode only).
         #[arg(long = "feature")]
         features: Vec<String>,
         #[arg(long)]

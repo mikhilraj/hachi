@@ -1,6 +1,6 @@
 //! Purpose: Implements copied infrastructure clock adapters on top of locally copied
-//! StdWallClock and FixedWallClock primitives, reusing the workspace's existing
-//! shared_kernel_domain Clock trait and Timestamp(i64) without duplicating kernel types.
+//! StdWallClock and FixedSignedWallClock primitives, reusing the workspace's existing
+//! shared_kernel_domain Clock trait and Timestamp(i64) API without duplicating kernel types.
 //!
 //! Stakeholders:
 //! Created_on: 20th-Dec-2026
@@ -12,13 +12,13 @@
 //! Domain_expert: Sonny (Product Owner)
 //! Related_tickets: N/A
 
-use crate::adapters::provider::{FixedWallClock, StdWallClock};
+use crate::adapters::provider::{FixedSignedWallClock, StdWallClock};
 use shared_kernel_domain::{Clock, Timestamp};
 
 /*
 Purpose: Live system-clock adapter bridging locally copied StdWallClock directly into the
 workspace's existing shared_kernel_domain::Clock port and Timestamp(i64) value object
-with zero external package dependencies and zero duplicate kernel types.
+with zero external package dependencies and exact signed millisecond conversions.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -39,7 +39,7 @@ impl SystemClock {
     /*
     Purpose: Constructs a zero-sized live SystemClock kernel adapter delegating host wall
     clock observation to the locally copied StdWallClock primitive cleanly at the
-    infrastructure layer boundary.
+    infrastructure layer boundary without heap allocation or external dependencies.
 
     Returns:
     Self representing the constructed live SystemClock kernel adapter.
@@ -65,9 +65,10 @@ impl SystemClock {
 
 impl Clock for SystemClock {
     /*
-    Purpose: Reads the current host UTC wall-clock time via StdWallClock and saturates it
-    into the workspace's existing shared_kernel_domain::Timestamp(i64) without introducing
-    foreign domain types or panicking on pre-epoch host clocks.
+    Purpose: Reads the current host UTC wall-clock time via StdWallClock::now_unix_millis_signed
+    and constructs the workspace's shared_kernel_domain::Timestamp via its published
+    from_unix_millis constructor, preserving signed pre-epoch offsets and saturating only
+    if host time exceeds the signed 64-bit millisecond range.
 
     Returns:
     Timestamp representing the current UTC Unix epoch milliseconds in kernel vocabulary.
@@ -84,15 +85,15 @@ impl Clock for SystemClock {
     */
     #[inline]
     fn now(&self) -> Timestamp {
-        let millis = self.inner.now_unix_millis().unwrap_or(0);
-        Timestamp(i64::try_from(millis).unwrap_or(i64::MAX))
+        let millis = self.inner.now_unix_millis_signed().unwrap_or(i64::MAX);
+        Timestamp::from_unix_millis(millis)
     }
 }
 
 /*
-Purpose: Deterministic atomic test-clock adapter wrapping locally copied FixedWallClock
-and implementing the workspace's existing shared_kernel_domain::Clock trait so tests
-reuse the canonical kernel Timestamp(i64) across all crates.
+Purpose: Deterministic signed atomic test-clock adapter wrapping locally copied
+FixedSignedWallClock and implementing the workspace's existing shared_kernel_domain::Clock
+trait so tests preserve both pre-epoch and post-epoch kernel Timestamp values losslessly.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -106,17 +107,17 @@ Related_tickets: N/A
 */
 #[derive(Debug)]
 pub struct FixedClock {
-    inner: FixedWallClock,
+    inner: FixedSignedWallClock,
 }
 
 impl FixedClock {
     /*
     Purpose: Constructs a deterministic FixedClock kernel adapter anchored at the supplied
-    shared_kernel_domain::Timestamp value so test harnesses drive reproducible UTC time
-    without touching host operating-system clocks.
+    shared_kernel_domain::Timestamp value using its published as_unix_millis accessor so
+    test harnesses drive reproducible positive and negative UTC timestamps losslessly.
 
     Parameters:
-    - initial: Starting shared_kernel_domain::Timestamp clamped to non-negative milliseconds.
+    - initial: Starting shared_kernel_domain::Timestamp preserved verbatim as signed milliseconds.
 
     Returns:
     Self representing the initialized deterministic FixedClock kernel adapter.
@@ -133,17 +134,16 @@ impl FixedClock {
     */
     #[must_use]
     #[inline]
-    pub const fn new(initial: Timestamp) -> Self {
-        let millis = if initial.0 < 0 { 0 } else { initial.0 as u64 };
+    pub fn new(initial: Timestamp) -> Self {
         Self {
-            inner: FixedWallClock::new(millis),
+            inner: FixedSignedWallClock::new(initial.as_unix_millis()),
         }
     }
 
     /*
     Purpose: Advances this deterministic kernel clock monotonically by a millisecond offset
-    using saturating atomic arithmetic and returns the updated shared_kernel_domain::Timestamp
-    clamped safely within i64::MAX bounds.
+    using saturating signed atomic arithmetic and returns the updated shared_kernel_domain::Timestamp
+    built through Timestamp::from_unix_millis cleanly across epoch boundaries.
 
     Parameters:
     - delta_millis: Millisecond duration added monotonically to this clock.
@@ -163,16 +163,15 @@ impl FixedClock {
     */
     #[inline]
     pub fn advance_millis(&self, delta_millis: u64) -> Timestamp {
-        let next = self.inner.advance_millis(delta_millis);
-        Timestamp(i64::try_from(next).unwrap_or(i64::MAX))
+        Timestamp::from_unix_millis(self.inner.advance_millis(delta_millis))
     }
 }
 
 impl Clock for FixedClock {
     /*
-    Purpose: Reads the current simulated UTC millisecond timestamp from FixedWallClock and
-    returns it as the workspace's existing shared_kernel_domain::Timestamp(i64) without
-    invoking operating-system clock calls.
+    Purpose: Reads the current simulated signed UTC millisecond timestamp from the locally
+    copied FixedSignedWallClock primitive and constructs the workspace's canonical
+    shared_kernel_domain::Timestamp cleanly without invoking operating-system clock calls.
 
     Returns:
     Timestamp representing the current simulated UTC kernel timestamp.
@@ -189,8 +188,7 @@ impl Clock for FixedClock {
     */
     #[inline]
     fn now(&self) -> Timestamp {
-        let millis = self.inner.now_unix_millis();
-        Timestamp(i64::try_from(millis).unwrap_or(i64::MAX))
+        Timestamp::from_unix_millis(self.inner.now_unix_millis())
     }
 }
 
@@ -201,10 +199,11 @@ mod tests {
     #[test]
     fn copied_kernel_adapter_reuses_shared_kernel_timestamp() {
         let live: &dyn Clock = &SystemClock::new();
-        assert!(live.now().0 > 1_577_836_800_000);
+        assert!(live.now().as_unix_millis() > 1_577_836_800_000);
 
-        let fixed = FixedClock::new(Timestamp(20_000));
-        assert_eq!(fixed.advance_millis(500), Timestamp(20_500));
-        assert_eq!(fixed.now(), Timestamp(20_500));
+        let fixed = FixedClock::new(Timestamp::from_unix_millis(-1_000));
+        assert_eq!(fixed.now(), Timestamp::from_unix_millis(-1_000));
+        assert_eq!(fixed.advance_millis(1_500), Timestamp::from_unix_millis(500));
+        assert_eq!(fixed.now(), Timestamp::from_unix_millis(500));
     }
 }

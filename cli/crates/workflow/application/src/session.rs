@@ -98,7 +98,12 @@ impl Session {
         if let Some(answer) = answer {
             self.answer = Some(answer);
         }
-        let verified = self.live.checks(&self.spec).iter().all(|(_, _, ok)| *ok);
+        let blocks_searched = self.tools.contains("hachi_blocks_search");
+        let verified = self
+            .live
+            .checks(&self.spec, blocks_searched)
+            .iter()
+            .all(|(_, _, ok)| *ok);
         self.state = self
             .state
             .advance(event, self.live.active, self.answer.is_some(), verified);

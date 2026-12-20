@@ -7,6 +7,7 @@ use blocks_domain::model::{
     ReferenceSpec, UpdatePolicy,
 };
 use blocks_domain::plan::canonical_tree_manifest;
+use blocks_domain::semver::compare_versions;
 use shared_digest_infrastructure::sha256_hex;
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::Dir;
@@ -137,7 +138,7 @@ impl<'a> LeasedCatalogStore<'a> {
         };
         let mut entries = Vec::with_capacity(parsed.entries.len());
         for raw_entry in parsed.entries {
-            entries.push(raw_entry.into_domain(CatalogSourceKind::Stack)?);
+            entries.push(raw_entry.into_domain(CatalogSourceKind::Stack, None)?);
         }
         Ok((meta, entries))
     }
@@ -147,16 +148,39 @@ impl<'a> LeasedCatalogStore<'a> {
         dir: &Path,
         kind: CatalogSourceKind,
     ) -> Result<Vec<CatalogIndexEntry>> {
-        let index_path = dir.join("index.toml");
-        if index_path.is_file() {
-            let raw = fs::read_to_string(&index_path)
-                .map_err(|e| HachiError::io(index_path.display().to_string(), e))?;
+        let root_str = dir.display().to_string();
+        let opened = Dir::open(dir)?;
+        if let Some(raw) = read_dir_string_optional(&opened, "index.toml")? {
             let parsed: RawIndex = toml::from_str(&raw).map_err(|e| {
-                HachiError::InvalidManifest(format!("{}: {e}", index_path.display()))
+                HachiError::InvalidManifest(format!("{}/index.toml: {e}", dir.display()))
             })?;
+            if parsed.schema_version != 1 {
+                return Err(HachiError::InvalidManifest(format!(
+                    "{}/index.toml: unsupported schema_version {}",
+                    dir.display(),
+                    parsed.schema_version
+                )));
+            }
+            if !parsed.index_sha256.is_empty() {
+                let canonical = canonical_tree_manifest(
+                    parsed
+                        .entries
+                        .iter()
+                        .map(|e| (e.manifest_path.clone(), e.manifest_sha256.clone()))
+                        .collect(),
+                );
+                let computed = sha256_hex(canonical.as_bytes());
+                if computed != parsed.index_sha256 {
+                    return Err(HachiError::InvalidManifest(format!(
+                        "{}/index.toml index_sha256 mismatch: expected {}, computed {computed}",
+                        dir.display(),
+                        parsed.index_sha256
+                    )));
+                }
+            }
             let mut entries = Vec::with_capacity(parsed.entries.len());
             for raw_entry in parsed.entries {
-                entries.push(raw_entry.into_domain(kind)?);
+                entries.push(raw_entry.into_domain(kind, Some(root_str.clone()))?);
             }
             return Ok(entries);
         }
@@ -173,22 +197,24 @@ impl<'a> LeasedCatalogStore<'a> {
         files.sort();
         let mut entries = Vec::with_capacity(files.len());
         for path in files {
-            let bytes =
-                fs::read(&path).map_err(|e| HachiError::io(path.display().to_string(), e))?;
+            let rel = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = read_dir_bytes_optional(&opened, &rel)?.ok_or_else(|| {
+                HachiError::InvalidManifest(format!("unable to read manifest '{}'", path.display()))
+            })?;
             let manifest_sha = sha256_hex(&bytes);
             let raw = String::from_utf8(bytes).map_err(|_| {
                 HachiError::InvalidManifest(format!("{}: non-UTF-8", path.display()))
             })?;
             let parsed: RawBlockManifest = toml::from_str(&raw)
                 .map_err(|e| HachiError::InvalidManifest(format!("{}: {e}", path.display())))?;
-            let manifest = parsed.into_domain(kind, &path)?;
-            let rel = path
-                .strip_prefix(dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let manifest = parsed.into_domain(kind, Some(root_str.clone()), &path)?;
             entries.push(CatalogIndexEntry {
                 source_kind: kind,
+                source_root: Some(root_str.clone()),
                 id: manifest.id,
                 version: manifest.version,
                 manifest_path: rel,
@@ -217,7 +243,7 @@ impl<'a> LeasedCatalogStore<'a> {
         Ok(entries)
     }
 
-    fn resolve_distribution_root(&self, block: &BlockManifest) -> Result<PathBuf> {
+    fn find_distribution_root(&self, block: &BlockManifest) -> Result<Option<PathBuf>> {
         let rev_key = if block.provenance.rev.is_empty() {
             block.provenance.tag.as_str()
         } else {
@@ -233,51 +259,91 @@ impl<'a> LeasedCatalogStore<'a> {
             format!("hachi-{}", block.capability),
         ];
         for cache_root in &self.distribution_cache_dirs {
+            match fs::symlink_metadata(cache_root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(HachiError::io(cache_root.display().to_string(), e)),
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(HachiError::PathEscape(format!(
+                        "symlink refused at catalog cache root '{}'",
+                        cache_root.display()
+                    )));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(HachiError::InvalidManifest(format!(
+                        "catalog cache root '{}' is not a directory",
+                        cache_root.display()
+                    )));
+                }
+                Ok(_) => {}
+            }
+            let opened = Dir::open(cache_root)?;
             for name in &candidates_names {
-                let candidate = cache_root.join(name);
-                if candidate.is_dir() {
-                    return Ok(candidate);
+                if let Some(_sub) = opened.open_dir(name)? {
+                    return Ok(Some(cache_root.join(name)));
                 }
             }
-            // Also allow cache_root itself to point directly at a prepared clean distribution tree.
             if let Some(first) = block.distribution_files.first()
-                && cache_root.join(&first.path).is_file()
+                && read_dir_bytes_optional(&opened, &first.path)?.is_some()
             {
-                return Ok(cache_root.clone());
+                return Ok(Some(cache_root.clone()));
             }
         }
-        Err(HachiError::InvalidManifest(format!(
-            "distribution bundle for '{}' (rev={}, sha256={}) not found in prepared local catalog cache; supply --cache-dir or HACHI_BLOCKS_CACHE_DIR",
-            block.id, rev_key, block.provenance.distribution_tree_sha256
-        )))
+        Ok(None)
+    }
+
+    fn resolve_distribution_root(&self, block: &BlockManifest) -> Result<PathBuf> {
+        let rev_key = if block.provenance.rev.is_empty() {
+            block.provenance.tag.as_str()
+        } else {
+            block.provenance.rev.as_str()
+        };
+        self.find_distribution_root(block)?.ok_or_else(|| {
+            HachiError::InvalidManifest(format!(
+                "distribution bundle for '{}' (rev={}, sha256={}) not found in prepared local catalog cache; supply --cache-dir or HACHI_BLOCKS_CACHE_DIR",
+                block.id, rev_key, block.provenance.distribution_tree_sha256
+            ))
+        })
+    }
+}
+
+fn entry_precedes(candidate: &CatalogIndexEntry, current: &CatalogIndexEntry) -> bool {
+    match candidate.source_kind.cmp(&current.source_kind) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            compare_versions(&candidate.version, &current.version) == std::cmp::Ordering::Greater
+        }
     }
 }
 
 impl CatalogStore for LeasedCatalogStore<'_> {
     fn load_index(&self) -> Result<CatalogSnapshot> {
         let (meta, stack_entries) = self.load_stack_index()?;
-        let mut by_key: BTreeMap<(CatalogSourceKind, String, String), CatalogIndexEntry> =
-            BTreeMap::new();
-        let mut seen_ids: BTreeMap<String, CatalogSourceKind> = BTreeMap::new();
+        let mut effective_by_id: BTreeMap<String, CatalogIndexEntry> = BTreeMap::new();
         let mut warnings: Vec<String> = Vec::new();
 
         let mut ingest = |entries: Vec<CatalogIndexEntry>| {
             for entry in entries {
-                if let Some(prev_kind) = seen_ids.get(&entry.id)
-                    && *prev_kind != entry.source_kind
-                {
+                if let Some(prev) = effective_by_id.get(&entry.id) {
+                    let candidate_wins = entry_precedes(&entry, prev);
+                    let winner = if candidate_wins { &entry } else { prev };
+                    let loser = if candidate_wins { prev } else { &entry };
                     warnings.push(format!(
-                        "ambiguous catalog block '{}': defined in both '{}' and '{}' (higher-precedence layer wins on install)",
+                        "ambiguous catalog block '{}': defined in both '{}@{}' and '{}@{}' (effective winner: '{}@{}')",
                         entry.id,
-                        prev_kind.as_str(),
-                        entry.source_kind.as_str()
+                        loser.source_kind.as_str(),
+                        loser.version,
+                        winner.source_kind.as_str(),
+                        winner.version,
+                        winner.source_kind.as_str(),
+                        winner.version
                     ));
+                    if candidate_wins {
+                        effective_by_id.insert(entry.id.clone(), entry);
+                    }
+                } else {
+                    effective_by_id.insert(entry.id.clone(), entry);
                 }
-                seen_ids.insert(entry.id.clone(), entry.source_kind);
-                by_key.insert(
-                    (entry.source_kind, entry.id.clone(), entry.version.clone()),
-                    entry,
-                );
             }
         };
 
@@ -293,7 +359,7 @@ impl CatalogStore for LeasedCatalogStore<'_> {
             ingest(self.load_fs_layer_index(local_dir, CatalogSourceKind::ProjectLocal)?);
         }
 
-        let entries: Vec<CatalogIndexEntry> = by_key.into_values().collect();
+        let entries: Vec<CatalogIndexEntry> = effective_by_id.into_values().collect();
         let combined_manifest = canonical_tree_manifest(
             entries
                 .iter()
@@ -336,63 +402,63 @@ impl CatalogStore for LeasedCatalogStore<'_> {
 
     fn load_manifest(&self, id: &str) -> Result<BlockManifest> {
         let index = self.load_index()?;
-        // Highest precedence source_kind wins deterministically.
         let entry = index
             .entries
             .into_iter()
-            .filter(|e| e.id == id)
-            .max_by_key(|e| (e.source_kind, e.version.clone()))
+            .find(|e| e.id == id)
             .ok_or_else(|| HachiError::InvalidArgument(format!("unknown catalog block '{id}'")))?;
 
         let safe_rel = sanitize_relative_path(&entry.manifest_path)?;
-        match entry.source_kind {
+        let rel_str = safe_rel.to_string_lossy().replace('\\', "/");
+        let (raw, display_path) = match entry.source_kind {
             CatalogSourceKind::Stack => {
-                let stack_rel =
-                    format!("catalog/{}", safe_rel.to_string_lossy().replace('\\', "/"));
+                let stack_rel = format!("catalog/{rel_str}");
                 let raw =
                     read_dir_string_optional(self.stack_dir, &stack_rel)?.ok_or_else(|| {
                         HachiError::InvalidManifest(format!("missing stack manifest '{stack_rel}'"))
                     })?;
-                let actual_sha = sha256_hex(raw.as_bytes());
-                if !entry.manifest_sha256.is_empty() && actual_sha != entry.manifest_sha256 {
-                    return Err(HachiError::InvalidManifest(format!(
-                        "manifest SHA-256 mismatch for '{id}': expected {}, got {actual_sha}",
-                        entry.manifest_sha256
-                    )));
-                }
-                let parsed: RawBlockManifest = toml::from_str(&raw)
-                    .map_err(|e| HachiError::InvalidManifest(format!("{stack_rel}: {e}")))?;
-                parsed.into_domain(CatalogSourceKind::Stack, Path::new(&stack_rel))
+                (raw, PathBuf::from(stack_rel))
             }
-            CatalogSourceKind::External => {
-                for extra in self.extra_catalog_dirs.iter().rev() {
-                    let full = extra.join(&safe_rel);
-                    if full.is_file() {
-                        let raw = fs::read_to_string(&full)
-                            .map_err(|e| HachiError::io(full.display().to_string(), e))?;
-                        let parsed: RawBlockManifest = toml::from_str(&raw).map_err(|e| {
-                            HachiError::InvalidManifest(format!("{}: {e}", full.display()))
-                        })?;
-                        return parsed.into_domain(CatalogSourceKind::External, &full);
-                    }
-                }
-                Err(HachiError::InvalidManifest(format!(
-                    "external manifest '{}' for '{id}' disappeared",
-                    entry.manifest_path
-                )))
-            }
-            CatalogSourceKind::ProjectLocal => {
-                let base = self.project_catalog_dir.as_ref().ok_or_else(|| {
-                    HachiError::InvalidManifest("missing project catalog directory".into())
+            CatalogSourceKind::External | CatalogSourceKind::ProjectLocal => {
+                let root_str = entry.source_root.as_deref().ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "missing source_root for '{}' entry '{id}'",
+                        entry.source_kind.as_str()
+                    ))
                 })?;
-                let full = base.join(&safe_rel);
-                let raw = fs::read_to_string(&full)
-                    .map_err(|e| HachiError::io(full.display().to_string(), e))?;
-                let parsed: RawBlockManifest = toml::from_str(&raw)
-                    .map_err(|e| HachiError::InvalidManifest(format!("{}: {e}", full.display())))?;
-                parsed.into_domain(CatalogSourceKind::ProjectLocal, &full)
+                let root_path = PathBuf::from(root_str);
+                let dir = Dir::open(&root_path)?;
+                let raw = read_dir_string_optional(&dir, &rel_str)?.ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "missing manifest '{rel_str}' under '{root_str}'"
+                    ))
+                })?;
+                (raw, root_path.join(&safe_rel))
             }
+        };
+
+        let actual_sha = sha256_hex(raw.as_bytes());
+        if !entry.manifest_sha256.is_empty() && actual_sha != entry.manifest_sha256 {
+            return Err(HachiError::InvalidManifest(format!(
+                "manifest SHA-256 mismatch for '{id}' ({}): expected {}, got {actual_sha}",
+                entry.source_kind.as_str(),
+                entry.manifest_sha256
+            )));
         }
+        let parsed: RawBlockManifest = toml::from_str(&raw)
+            .map_err(|e| HachiError::InvalidManifest(format!("{}: {e}", display_path.display())))?;
+        let manifest = parsed.into_domain(entry.source_kind, entry.source_root, &display_path)?;
+        if manifest.id != entry.id || manifest.version != entry.version {
+            return Err(HachiError::InvalidManifest(format!(
+                "manifest identity mismatch for '{}': index says '{}@{}', file declares '{}@{}'",
+                display_path.display(),
+                entry.id,
+                entry.version,
+                manifest.id,
+                manifest.version
+            )));
+        }
+        Ok(manifest)
     }
 
     fn read_template_file(&self, block: &BlockManifest, rel_path: &str) -> Result<Vec<u8>> {
@@ -407,26 +473,26 @@ impl CatalogStore for LeasedCatalogStore<'_> {
                         "missing template file '{rel_str}' in held stack lease"
                     ))
                 }),
-            CatalogSourceKind::External => {
-                for extra in self.extra_catalog_dirs.iter().rev() {
-                    let full = extra.join(&combined);
-                    if full.is_file() {
-                        return fs::read(&full)
-                            .map_err(|e| HachiError::io(full.display().to_string(), e));
-                    }
-                }
-                Err(HachiError::InvalidManifest(format!(
-                    "missing external template '{rel_str}'"
-                )))
-            }
-            CatalogSourceKind::ProjectLocal => {
-                let base = self.project_catalog_dir.as_ref().ok_or_else(|| {
-                    HachiError::InvalidManifest("missing project catalog dir".into())
+            CatalogSourceKind::External | CatalogSourceKind::ProjectLocal => {
+                let root_str = block.provenance.source_root.as_deref().ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "missing source_root for '{}' block '{}'",
+                        block.provenance.source_kind.as_str(),
+                        block.id
+                    ))
                 })?;
-                let full = base.join(&combined);
-                fs::read(&full).map_err(|e| HachiError::io(full.display().to_string(), e))
+                let dir = Dir::open(Path::new(root_str))?;
+                read_dir_bytes_optional(&dir, &rel_str)?.ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "missing template '{rel_str}' in '{root_str}'"
+                    ))
+                })
             }
         }
+    }
+
+    fn has_distribution_bundle(&self, block: &BlockManifest) -> Result<bool> {
+        Ok(self.find_distribution_root(block)?.is_some())
     }
 
     fn read_distribution_file(&self, block: &BlockManifest, rel_path: &str) -> Result<Vec<u8>> {
@@ -532,7 +598,11 @@ fn default_avail() -> String {
 }
 
 impl RawIndexEntry {
-    fn into_domain(self, source_kind: CatalogSourceKind) -> Result<CatalogIndexEntry> {
+    fn into_domain(
+        self,
+        source_kind: CatalogSourceKind,
+        source_root: Option<String>,
+    ) -> Result<CatalogIndexEntry> {
         let role = BlockRole::parse(&self.role).ok_or_else(|| {
             HachiError::InvalidManifest(format!("invalid role '{}' for '{}'", self.role, self.id))
         })?;
@@ -542,24 +612,29 @@ impl RawIndexEntry {
                 self.availability, self.id
             ))
         })?;
-        let default_mode = InstallMode::parse(&self.default_mode).ok_or_else(|| {
-            HachiError::InvalidManifest(format!(
-                "invalid default_mode '{}' for '{}'",
-                self.default_mode, self.id
-            ))
-        })?;
-        let mut supported_modes = Vec::with_capacity(self.supported_modes.len());
-        for raw_mode in self.supported_modes {
-            let mode = InstallMode::parse(&raw_mode).ok_or_else(|| {
+        let default_mode = InstallMode::parse(&self.default_mode)
+            .filter(|m| *m != InstallMode::Create)
+            .ok_or_else(|| {
                 HachiError::InvalidManifest(format!(
-                    "invalid supported mode '{}' for '{}'",
-                    raw_mode, self.id
+                    "invalid default_mode '{}' for '{}' (expected 'reference' or 'copy')",
+                    self.default_mode, self.id
                 ))
             })?;
+        let mut supported_modes = Vec::with_capacity(self.supported_modes.len());
+        for raw_mode in self.supported_modes {
+            let mode = InstallMode::parse(&raw_mode)
+                .filter(|m| *m != InstallMode::Create)
+                .ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "invalid supported mode '{}' for '{}' (expected 'reference' or 'copy')",
+                        raw_mode, self.id
+                    ))
+                })?;
             supported_modes.push(mode);
         }
         Ok(CatalogIndexEntry {
             source_kind,
+            source_root,
             id: self.id,
             version: self.version,
             manifest_path: self.manifest_path,
@@ -708,7 +783,12 @@ struct RawFileDigest {
 }
 
 impl RawBlockManifest {
-    fn into_domain(self, layer_kind: CatalogSourceKind, path: &Path) -> Result<BlockManifest> {
+    fn into_domain(
+        self,
+        layer_kind: CatalogSourceKind,
+        source_root: Option<String>,
+        path: &Path,
+    ) -> Result<BlockManifest> {
         if self.schema_version != 1 {
             return Err(HachiError::InvalidManifest(format!(
                 "{}: unsupported schema_version {}",
@@ -726,21 +806,25 @@ impl RawBlockManifest {
                 self.availability
             ))
         })?;
-        let default_mode = InstallMode::parse(&self.default_mode).ok_or_else(|| {
-            HachiError::InvalidManifest(format!(
-                "{}: invalid default_mode '{}'",
-                path.display(),
-                self.default_mode
-            ))
-        })?;
-        let mut supported_modes = Vec::with_capacity(self.supported_modes.len());
-        for raw in self.supported_modes {
-            let mode = InstallMode::parse(&raw).ok_or_else(|| {
+        let default_mode = InstallMode::parse(&self.default_mode)
+            .filter(|m| *m != InstallMode::Create)
+            .ok_or_else(|| {
                 HachiError::InvalidManifest(format!(
-                    "{}: invalid supported_mode '{raw}'",
-                    path.display()
+                    "{}: invalid default_mode '{}' (expected 'reference' or 'copy')",
+                    path.display(),
+                    self.default_mode
                 ))
             })?;
+        let mut supported_modes = Vec::with_capacity(self.supported_modes.len());
+        for raw in self.supported_modes {
+            let mode = InstallMode::parse(&raw)
+                .filter(|m| *m != InstallMode::Create)
+                .ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "{}: invalid supported_mode '{raw}' (expected 'reference' or 'copy')",
+                        path.display()
+                    ))
+                })?;
             supported_modes.push(mode);
         }
         let update_policy =
@@ -816,6 +900,7 @@ impl RawBlockManifest {
             target_slots: self.target_slots,
             provenance: BlockProvenance {
                 source_kind: layer_kind,
+                source_root,
                 repo: self.provenance.repo,
                 subdir: self.provenance.subdir,
                 tag: self.provenance.tag,

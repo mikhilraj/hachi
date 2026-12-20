@@ -53,6 +53,7 @@ pub struct Evidence {
     pub snapshot: String,
     pub fingerprint: String,
     pub file_digest: Option<[u8; 32]>,
+    pub blocks_digest: Option<[u8; 32]>,
     pub active: bool,
     pub scope_ok: bool,
     pub diff_summary: Option<String>,
@@ -66,6 +67,10 @@ pub struct Evidence {
     pub comments: usize,
     pub checks: usize,
     pub bindings_ok: bool,
+    pub blocks_lock_present: bool,
+    pub blocks_verify_failed: bool,
+    pub blocks_installed: usize,
+    pub blocks_local_owners: usize,
 }
 
 impl Evidence {
@@ -73,8 +78,13 @@ impl Evidence {
         self.snapshot != other.snapshot
             || self.fingerprint != other.fingerprint
             || self.file_digest != other.file_digest
+            || self.blocks_digest != other.blocks_digest
     }
-    pub fn checks(&self, spec: &Spec) -> [(&'static str, &'static str, bool); 2] {
+    pub fn checks(
+        &self,
+        spec: &Spec,
+        blocks_searched: bool,
+    ) -> [(&'static str, &'static str, bool); 2] {
         let scope = match spec.scope {
             Scope::Module => "Module declared on active target",
             Scope::Artifact => "Nonempty file passes path review",
@@ -97,8 +107,13 @@ impl Evidence {
             ),
             Workflow::Review => ("Product contract index passes review", self.contracts_ok),
             Workflow::Blocks => (
-                "Active target scope ready for local-owner check, catalog search, preview install, transactional apply, and verification",
-                self.modules_ok && (self.targets > 0 || self.layouts > 0),
+                "Building-block discovery or local ownership recorded and lockfile, digests, Cargo wiring, and dependency-owners.toml verify cleanly",
+                self.modules_ok
+                    && (self.targets > 0 || self.layouts > 0)
+                    && !self.blocks_verify_failed
+                    && (self.blocks_installed > 0
+                        || self.blocks_local_owners > 0
+                        || blocks_searched),
             ),
         };
         [

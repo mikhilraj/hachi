@@ -144,7 +144,9 @@ fn git_track_all(root: &Path) {
 }
 
 /// Builds a self-contained, offline clean git repository for `hachi-clock` inside `dir`
-/// (zero network, zero sibling checkout) and returns `(repo_dir, git_rev, dist_files, dist_tree_sha256)`.
+/// (zero network, zero sibling checkout, compliant rust-runtime doc comments, canonical
+/// `clock-domain`/`clock-infrastructure` member names, and lossless signed pre-epoch millis)
+/// and returns `(repo_dir, git_rev, dist_files, dist_tree_sha256)`.
 fn create_self_contained_clock_distribution(
     dir: &Path,
     version: &str,
@@ -160,60 +162,684 @@ fn create_self_contained_clock_distribution(
         (
             "runtime/Cargo.toml",
             format!(
-                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/clock/domain\", \"crates/clock/infrastructure\"]\n\n[workspace.package]\nversion = \"{version}\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n\n[workspace.dependencies]\nhachi-clock-domain = {{ version = \"{version}\", path = \"crates/clock/domain\" }}\nhachi-clock-infrastructure = {{ version = \"{version}\", path = \"crates/clock/infrastructure\" }}\n\n[package]\nname = \"hachi-clock\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\n\n[lib]\nname = \"hachi_clock\"\npath = \"src/lib.rs\"\n\n[dependencies]\nhachi-clock-domain.workspace = true\nhachi-clock-infrastructure.workspace = true\n"
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/clock/domain\", \"crates/clock/infrastructure\"]\n\n[workspace.package]\nversion = \"{version}\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n\n[workspace.dependencies]\nclock-domain = {{ version = \"{version}\", path = \"crates/clock/domain\" }}\nclock-infrastructure = {{ version = \"{version}\", path = \"crates/clock/infrastructure\" }}\n\n[package]\nname = \"hachi-clock\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\n\n[lib]\nname = \"hachi_clock\"\npath = \"src/lib.rs\"\n\n[dependencies]\nclock-domain.workspace = true\nclock-infrastructure.workspace = true\n"
             ),
         ),
         (
             "runtime/src/lib.rs",
-            "pub use hachi_clock_domain::{ClockError, ClockPort, Timestamp};\npub use hachi_clock_infrastructure::{FixedClock, FixedWallClock, StdClockError, StdWallClock, SystemClock};\n".into(),
+            "pub use clock_domain::{ClockError, ClockPort, Timestamp};\npub use clock_infrastructure::{FixedClock, FixedSignedWallClock, FixedWallClock, StdClockError, StdWallClock, SystemClock};\n".into(),
         ),
         (
             "runtime/crates/clock/domain/Cargo.toml",
-            "[package]\nname = \"hachi-clock-domain\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\n\n[lib]\nname = \"hachi_clock_domain\"\n".into(),
+            "[package]\nname = \"clock-domain\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\n\n[lib]\nname = \"clock_domain\"\n".into(),
         ),
         (
             "runtime/crates/clock/domain/src/lib.rs",
-            "pub mod errors;\npub mod interfaces;\npub mod models;\n\npub use errors::ClockError;\npub use interfaces::ClockPort;\npub use models::Timestamp;\n".into(),
+            r#"/*
+Purpose: Declares the domain clock errors submodule containing the pure ClockError enum
+without leaking operating-system or third-party provider failure types into domain and
+application crates across any workspace consuming this clock port.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod errors;
+
+/*
+Purpose: Declares the domain clock interfaces submodule containing the inward Hexagonal
+ClockPort trait implemented by concrete infrastructure providers and deterministic test
+doubles while keeping business logic decoupled from host system clocks.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod interfaces;
+
+/*
+Purpose: Declares the domain clock models submodule containing the immutable UTC Timestamp
+value object and saturating millisecond arithmetic helpers shared cleanly across pure
+domain entities and portable runtime state transitions.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod models;
+
+pub use errors::ClockError;
+pub use interfaces::ClockPort;
+pub use models::Timestamp;
+"#
+            .into(),
         ),
         (
             "runtime/crates/clock/domain/src/errors/mod.rs",
-            "pub mod clock_error;\npub use clock_error::ClockError;\n".into(),
+            r#"/*
+Purpose: Declares the clock_error submodule holding the pure domain ClockError enum and
+its standard Display and Error trait implementations so domain and application callers
+handle clock observation failures explicitly and portably.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod clock_error;
+
+pub use clock_error::ClockError;
+"#
+            .into(),
         ),
         (
             "runtime/crates/clock/domain/src/errors/clock_error.rs",
-            "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum ClockError {\n    BeforeUnixEpoch,\n    TimestampOverflow,\n}\n".into(),
+            r#"/*
+Purpose: Represents domain-level wall-clock failure states returned when the host operating
+system clock reports a timestamp before Unix epoch or outside the representable 64-bit
+millisecond range during portable runtime execution.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClockError {
+    BeforeUnixEpoch,
+    TimestampOverflow,
+}
+"#
+            .into(),
         ),
         (
             "runtime/crates/clock/domain/src/interfaces/mod.rs",
-            "pub mod clock_port;\npub use clock_port::ClockPort;\n".into(),
+            r#"/*
+Purpose: Declares the clock_port submodule exporting the inward Hexagonal ClockPort trait
+implemented by live operating-system clock adapters and deterministic test doubles inside
+the infrastructure layer without coupling callers to std::time.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod clock_port;
+
+pub use clock_port::ClockPort;
+"#
+            .into(),
         ),
         (
             "runtime/crates/clock/domain/src/interfaces/clock_port.rs",
-            "use crate::errors::ClockError;\nuse crate::models::Timestamp;\n\npub trait ClockPort: Send + Sync {\n    fn now(&self) -> Result<Timestamp, ClockError>;\n}\n".into(),
+            r#"use crate::errors::ClockError;
+use crate::models::Timestamp;
+
+/*
+Purpose: Defines the portable hexagonal domain port for reading the current UTC millisecond
+timestamp from any deterministic test clock or host system wall clock without leaking runtime
+infrastructure details into domain and application layers.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub trait ClockPort: Send + Sync {
+    /*
+    Purpose: Observes the current UTC wall-clock instant through this Hexagonal domain port
+    so business rules and application workflows read consistent millisecond timestamps
+    without coupling directly to operating-system time APIs.
+
+    Returns:
+    Result<Timestamp, ClockError> containing the current UTC wall-clock timestamp.
+
+    Errors:
+    Returns ClockError::BeforeUnixEpoch or ClockError::TimestampOverflow when the host clock is out of range.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn now(&self) -> Result<Timestamp, ClockError>;
+}
+"#
+            .into(),
         ),
         (
             "runtime/crates/clock/domain/src/models/mod.rs",
-            "pub mod timestamp;\npub use timestamp::Timestamp;\n".into(),
+            r#"/*
+Purpose: Declares the timestamp submodule holding the immutable UTC Timestamp value object
+and saturating millisecond arithmetic helpers shared cleanly across pure domain entities
+and portable runtime workflows with zero external dependencies.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod timestamp;
+
+pub use timestamp::Timestamp;
+"#
+            .into(),
         ),
         (
             "runtime/crates/clock/domain/src/models/timestamp.rs",
-            "#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]\npub struct Timestamp(u64);\n\nimpl Timestamp {\n    #[inline]\n    pub const fn from_unix_millis(millis: u64) -> Self { Self(millis) }\n    #[inline]\n    pub const fn as_unix_millis(self) -> u64 { self.0 }\n}\n".into(),
+            r#"/*
+Purpose: Immutable UTC millisecond timestamp value object encapsulating unsigned milliseconds
+since Unix epoch with saturating arithmetic and zero external dependencies for portable
+domain models and application workflows.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Timestamp(u64);
+
+impl Timestamp {
+    /*
+    Purpose: Constructs a UTC millisecond Timestamp value object directly from an unsigned
+    64-bit count of milliseconds elapsed since the Unix epoch without allocation or runtime
+    overhead in portable domain code.
+
+    Parameters:
+    - millis: Unsigned 64-bit count of milliseconds elapsed since Unix epoch.
+
+    Returns:
+    Self representing the constructed immutable UTC millisecond Timestamp value object.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub const fn from_unix_millis(millis: u64) -> Self {
+        Self(millis)
+    }
+
+    /*
+    Purpose: Returns the raw unsigned 64-bit count of milliseconds elapsed since Unix epoch
+    stored inside this Timestamp value object for serialization, ordering, and wire-protocol
+    conversions across layers.
+
+    Returns:
+    u64 holding the raw UTC Unix epoch millisecond count stored in this timestamp.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub const fn as_unix_millis(self) -> u64 {
+        self.0
+    }
+}
+"#
+            .into(),
         ),
         (
             "runtime/crates/clock/infrastructure/Cargo.toml",
-            "[package]\nname = \"hachi-clock-infrastructure\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\n\n[lib]\nname = \"hachi_clock_infrastructure\"\n\n[dependencies]\nhachi-clock-domain.workspace = true\n".into(),
+            "[package]\nname = \"clock-infrastructure\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\n\n[lib]\nname = \"clock_infrastructure\"\n\n[dependencies]\nclock-domain.workspace = true\n".into(),
         ),
         (
             "runtime/crates/clock/infrastructure/src/lib.rs",
-            "pub mod adapters;\npub use adapters::{FixedClock, FixedWallClock, StdClockError, StdWallClock, SystemClock};\n".into(),
+            "pub mod adapters;\npub use adapters::{FixedClock, FixedSignedWallClock, FixedWallClock, StdClockError, StdWallClock, SystemClock};\n".into(),
         ),
         (
             "runtime/crates/clock/infrastructure/src/adapters/mod.rs",
-            "pub mod provider;\npub use provider::{FixedWallClock, StdClockError, StdWallClock};\nuse hachi_clock_domain::{ClockError, ClockPort, Timestamp};\n\n#[derive(Clone, Copy, Debug, Default)]\npub struct SystemClock { inner: StdWallClock }\nimpl SystemClock { #[inline] pub const fn new() -> Self { Self { inner: StdWallClock::new() } } }\nimpl ClockPort for SystemClock {\n    #[inline]\n    fn now(&self) -> Result<Timestamp, ClockError> {\n        self.inner.now_unix_millis().map(Timestamp::from_unix_millis).map_err(|e| match e {\n            StdClockError::BeforeUnixEpoch => ClockError::BeforeUnixEpoch,\n            StdClockError::TimestampOverflow => ClockError::TimestampOverflow,\n        })\n    }\n}\n\n#[derive(Debug)]\npub struct FixedClock { inner: FixedWallClock }\nimpl FixedClock {\n    #[inline] pub const fn new(initial: Timestamp) -> Self { Self { inner: FixedWallClock::new(initial.as_unix_millis()) } }\n    #[inline] pub fn advance_millis(&self, delta: u64) -> Timestamp { Timestamp::from_unix_millis(self.inner.advance_millis(delta)) }\n}\nimpl ClockPort for FixedClock {\n    #[inline] fn now(&self) -> Result<Timestamp, ClockError> { Ok(Timestamp::from_unix_millis(self.inner.now_unix_millis())) }\n}\n".into(),
+            "pub mod provider;\npub use provider::{FixedSignedWallClock, FixedWallClock, StdClockError, StdWallClock};\nuse clock_domain::{ClockError, ClockPort, Timestamp};\n\n#[derive(Clone, Copy, Debug, Default)]\npub struct SystemClock { inner: StdWallClock }\nimpl SystemClock { #[inline] pub const fn new() -> Self { Self { inner: StdWallClock::new() } } }\nimpl ClockPort for SystemClock {\n    #[inline]\n    fn now(&self) -> Result<Timestamp, ClockError> {\n        self.inner.now_unix_millis().map(Timestamp::from_unix_millis).map_err(|e| match e {\n            StdClockError::BeforeUnixEpoch => ClockError::BeforeUnixEpoch,\n            StdClockError::TimestampOverflow => ClockError::TimestampOverflow,\n        })\n    }\n}\n\n#[derive(Debug)]\npub struct FixedClock { inner: FixedWallClock }\nimpl FixedClock {\n    #[inline] pub const fn new(initial: Timestamp) -> Self { Self { inner: FixedWallClock::new(initial.as_unix_millis()) } }\n    #[inline] pub fn advance_millis(&self, delta: u64) -> Timestamp { Timestamp::from_unix_millis(self.inner.advance_millis(delta)) }\n}\nimpl ClockPort for FixedClock {\n    #[inline] fn now(&self) -> Result<Timestamp, ClockError> { Ok(Timestamp::from_unix_millis(self.inner.now_unix_millis())) }\n}\n".into(),
         ),
         (
             "runtime/crates/clock/infrastructure/src/adapters/provider.rs",
-            "use std::sync::atomic::{AtomicU64, Ordering};\nuse std::time::{SystemTime, UNIX_EPOCH};\n\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum StdClockError { BeforeUnixEpoch, TimestampOverflow }\n\n#[derive(Clone, Copy, Debug, Default)]\npub struct StdWallClock;\nimpl StdWallClock {\n    #[inline] pub const fn new() -> Self { Self }\n    #[inline] pub fn now_unix_millis(&self) -> Result<u64, StdClockError> {\n        let d = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| StdClockError::BeforeUnixEpoch)?;\n        u64::try_from(d.as_millis()).map_err(|_| StdClockError::TimestampOverflow)\n    }\n}\n\n#[derive(Debug)]\npub struct FixedWallClock { millis: AtomicU64 }\nimpl FixedWallClock {\n    #[inline] pub const fn new(initial: u64) -> Self { Self { millis: AtomicU64::new(initial) } }\n    #[inline] pub fn now_unix_millis(&self) -> u64 { self.millis.load(Ordering::Relaxed) }\n    #[inline] pub fn advance_millis(&self, delta: u64) -> u64 {\n        self.millis.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(c.saturating_add(delta))).unwrap_or(0).saturating_add(delta)\n    }\n}\n".into(),
+            r#"use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/*
+Purpose: Enumerates low-level host wall-clock failure modes reported by the zero-dependency
+standard-library clock provider when converting host `SystemTime` values into UTC millisecond
+integers across operating systems.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StdClockError {
+    BeforeUnixEpoch,
+    TimestampOverflow,
+}
+
+/*
+Purpose: Zero-sized standard-library wall-clock provider that converts `SystemTime::now()` into
+unsigned UTC milliseconds or lossless floor-rounded signed Unix milliseconds without requiring
+external runtime crates or global mutable state.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdWallClock;
+
+impl StdWallClock {
+    /*
+    Purpose: Creates a zero-sized standard-library wall-clock provider handle suitable for
+    const initialization inside infrastructure facades and dependency injection composition roots
+    across backend, SDK, and runtime targets.
+
+    Returns:
+    Self representing the zero-sized standard-library wall-clock provider handle.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /*
+    Purpose: Reads the host wall clock and converts it into unsigned milliseconds since Unix
+    epoch, returning `BeforeUnixEpoch` for pre-1970 system clocks and `TimestampOverflow` when
+    milliseconds exceed 64-bit unsigned capacity.
+
+    Returns:
+    Result<u64, StdClockError> holding unsigned UTC milliseconds since Unix epoch.
+
+    Errors:
+    Returns StdClockError::BeforeUnixEpoch or StdClockError::TimestampOverflow when out of range.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub fn now_unix_millis(&self) -> Result<u64, StdClockError> {
+        let d = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| StdClockError::BeforeUnixEpoch)?;
+        u64::try_from(d.as_millis()).map_err(|_| StdClockError::TimestampOverflow)
+    }
+
+    /*
+    Purpose: Converts an arbitrary `SystemTime` value into signed UTC milliseconds since Unix
+    epoch using exact floor rounding toward negative infinity for fractional pre-epoch instants
+    so pre-1970 timestamps remain lossless.
+
+    Parameters:
+    - now: Arbitrary host SystemTime instant to convert into signed Unix milliseconds.
+
+    Returns:
+    Result<i64, StdClockError> holding floor-rounded signed UTC milliseconds since Unix epoch.
+
+    Errors:
+    Returns StdClockError::TimestampOverflow when the instant exceeds signed 64-bit range.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub fn system_time_to_unix_millis_signed(now: SystemTime) -> Result<i64, StdClockError> {
+        match now.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => i64::try_from(elapsed.as_millis()).map_err(|_| StdClockError::TimestampOverflow),
+            Err(err) => {
+                let before = err.duration();
+                let whole_ms = before.as_millis();
+                let floored_abs = if before.subsec_nanos() % 1_000_000 != 0 {
+                    whole_ms.checked_add(1).ok_or(StdClockError::TimestampOverflow)?
+                } else {
+                    whole_ms
+                };
+                if floored_abs == 0 {
+                    return Ok(0);
+                }
+                if floored_abs == (i64::MAX as u128) + 1 {
+                    return Ok(i64::MIN);
+                }
+                let positive = i64::try_from(floored_abs).map_err(|_| StdClockError::TimestampOverflow)?;
+                Ok(-positive)
+            }
+        }
+    }
+
+    /*
+    Purpose: Reads the host wall clock as signed UTC milliseconds since Unix epoch, preserving
+    negative pre-epoch timestamps via floor rounding toward negative infinity for signed
+    shared-kernel domain timestamp consumers.
+
+    Returns:
+    Result<i64, StdClockError> holding signed UTC milliseconds since Unix epoch.
+
+    Errors:
+    Returns StdClockError::TimestampOverflow when the host clock exceeds signed 64-bit range.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub fn now_unix_millis_signed(&self) -> Result<i64, StdClockError> {
+        Self::system_time_to_unix_millis_signed(SystemTime::now())
+    }
+}
+
+/*
+Purpose: Thread-safe atomic unsigned millisecond wall-clock primitive providing deterministic
+clock reads and saturating advancement for unit and integration tests without sleeping or
+relying on ambient operating-system time.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Debug)]
+pub struct FixedWallClock {
+    millis: AtomicU64,
+}
+
+impl FixedWallClock {
+    /*
+    Purpose: Initializes a deterministic unsigned millisecond test clock seeded at the caller's
+    starting Unix millisecond value using an atomic 64-bit counter safe for concurrent test reads
+    and deterministic progression without host clock dependency.
+
+    Parameters:
+    - initial: Starting unsigned Unix epoch millisecond timestamp for simulation.
+
+    Returns:
+    Self representing the initialized deterministic unsigned FixedWallClock primitive.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub const fn new(initial: u64) -> Self {
+        Self {
+            millis: AtomicU64::new(initial),
+        }
+    }
+
+    /*
+    Purpose: Reads the current deterministic unsigned millisecond value stored in the atomic
+    test clock counter without mutating internal state or synchronizing with the host
+    operating system wall clock during unit test execution.
+
+    Returns:
+    u64 holding the current deterministic unsigned Unix millisecond timestamp.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub fn now_unix_millis(&self) -> u64 {
+        self.millis.load(Ordering::Relaxed)
+    }
+
+    /*
+    Purpose: Atomically advances the deterministic unsigned millisecond counter by the supplied
+    unsigned millisecond delta with saturation at `u64::MAX` and returns the newly updated
+    unsigned timestamp value to the caller without wrapping.
+
+    Parameters:
+    - delta: Unsigned millisecond duration added monotonically to this simulated clock.
+
+    Returns:
+    u64 holding the newly updated deterministic unsigned Unix millisecond timestamp.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub fn advance_millis(&self, delta: u64) -> u64 {
+        self.millis
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_add(delta))
+            })
+            .unwrap_or(0)
+            .saturating_add(delta)
+    }
+}
+
+/*
+Purpose: Thread-safe atomic signed millisecond wall-clock primitive providing deterministic
+clock reads, negative pre-epoch timestamp preservation, and saturating advancement for
+shared-kernel domain consumers using signed `i64` Unix timestamps.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+#[derive(Debug)]
+pub struct FixedSignedWallClock {
+    millis: AtomicI64,
+}
+
+impl FixedSignedWallClock {
+    /*
+    Purpose: Initializes a deterministic signed millisecond test clock seeded at any signed
+    64-bit Unix millisecond value including negative pre-1970 timestamps for lossless kernel
+    testing across backend targets without host wall-clock dependency.
+
+    Parameters:
+    - initial: Starting signed Unix epoch millisecond timestamp including negative pre-epoch values.
+
+    Returns:
+    Self representing the initialized deterministic signed FixedSignedWallClock primitive.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub const fn new(initial: i64) -> Self {
+        Self {
+            millis: AtomicI64::new(initial),
+        }
+    }
+
+    /*
+    Purpose: Reads the current deterministic signed millisecond value stored in the atomic
+    counter without clamping pre-epoch negative timestamps or consulting the host operating
+    system wall clock during concurrent test execution.
+
+    Returns:
+    i64 holding the current deterministic signed Unix millisecond timestamp.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub fn now_unix_millis(&self) -> i64 {
+        self.millis.load(Ordering::Relaxed)
+    }
+
+    /*
+    Purpose: Atomically advances the deterministic signed millisecond counter monotonically by
+    an unsigned millisecond duration using saturating signed arithmetic at `i64::MAX` and
+    returns the newly updated signed timestamp value cleanly across epoch boundaries.
+
+    Parameters:
+    - delta: Unsigned millisecond duration added monotonically to this simulated signed clock.
+
+    Returns:
+    i64 holding the newly updated deterministic signed Unix millisecond timestamp.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    #[inline]
+    pub fn advance_millis(&self, delta: u64) -> i64 {
+        let step = i64::try_from(delta).unwrap_or(i64::MAX);
+        self.millis
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                Some(c.saturating_add(step))
+            })
+            .unwrap_or(0)
+            .saturating_add(step)
+    }
+}
+"#
+            .into(),
         ),
     ];
 
@@ -434,9 +1060,17 @@ struct McpClient {
 
 impl McpClient {
     fn spawn() -> Self {
+        Self::spawn_with_args(&["mcp", "--offline"])
+    }
+
+    fn spawn_online() -> Self {
+        Self::spawn_with_args(&["mcp"])
+    }
+
+    fn spawn_with_args(args: &[&str]) -> Self {
         let mut child = Command::new(hachi_bin())
             .env("HACHI_LOCAL_PATH", stack_root())
-            .args(["mcp", "--offline"])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -460,6 +1094,17 @@ impl McpClient {
         }));
         assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
         client
+    }
+
+    fn list_tools(&mut self) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/list",
+            "params": {}
+        }))
     }
 
     fn send(&mut self, frame: Value) -> Value {
@@ -1123,7 +1768,8 @@ fn populated_rust_backend_reuses_shared_kernel_domain_without_duplicate_types() 
         let consumer = tmp.path().join(format!("backend-{mode}"));
         init_consumer_repo(&consumer, &["_cross_target", "rust-backend"]);
 
-        // Create real `contracts/crates/shared/kernel/domain` matching Hachi's canonical kernel Timestamp(i64) + Clock trait!
+        // Create real `contracts/crates/shared/kernel/domain` matching Hachi's canonical private-field
+        // `Timestamp(i64)` with non-const `from_unix_millis`/`as_unix_millis` + `Clock` trait!
         write_file(
             &consumer.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
             "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
@@ -1134,7 +1780,7 @@ fn populated_rust_backend_reuses_shared_kernel_domain_without_duplicate_types() 
         );
         write_file(
             &consumer.join("contracts/crates/shared/kernel/domain/src/clock.rs"),
-            "#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]\npub struct Timestamp(pub i64);\n\npub trait Clock: Send + Sync {\n    fn now(&self) -> Timestamp;\n}\n",
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]\npub struct Timestamp(i64);\n\nimpl Timestamp {\n    pub fn from_unix_millis(millis: i64) -> Self { Self(millis) }\n    pub fn as_unix_millis(&self) -> i64 { self.0 }\n}\n\npub trait Clock: Send + Sync {\n    fn now(&self) -> Timestamp;\n}\n",
         );
         write_file(
             &consumer.join("backend/Cargo.toml"),
@@ -1202,22 +1848,32 @@ loans-application = { path = "crates/loans/application" }
             "rust-backend slot must be `time`"
         );
 
-        // Prove Rust type identity across the seam: a test crate passes `shared_time_infrastructure::FixedClock`
-        // directly into `loans_application::stamp_loan(&dyn shared_kernel_domain::Clock)`!
+        // Prove Rust type identity across the seam by passing `shared_time_infrastructure::FixedClock`
+        // AND `SystemClock` directly into `loans_application::stamp_loan(&dyn shared_kernel_domain::Clock)`
+        // using private-field `Timestamp::from_unix_millis` / `as_unix_millis` including negative pre-epoch!
+        let loans_cargo = consumer.join("backend/crates/loans/application/Cargo.toml");
+        let orig_loans_cargo = fs::read_to_string(&loans_cargo).unwrap();
         write_file(
-            &consumer.join("backend/crates/shared/time/infrastructure/tests/type_identity.rs"),
-            r#"use shared_kernel_domain::{Clock, Timestamp};
+            &loans_cargo,
+            &format!(
+                "{orig_loans_cargo}\n[dev-dependencies]\nshared-time-infrastructure.workspace = true\n"
+            ),
+        );
+        write_file(
+            &consumer.join("backend/crates/loans/application/tests/type_identity.rs"),
+            r#"use loans_application::stamp_loan;
+use shared_kernel_domain::Timestamp;
 use shared_time_infrastructure::{FixedClock, SystemClock};
 
 #[test]
 fn backend_time_adapter_shares_exact_kernel_clock_and_timestamp_identity() {
-    let fixed = FixedClock::new(Timestamp(1_700_000_000_000));
-    let dyn_clock: &dyn Clock = &fixed;
-    assert_eq!(dyn_clock.now(), Timestamp(1_700_000_000_000));
-    assert_eq!(fixed.advance_millis(500), Timestamp(1_700_000_000_500));
+    let fixed = FixedClock::new(Timestamp::from_unix_millis(-1_000));
+    assert_eq!(stamp_loan(&fixed), Timestamp::from_unix_millis(-1_000));
+    assert_eq!(fixed.advance_millis(1_500), Timestamp::from_unix_millis(500));
+    assert_eq!(stamp_loan(&fixed), Timestamp::from_unix_millis(500));
 
-    let live: &dyn Clock = &SystemClock::new();
-    assert!(live.now().0 > 1_577_836_800_000);
+    let live = SystemClock::new();
+    assert!(stamp_loan(&live).as_unix_millis() > 1_577_836_800_000);
 }
 "#,
         );
@@ -1233,6 +1889,9 @@ fn backend_time_adapter_shares_exact_kernel_clock_and_timestamp_identity() {
             String::from_utf8_lossy(&cargo_out.stdout),
             String::from_utf8_lossy(&cargo_out.stderr)
         );
+        // Restore loans dev-dep before boundary checks (dev-deps stay clean for strict boundaries).
+        write_file(&loans_cargo, &orig_loans_cargo);
+        let _ = fs::remove_dir_all(consumer.join("backend/crates/loans/application/tests"));
 
         git_track_all(&consumer);
         let (ok_b, out_b, err_b) = run_hachi(&consumer, &["boundaries"]);
@@ -1673,73 +2332,44 @@ sha256 = "{port_sha}"
 }
 
 #[test]
-fn real_clean_export_pilot_end_to_end_when_staged() {
-    let staged = Path::new("/tmp/hachi-clock-clean-export");
-    if !staged.is_dir() {
-        // Portable CI skip when the local pilot staging dir is absent; self-contained tests above cover CI.
-        return;
-    }
-    let tmp = TempDir::new("real-clean-export");
-    let consumer = tmp.path().join("real-consumer");
-    init_consumer_repo(&consumer, &["rust-runtime"]);
+fn stack_catalog_index_and_rust_clock_manifest_integrity_is_verified() {
+    // Always-run CI check verifying the real bundled stack catalog (`catalog/index.toml` +
+    // `catalog/blocks/rust-clock.toml` + all 8 templates) with zero hardcoded `/tmp` skips.
+    let tmp = TempDir::new("stack-catalog-integrity");
+    let consumer = tmp.path().join("consumer");
+    init_consumer_repo(&consumer, &["rust-runtime", "rust-backend"]);
     write_file(
         &consumer.join("runtime/Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
 
-    // Install from the real stack catalog (`catalog/blocks/rust-clock.toml`) with `--reference-git-url file:///tmp/hachi-clock-clean-export`!
-    let (ok, out, err) = run_hachi(
+    let (ok_s, out_s, err_s) = run_hachi(
         &consumer,
         &[
             "blocks",
-            "install",
-            "rust-clock",
-            "--target",
-            "rust-runtime",
-            "--mode",
-            "reference",
-            "--reference-git-url",
-            "file:///tmp/hachi-clock-clean-export",
-            "--cache-dir",
-            "/tmp/hachi-clock-clean-export",
-            "--approve",
+            "search",
+            "clock",
+            "--installable-only",
             "--format",
             "json",
         ],
     );
-    assert!(ok, "real clean export install failed:\n{out}\n{err}");
+    assert!(ok_s, "stack catalog search failed:\n{out_s}\n{err_s}");
+    let search: Value = serde_json::from_str(&out_s).unwrap();
+    assert_eq!(search["matched"], 1);
+    assert_eq!(search["hits"][0]["id"], "rust-clock");
+    assert_eq!(search["hits"][0]["availability"], "installable");
 
-    let cargo_out = Command::new("cargo")
-        .current_dir(consumer.join("runtime"))
-        .args(["test", "--workspace"])
-        .output()
-        .expect("cargo test real clean export");
-    assert!(
-        cargo_out.status.success(),
-        "real clean export cargo test failed:\n{}\n{}",
-        String::from_utf8_lossy(&cargo_out.stdout),
-        String::from_utf8_lossy(&cargo_out.stderr)
-    );
-
-    git_track_all(&consumer);
-    let (ok_b, out_b, err_b) = run_hachi(&consumer, &["boundaries"]);
-    assert!(ok_b, "real clean export boundaries:\n{out_b}\n{err_b}");
-    let (ok_m, out_m, err_m) = run_hachi(&consumer, &["module-files"]);
-    assert!(ok_m, "real clean export module-files:\n{out_m}\n{err_m}");
-    let (ok_v, out_v, err_v) = run_hachi(
+    let (ok_sh, out_sh, err_sh) = run_hachi(
         &consumer,
-        &[
-            "blocks",
-            "verify",
-            "--cache-dir",
-            "/tmp/hachi-clock-clean-export",
-            "--format",
-            "json",
-        ],
+        &["blocks", "show", "rust-clock", "--format", "json"],
     );
-    assert!(ok_v, "real clean export verify:\n{out_v}\n{err_v}");
-    let rep: Value = serde_json::from_str(&out_v).unwrap();
-    assert_eq!(rep["ok"], true);
+    assert!(ok_sh, "stack catalog show failed:\n{out_sh}\n{err_sh}");
+    let show: Value = serde_json::from_str(&out_sh).unwrap();
+    assert_eq!(show["id"], "rust-clock");
+    assert_eq!(show["template_file_count"], 8);
+    assert!(show["distribution_file_count"].as_u64().unwrap() >= 25);
+    assert_eq!(show["reference"]["package_name"], "hachi-clock");
 }
 
 #[test]
@@ -1842,4 +2472,1343 @@ fn measure_direct_vs_facade_in_release() {
         String::from_utf8_lossy(&out.stderr)
     );
     eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn laika_workspace_shapes_and_strict_rust_runtime_audit_pass_for_copy_and_reference() {
+    let tmp = TempDir::new("laika-audit");
+    let (dist_repo, rev, dist_digests, dist_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &dist_repo,
+        &rev,
+        &dist_digests,
+        &dist_tree,
+    );
+
+    let shapes: [(&str, &str); 2] = [
+        (
+            "no-license-or-msrv",
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "no-workspace-package",
+            "[workspace]\nresolver = \"3\"\nmembers = []\n",
+        ),
+    ];
+
+    for (shape_name, ws_cargo) in shapes {
+        for mode in ["copy", "reference"] {
+            let consumer = tmp.path().join(format!("{shape_name}-{mode}"));
+            init_consumer_repo(&consumer, &["rust-runtime"]);
+            write_file(&consumer.join("runtime/Cargo.toml"), ws_cargo);
+
+            let (ok, out, err) = run_hachi(
+                &consumer,
+                &[
+                    "blocks",
+                    "install",
+                    "rust-clock",
+                    "--target",
+                    "rust-runtime",
+                    "--mode",
+                    mode,
+                    "--approve",
+                    "--extra-catalog",
+                    &ext_cat.display().to_string(),
+                    "--cache-dir",
+                    &dist_repo.display().to_string(),
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(ok, "{shape_name}/{mode} install failed:\n{out}\n{err}");
+
+            let cargo_out = Command::new("cargo")
+                .current_dir(consumer.join("runtime"))
+                .args(["test", "--workspace"])
+                .output()
+                .expect("cargo test workspace shape");
+            assert!(
+                cargo_out.status.success(),
+                "{shape_name}/{mode} cargo test failed:\n{}\n{}",
+                String::from_utf8_lossy(&cargo_out.stdout),
+                String::from_utf8_lossy(&cargo_out.stderr)
+            );
+
+            git_track_all(&consumer);
+            let (ok_b, out_b, err_b) = run_hachi(&consumer, &["boundaries"]);
+            assert!(ok_b, "{shape_name}/{mode} boundaries:\n{out_b}\n{err_b}");
+            let (ok_m, out_m, err_m) = run_hachi(&consumer, &["module-files"]);
+            assert!(ok_m, "{shape_name}/{mode} module-files:\n{out_m}\n{err_m}");
+
+            // Strict Hachi documentation & structural audit on `rust-runtime` MUST pass with 0 warnings!
+            let (ok_a, out_a, err_a) = run_hachi(
+                &consumer,
+                &[
+                    "audit",
+                    "--scope",
+                    "target",
+                    "--target",
+                    "rust-runtime",
+                    "--format",
+                    "json",
+                    "--fail-on",
+                    "warning",
+                ],
+            );
+            assert!(
+                ok_a,
+                "{shape_name}/{mode} strict rust-runtime audit failed:\n{out_a}\n{err_a}"
+            );
+            let audit: Value = serde_json::from_str(&out_a).unwrap();
+            assert_eq!(
+                audit["summary"]["total"], 0,
+                "{shape_name}/{mode} audit had findings: {audit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn verify_catches_all_wiring_and_owner_drift_and_blocks_unsafe_mode_switches() {
+    let tmp = TempDir::new("verify-strict");
+    let (dist_repo, rev, dist_digests, dist_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &dist_repo,
+        &rev,
+        &dist_digests,
+        &dist_tree,
+    );
+
+    // A. Reference-mode drift detection (registry replacement, owner crate_path/package hijack, ref->copy rejection).
+    let ref_consumer = tmp.path().join("ref-consumer");
+    init_consumer_repo(&ref_consumer, &["rust-runtime"]);
+    write_file(
+        &ref_consumer.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let (ok, out, err) = run_hachi(
+        &ref_consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok, "ref install failed:\n{out}\n{err}");
+
+    let ws_cargo_path = ref_consumer.join("runtime/Cargo.toml");
+    let clean_ws_cargo = fs::read_to_string(&ws_cargo_path).unwrap();
+    let owners_path = ref_consumer.join("runtime/dependency-owners.toml");
+    let clean_owners = fs::read_to_string(&owners_path).unwrap();
+
+    // 1. Replace git+rev+default-features=false with plain version pin `hachi-clock = "0.7.0"` -> MUST FAIL verify!
+    let tampered_ws = clean_ws_cargo
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("hachi-clock =") {
+                "hachi-clock = \"0.7.0\""
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_file(&ws_cargo_path, &tampered_ws);
+    let (ok_v1, out_v1, _) = run_hachi(
+        &ref_consumer,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v1,
+        "verify MUST fail when git+rev is replaced by plain version:\n{out_v1}"
+    );
+    let v1: Value = serde_json::from_str(&out_v1).unwrap();
+    assert_eq!(v1["ok"], false);
+    assert!(v1["wiring_drift_count"].as_u64().unwrap() >= 1, "{v1}");
+    write_file(&ws_cargo_path, &clean_ws_cargo);
+
+    // 2. Hijack `dependency-owners.toml` crate_path / package -> MUST FAIL verify!
+    let hijacked_path = clean_owners.replace(
+        "crates/shared/clock/infrastructure",
+        "crates/other/infrastructure",
+    );
+    assert_ne!(hijacked_path, clean_owners);
+    write_file(&owners_path, &hijacked_path);
+    let (ok_v2, out_v2, _) = run_hachi(
+        &ref_consumer,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v2,
+        "verify MUST fail when owner crate_path is hijacked:\n{out_v2}"
+    );
+    let v2: Value = serde_json::from_str(&out_v2).unwrap();
+    assert!(v2["wiring_drift_count"].as_u64().unwrap() >= 1, "{v2}");
+
+    let hijacked_pkg =
+        clean_owners.replace("shared-clock-infrastructure", "shared-other-infrastructure");
+    assert_ne!(hijacked_pkg, clean_owners);
+    write_file(&owners_path, &hijacked_pkg);
+    let (ok_v2b, out_v2b, _) = run_hachi(
+        &ref_consumer,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v2b,
+        "verify MUST fail when owner package is hijacked:\n{out_v2b}"
+    );
+    write_file(&owners_path, &clean_owners);
+
+    // 3. In-place `reference -> copy` switch MUST fail closed with `mode_mismatch`!
+    let (ok_sw, out_sw, _) = run_hachi(
+        &ref_consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "copy",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_sw,
+        "in-place reference->copy switch must fail closed:\n{out_sw}"
+    );
+    let sw: Value = serde_json::from_str(&out_sw).unwrap();
+    assert_eq!(sw["conflicts"][0]["code"], "mode_mismatch", "{sw}");
+
+    // B. Copy mode rejects `--feature`, and verify catches stale external dep/owner entries!
+    let copy_consumer = tmp.path().join("copy-consumer");
+    init_consumer_repo(&copy_consumer, &["rust-runtime"]);
+    write_file(
+        &copy_consumer.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n",
+    );
+    let (ok_cf, _, err_cf) = run_hachi(
+        &copy_consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "copy",
+            "--feature",
+            "wall-clock",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+        ],
+    );
+    assert!(!ok_cf, "copy mode must reject Cargo --feature");
+    assert!(err_cf.contains("reference mode"), "{err_cf}");
+
+    let (ok_ci, out_ci, err_ci) = run_hachi(
+        &copy_consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_ci, "copy install failed:\n{out_ci}\n{err_ci}");
+
+    // Inject stale external dependency in copy-mode workspace -> verify MUST fail!
+    let copy_ws_path = copy_consumer.join("runtime/Cargo.toml");
+    let clean_copy_ws = fs::read_to_string(&copy_ws_path).unwrap();
+    write_file(
+        &copy_ws_path,
+        &format!("{clean_copy_ws}hachi-clock = \"0.1.0\"\n"),
+    );
+    let (ok_cv, out_cv, _) = run_hachi(
+        &copy_consumer,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_cv,
+        "verify MUST reject stale external dep in copy mode:\n{out_cv}"
+    );
+    let cv: Value = serde_json::from_str(&out_cv).unwrap();
+    assert!(cv["wiring_drift_count"].as_u64().unwrap() >= 1, "{cv}");
+    write_file(&copy_ws_path, &clean_copy_ws);
+
+    // C. Target-gated feature drift & upgrade dropping retained optional feature MUST both fail!
+    let net_cat_v1 = tmp.path().join("net-cat-v1");
+    let net_cat_v2 = tmp.path().join("net-cat-v2");
+    let net_dist = tmp.path().join("net-dist");
+    let notice = "hachi-network NOTICE\n";
+    let port_lib = "pub trait NetPort { fn ok(&self) -> bool; }\n";
+    let facade_lib = "pub struct NetFacade;\n";
+    write_file(&net_dist.join("NOTICE"), notice);
+    write_file(
+        &net_dist.join("runtime/crates/network/domain/src/lib.rs"),
+        port_lib,
+    );
+    let dist_digs = vec![
+        ("NOTICE".to_string(), sha256_hex(notice.as_bytes())),
+        (
+            "runtime/crates/network/domain/src/lib.rs".to_string(),
+            sha256_hex(port_lib.as_bytes()),
+        ),
+    ];
+    let dist_sha = canonical_manifest_sha(&dist_digs);
+    let tpl_sha = sha256_hex(facade_lib.as_bytes());
+    let tpl_tree = canonical_manifest_sha(&[("lib.rs".to_string(), tpl_sha.clone())]);
+
+    let make_net_cat = |dir: &Path, ver: &str, opt_feats: &str, gated: &str| {
+        write_file(&dir.join("templates/rust-network/lib.rs"), facade_lib);
+        let m = format!(
+            r#"schema_version = 1
+id = "rust-network"
+version = "{ver}"
+title = "Hexagonal Network"
+summary = "Feature-gated transport."
+category = "network"
+capability = "network"
+language = "rust"
+layer = "infrastructure"
+role = "adapter"
+provider = "hachi-network"
+targets = ["rust-backend"]
+msrv = "1.89"
+license = "Apache-2.0"
+availability = "installable"
+features = ["http", "uds"]
+tags = ["network", "http", "uds"]
+requires_blocks = []
+wraps_external = []
+incompatible_external_owners = []
+supported_modes = ["reference"]
+default_mode = "reference"
+reuse_kernel_port = false
+
+[target_slots]
+rust-backend = "network"
+
+[provenance]
+repo = "https://github.com/OpenGigantic/hachi-network.git"
+subdir = "."
+tag = "v{ver}"
+rev = "2222222222222222222222222222222222222222"
+distribution_tree_sha256 = "{dist_sha}"
+templates_dir = "templates/rust-network"
+templates_tree_sha256 = "{tpl_tree}"
+notice_path = "NOTICE"
+update_policy = "pinned"
+
+[reference]
+package_name = "hachi-network"
+package_version = "{ver}"
+default_features = false
+optional_features = [{opt_feats}]
+
+[reference.target_gated_features]
+{gated}
+
+[[reference.facade_files]]
+source = "lib.rs"
+dest = "src/lib.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/network/domain/src/lib.rs"
+dest = "src/lib.rs"
+
+[[template_files]]
+path = "lib.rs"
+sha256 = "{tpl_sha}"
+
+[[distribution_files]]
+path = "NOTICE"
+sha256 = "{n_sha}"
+
+[[distribution_files]]
+path = "runtime/crates/network/domain/src/lib.rs"
+sha256 = "{p_sha}"
+"#,
+            n_sha = dist_digs[0].1,
+            p_sha = dist_digs[1].1,
+        );
+        write_file(&dir.join("blocks/rust-network.toml"), &m);
+    };
+    make_net_cat(
+        &net_cat_v1,
+        "0.1.0",
+        "\"http\", \"uds\"",
+        "uds = \"cfg(unix)\"",
+    );
+    make_net_cat(&net_cat_v2, "0.2.0", "\"http\"", "");
+
+    let net_consumer = tmp.path().join("net-consumer");
+    init_consumer_repo(&net_consumer, &["rust-backend"]);
+    write_file(
+        &net_consumer.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n",
+    );
+    let (ok_n1, out_n1, err_n1) = run_hachi(
+        &net_consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-network",
+            "--target",
+            "rust-backend",
+            "--feature",
+            "http",
+            "--feature",
+            "uds",
+            "--approve",
+            "--extra-catalog",
+            &net_cat_v1.display().to_string(),
+            "--cache-dir",
+            &net_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_n1, "net v1 install failed:\n{out_n1}\n{err_n1}");
+
+    // Drop `[target.'cfg(unix)'.dependencies]` from owning crate -> verify MUST fail!
+    let net_crate_cargo =
+        net_consumer.join("backend/crates/shared/network/infrastructure/Cargo.toml");
+    let clean_net_crate = fs::read_to_string(&net_crate_cargo).unwrap();
+    let stripped = clean_net_crate
+        .split("[target.")
+        .next()
+        .unwrap()
+        .to_string();
+    write_file(&net_crate_cargo, &stripped);
+    let (ok_nv, out_nv, _) = run_hachi(
+        &net_consumer,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &net_cat_v1.display().to_string(),
+            "--cache-dir",
+            &net_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_nv,
+        "verify MUST fail when target-gated feature edge is dropped:\n{out_nv}"
+    );
+    write_file(&net_crate_cargo, &clean_net_crate);
+
+    // Upgrade to v0.2.0 that removed `uds` -> MUST FAIL revalidating retained prior feature!
+    let (ok_n2, _, err_n2) = run_hachi(
+        &net_consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-network",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &net_cat_v2.display().to_string(),
+            "--cache-dir",
+            &net_dist.display().to_string(),
+        ],
+    );
+    assert!(
+        !ok_n2,
+        "upgrade dropping previously locked feature 'uds' must fail"
+    );
+    assert!(err_n2.contains("uds"), "{err_n2}");
+}
+
+#[test]
+fn discovery_progress_cursor_scope_local_owner_filters_and_precedence() {
+    let tmp = TempDir::new("disc-hardening");
+    let repo = tmp.path().join("consumer");
+    init_consumer_repo(&repo, &["rust-runtime", "rust-backend"]);
+    write_file(
+        &repo.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/shared/clock/infrastructure\"]\n",
+    );
+    write_file(
+        &repo.join("runtime/crates/shared/clock/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-clock-infrastructure\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &repo.join("runtime/crates/shared/clock/infrastructure/src/lib.rs"),
+        "pub struct LocalClock;\n",
+    );
+
+    // 1. Forward progress under `--max-bytes 1024` with long ASCII & multibyte UTF-8 queries (zero panic, exact used_bytes)!
+    let long_match = format!("clock {}", "x".repeat(350));
+    let (ok_lm, out_lm, err_lm) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "search",
+            &long_match,
+            "--max-bytes",
+            "1024",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_lm, "long matching query failed:\n{out_lm}\n{err_lm}");
+    let out_lm_trimmed = out_lm.trim_end();
+    assert!(
+        out_lm_trimmed.len() <= 1024,
+        "exceeded 1024: {}",
+        out_lm_trimmed.len()
+    );
+    let lm: Value = serde_json::from_str(out_lm_trimmed).unwrap();
+    assert_eq!(
+        lm["budget"]["used_bytes"].as_u64().unwrap() as usize,
+        out_lm_trimmed.len()
+    );
+    assert!(
+        lm["returned"].as_u64().unwrap() >= 1,
+        "must make forward progress: {lm}"
+    );
+
+    for q in ["x".repeat(600), "日本語クロック".repeat(50)] {
+        let (ok_q, out_q, err_q) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "search",
+                &q,
+                "--max-bytes",
+                "1024",
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_q, "tight budget query failed:\n{out_q}\n{err_q}");
+        let out_q_trimmed = out_q.trim_end();
+        assert!(
+            out_q_trimmed.len() <= 1024,
+            "exceeded 1024: {}",
+            out_q_trimmed.len()
+        );
+        let v: Value = serde_json::from_str(out_q_trimmed).unwrap();
+        assert_eq!(
+            v["budget"]["used_bytes"].as_u64().unwrap() as usize,
+            out_q_trimmed.len()
+        );
+        assert!(
+            v.get("hits").is_some() && v.get("next_cursor").is_some(),
+            "{v}"
+        );
+    }
+
+    // 2. Cursor scope binding: cursor from browse `--limit 1` MUST be rejected on filtered `clock --installable-only`!
+    let (ok_p1, out_p1, err_p1) = run_hachi(
+        &repo,
+        &["blocks", "search", "--limit", "1", "--format", "json"],
+    );
+    assert!(ok_p1, "browse page 1 failed:\n{out_p1}\n{err_p1}");
+    let p1: Value = serde_json::from_str(&out_p1).unwrap();
+    let cursor = p1["next_cursor"].as_str().expect("next_cursor present");
+    let (ok_reuse, _, err_reuse) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "search",
+            "clock",
+            "--installable-only",
+            "--cursor",
+            cursor,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(!ok_reuse, "cross-filter cursor reuse must be rejected");
+    assert!(err_reuse.contains("cursor"), "{err_reuse}");
+
+    // 3. Local-owner filter accuracy: `--provider reqwest` MUST NOT recommend local `clock` owner!
+    let (ok_prov, out_prov, err_prov) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "search",
+            "--provider",
+            "reqwest",
+            "--target",
+            "rust-runtime",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_prov, "provider search failed:\n{out_prov}\n{err_prov}");
+    let prov: Value = serde_json::from_str(&out_prov).unwrap();
+    assert_ne!(prov["recommended_action"], "reuse_local_owner", "{prov}");
+    assert_eq!(prov["local_owners"].as_array().unwrap().len(), 0, "{prov}");
+
+    // 4. Single-winner effective precedence + true SemVer ordering (`0.10.0 > 0.2.0`) + integrity & `create` validation!
+    let write_meta_catalog = |dir: &Path, ver: &str, mode_override: &str, bad_sha: bool| {
+        let m = format!(
+            r#"schema_version = 1
+id = "rust-clock"
+version = "{ver}"
+title = "External Override Clock {ver}"
+summary = "External metadata override testing precedence."
+category = "clock"
+capability = "clock"
+language = "rust"
+layer = "infrastructure"
+role = "adapter"
+provider = "std"
+targets = ["rust-runtime"]
+msrv = "1.89"
+license = "Apache-2.0"
+availability = "metadata_only"
+features = ["wall-clock"]
+tags = ["clock"]
+requires_blocks = []
+wraps_external = []
+incompatible_external_owners = []
+supported_modes = ["reference"]
+default_mode = "{mode_override}"
+reuse_kernel_port = true
+
+[target_slots]
+rust-runtime = "clock"
+
+[provenance]
+repo = "https://github.com/OpenGigantic/hachi-clock.git"
+subdir = "."
+tag = "v{ver}"
+rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+distribution_tree_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+templates_dir = ""
+templates_tree_sha256 = ""
+notice_path = "NOTICE"
+update_policy = "pinned"
+"#
+        );
+        let m_path = dir.join("blocks/rust-clock.toml");
+        write_file(&m_path, &m);
+        let m_sha = if bad_sha {
+            "0000000000000000000000000000000000000000000000000000000000000000".to_string()
+        } else {
+            sha256_hex(m.as_bytes())
+        };
+        let idx_sha = canonical_manifest_sha(&[("blocks/rust-clock.toml".into(), m_sha.clone())]);
+        let idx = format!(
+            r#"schema_version = 1
+catalog_id = "ext-{ver}"
+catalog_version = "{ver}"
+index_sha256 = "{idx_sha}"
+
+[[entries]]
+id = "rust-clock"
+version = "{ver}"
+manifest_path = "blocks/rust-clock.toml"
+manifest_sha256 = "{m_sha}"
+title = "External Override Clock {ver}"
+summary = "External metadata override testing precedence."
+category = "clock"
+capability = "clock"
+language = "rust"
+layer = "infrastructure"
+role = "adapter"
+provider = "std"
+targets = ["rust-runtime"]
+msrv = "1.89"
+license = "Apache-2.0"
+availability = "metadata_only"
+features = ["wall-clock"]
+tags = ["clock"]
+requires_blocks = []
+wraps_external = []
+supported_modes = ["reference"]
+default_mode = "{mode_override}"
+reuse_kernel_port = true
+"#
+        );
+        write_file(&dir.join("index.toml"), &idx);
+    };
+
+    let cat_02 = tmp.path().join("cat-0-2-0");
+    let cat_010 = tmp.path().join("cat-0-10-0");
+    let cat_bad_sha = tmp.path().join("cat-bad-sha");
+    let cat_create = tmp.path().join("cat-create");
+    write_meta_catalog(&cat_02, "0.2.0", "reference", false);
+    write_meta_catalog(&cat_010, "0.10.0", "reference", false);
+    write_meta_catalog(&cat_bad_sha, "0.3.0", "reference", true);
+    write_meta_catalog(&cat_create, "0.4.0", "create", false);
+
+    // SemVer 0.10.0 beats 0.2.0 AND external beats stack `0.1.0`; `search` and `show` agree on single winner!
+    let (ok_prec, out_prec, err_prec) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "search",
+            "clock",
+            "--extra-catalog",
+            &cat_02.display().to_string(),
+            "--extra-catalog",
+            &cat_010.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_prec, "precedence search failed:\n{out_prec}\n{err_prec}");
+    let prec: Value = serde_json::from_str(&out_prec).unwrap();
+    assert_eq!(prec["hits"][0]["id"], "rust-clock");
+    assert_eq!(
+        prec["hits"][0]["version"], "0.10.0",
+        "SemVer 0.10.0 must beat 0.2.0: {prec}"
+    );
+    assert_eq!(prec["hits"][0]["availability"], "metadata_only", "{prec}");
+    assert!(
+        !prec["warnings"].as_array().unwrap().is_empty(),
+        "must warn on duplicate override"
+    );
+
+    let (ok_show, out_show, err_show) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "show",
+            "rust-clock",
+            "--extra-catalog",
+            &cat_02.display().to_string(),
+            "--extra-catalog",
+            &cat_010.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_show, "precedence show failed:\n{out_show}\n{err_show}");
+    let show: Value = serde_json::from_str(&out_show).unwrap();
+    assert_eq!(show["version"], "0.10.0");
+    assert_eq!(show["availability"], "metadata_only");
+
+    // Bad external manifest_sha256 -> FAILS CLOSED!
+    let (ok_bad, _, err_bad) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "show",
+            "rust-clock",
+            "--extra-catalog",
+            &cat_bad_sha.display().to_string(),
+        ],
+    );
+    assert!(!ok_bad, "bad external manifest_sha256 must fail closed");
+    assert!(err_bad.contains("manifest SHA-256 mismatch"), "{err_bad}");
+
+    // `default_mode = "create"` -> FAILS CLOSED!
+    let (ok_cr, _, err_cr) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "search",
+            "clock",
+            "--extra-catalog",
+            &cat_create.display().to_string(),
+        ],
+    );
+    assert!(!ok_cr, "default_mode=create must be rejected");
+    assert!(err_cr.contains("create"), "{err_cr}");
+
+    // 5. CLI validation bounds (`limit` 1..=100, `max_bytes` 1024..=65536), text cap, and `--approve --format text`!
+    for bad_args in [
+        vec!["blocks", "search", "--limit", "0"],
+        vec!["blocks", "search", "--limit", "101"],
+        vec!["blocks", "search", "--max-bytes", "512"],
+        vec!["blocks", "search", "--max-bytes", "70000"],
+    ] {
+        let (ok_b, _, _) = run_hachi(&repo, &bad_args);
+        assert!(!ok_b, "invalid CLI args {bad_args:?} must be rejected");
+    }
+    let (ok_txt, out_txt, err_txt) = run_hachi(
+        &repo,
+        &[
+            "blocks",
+            "search",
+            "--max-bytes",
+            "1024",
+            "--format",
+            "text",
+        ],
+    );
+    assert!(ok_txt, "text search failed:\n{out_txt}\n{err_txt}");
+    assert!(
+        out_txt.len() <= 1024,
+        "text search exceeded max_bytes: {}",
+        out_txt.len()
+    );
+
+    // `--approve --format text` renders a human-readable text receipt (not raw JSON).
+    let (dist_repo, rev, dist_digests, dist_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &dist_repo,
+        &rev,
+        &dist_digests,
+        &dist_tree,
+    );
+    let txt_consumer = tmp.path().join("txt-receipt-consumer");
+    init_consumer_repo(&txt_consumer, &["rust-runtime"]);
+    write_file(
+        &txt_consumer.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n",
+    );
+    let (ok_tr, out_tr, err_tr) = run_hachi(
+        &txt_consumer,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "text",
+        ],
+    );
+    assert!(ok_tr, "text approve failed:\n{out_tr}\n{err_tr}");
+    assert!(
+        out_tr.starts_with("[APPLIED]"),
+        "expected text receipt, got:\n{out_tr}"
+    );
+}
+
+#[test]
+fn guided_mcp_output_schema_parity_and_mechanical_blocks_workflow() {
+    let tmp = TempDir::new("guided-mcp");
+    let (dist_repo, rev, dist_digests, dist_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &dist_repo,
+        &rev,
+        &dist_digests,
+        &dist_tree,
+    );
+
+    let repo = tmp.path().join("consumer");
+    init_consumer_repo(&repo, &["rust-runtime"]);
+    write_file(
+        &repo.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    // Stage the self-contained clock catalog as the repo's project-local catalog (`.hachi/catalog`)
+    // so both `hachi_blocks_*` and `Workflow::Blocks` discover and verify the exact same catalog layer.
+    let copy_dir_all = |src: &Path, dst: &Path| {
+        let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+        while let Some((s, d)) = stack.pop() {
+            fs::create_dir_all(&d).unwrap();
+            for entry in fs::read_dir(&s).unwrap() {
+                let p = entry.unwrap().path();
+                let target = d.join(p.file_name().unwrap());
+                if p.is_dir() {
+                    stack.push((p, target));
+                } else {
+                    fs::copy(&p, &target).unwrap();
+                }
+            }
+        }
+    };
+    copy_dir_all(&ext_cat, &repo.join(".hachi/product/catalog"));
+
+    // Spawn MCP server WITHOUT `--offline` to verify closed-world read-only annotations & behavior.
+    let mut mcp = McpClient::spawn_online();
+    let list_resp = mcp.list_tools();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let mut schemas: BTreeMap<String, Value> = BTreeMap::new();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        if name.starts_with("hachi_blocks_") {
+            assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+            schemas.insert(name.to_string(), tool["outputSchema"].clone());
+        }
+    }
+    assert_eq!(schemas.len(), 4);
+
+    let assert_matches_schema = |name: &str, resp: &Value| {
+        let schema = &schemas[name];
+        let props = schema["properties"].as_object().unwrap();
+        let req = schema["required"].as_array().unwrap();
+        let structured = resp["result"]["structuredContent"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} missing structuredContent: {resp}"));
+        for k in structured.keys() {
+            assert!(
+                props.contains_key(k),
+                "{name} returned undeclared top-level key '{k}' (schema keys: {:?})",
+                props.keys().collect::<Vec<_>>()
+            );
+        }
+        for r in req {
+            let rk = r.as_str().unwrap();
+            assert!(
+                structured.contains_key(rk),
+                "{name} missing required schema key '{rk}'"
+            );
+        }
+    };
+
+    // 1. Verify ALL 4 tools bare AND with `guide: true` (uses `repo_dir`, suggests `"blocks"`, exact schema parity, bounded search!).
+    let (s_resp, s_text) = mcp.call(
+        "hachi_blocks_search",
+        json!({ "repo_dir": repo, "query": "clock", "max_bytes": 1024, "guide": true }),
+    );
+    assert_eq!(s_resp["result"]["isError"], false, "{s_text}");
+    assert!(
+        s_text.len() <= 1024,
+        "guided search exceeded max_bytes=1024: {}",
+        s_text.len()
+    );
+    assert_matches_schema("hachi_blocks_search", &s_resp);
+    let sv: Value = serde_json::from_str(&s_text).unwrap();
+    assert_eq!(
+        sv["budget"]["used_bytes"].as_u64().unwrap() as usize,
+        s_text.len()
+    );
+    assert_eq!(
+        sv["guidance"]["next_step"]["arguments"]["workflow"], "blocks",
+        "{sv}"
+    );
+
+    let (sh_resp, sh_text) = mcp.call(
+        "hachi_blocks_show",
+        json!({ "repo_dir": repo, "id": "rust-clock", "guide": true }),
+    );
+    assert_eq!(sh_resp["result"]["isError"], false, "{sh_text}");
+    assert_matches_schema("hachi_blocks_show", &sh_resp);
+    let shv: Value = serde_json::from_str(&sh_text).unwrap();
+    assert_eq!(
+        shv["guidance"]["next_step"]["arguments"]["workflow"], "blocks",
+        "{shv}"
+    );
+
+    let (in_resp, in_text) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "rust-clock",
+            "target": "rust-runtime",
+            "mode": "reference",
+            "extra_catalogs": [ext_cat.display().to_string()],
+            "cache_dirs": [dist_repo.display().to_string()],
+            "guide": true
+        }),
+    );
+    assert_eq!(in_resp["result"]["isError"], false, "{in_text}");
+    assert_matches_schema("hachi_blocks_install", &in_resp);
+    let inv: Value = serde_json::from_str(&in_text).unwrap();
+    assert_eq!(
+        inv["guidance"]["next_step"]["arguments"]["workflow"], "blocks",
+        "{inv}"
+    );
+
+    let (vr_resp, vr_text) = mcp.call(
+        "hachi_blocks_verify",
+        json!({ "repo_dir": repo, "guide": true }),
+    );
+    assert_eq!(vr_resp["result"]["isError"], false, "{vr_text}");
+    assert_matches_schema("hachi_blocks_verify", &vr_resp);
+    let vrv: Value = serde_json::from_str(&vr_text).unwrap();
+    assert_eq!(
+        vrv["guidance"]["next_step"]["arguments"]["workflow"], "blocks",
+        "{vrv}"
+    );
+
+    // 2. Mechanical `Workflow::Blocks`:
+    //    (a) Fresh repo with no lock and no local owners -> `verify` WITHOUT `hachi_blocks_search` MUST FAIL!
+    let (_, wf_text) = mcp.call(
+        "hachi_workflow_start",
+        json!({ "repo_dir": repo, "workflow": "blocks", "scope": "repository" }),
+    );
+    let wf: Value = serde_json::from_str(&wf_text).unwrap();
+    let token = wf["token"].as_str().unwrap().to_string();
+    let _ = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "submit", "inputs": { "capability": "clock" } }),
+    );
+    let (_, fail_ver_text) = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "verify" }),
+    );
+    let fail_ver: Value = serde_json::from_str(&fail_ver_text).unwrap();
+    assert_eq!(
+        fail_ver["status"], "failed",
+        "blocks workflow must fail verify before discovery/install: {fail_ver}"
+    );
+    assert_eq!(fail_ver["error_code"], "VERIFICATION_FAILED");
+
+    //    (b) Calling `hachi_blocks_search` with `token` satisfies reuse-first discovery -> `verify` completes!
+    let (ts_resp, ts_text) = mcp.call(
+        "hachi_blocks_search",
+        json!({ "repo_dir": repo, "query": "clock", "token": token, "max_bytes": 1024 }),
+    );
+    assert_eq!(ts_resp["result"]["isError"], false, "{ts_text}");
+    assert!(ts_text.len() <= 1024);
+    let (_, ok_ver_text) = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "verify" }),
+    );
+    let ok_ver: Value = serde_json::from_str(&ok_ver_text).unwrap();
+    assert_eq!(ok_ver["status"], "complete", "{ok_ver}");
+
+    //    (c) Install `rust-clock`, tamper Cargo.toml -> `Workflow::Blocks` detects staleness AND fails verify until fixed!
+    let (_, plan_text) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "rust-clock",
+            "target": "rust-runtime",
+            "mode": "reference",
+            "extra_catalogs": [ext_cat.display().to_string()],
+            "cache_dirs": [dist_repo.display().to_string()],
+        }),
+    );
+    let plan: Value = serde_json::from_str(&plan_text).unwrap();
+    let (ap_resp, ap_text) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": plan, "approve": true }),
+    );
+    assert_eq!(ap_resp["result"]["isError"], false, "{ap_text}");
+
+    let (_, st_text) = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "status" }),
+    );
+    let st: Value = serde_json::from_str(&st_text).unwrap();
+    assert_eq!(
+        st["status"], "blocked",
+        "lockfile install must stale open blocks workflow: {st}"
+    );
+
+    let _ = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "refresh" }),
+    );
+    let (_, clean_ver_text) = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "verify" }),
+    );
+    let clean_ver: Value = serde_json::from_str(&clean_ver_text).unwrap();
+    assert_eq!(clean_ver["status"], "complete", "{clean_ver}");
+
+    // Tamper `runtime/Cargo.toml` (`hachi-clock = "0.7.0"`), refresh & verify -> MUST FAIL!
+    let ws_path = repo.join("runtime/Cargo.toml");
+    let clean_ws = fs::read_to_string(&ws_path).unwrap();
+    let bad_ws = clean_ws
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("hachi-clock =") {
+                "hachi-clock = \"0.7.0\""
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_file(&ws_path, &bad_ws);
+    let _ = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "refresh" }),
+    );
+    let (_, drift_ver_text) = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "verify" }),
+    );
+    let drift_ver: Value = serde_json::from_str(&drift_ver_text).unwrap();
+    assert_eq!(
+        drift_ver["status"], "failed",
+        "Workflow::Blocks MUST fail verify on live Cargo wiring drift: {drift_ver}"
+    );
+    assert_eq!(drift_ver["error_code"], "VERIFICATION_FAILED");
+
+    write_file(&ws_path, &clean_ws);
+    let _ = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "refresh" }),
+    );
+    let (_, fixed_ver_text) = mcp.call(
+        "hachi_workflow_step",
+        json!({ "token": token, "event": "verify" }),
+    );
+    let fixed_ver: Value = serde_json::from_str(&fixed_ver_text).unwrap();
+    assert_eq!(fixed_ver["status"], "complete", "{fixed_ver}");
+
+    mcp.finish();
+}
+
+#[test]
+fn portable_hachi_export_clean_distribution_roundtrip() {
+    let tmp = TempDir::new("portable-export");
+    // 1. Create a Hachi-managed source repo (with `.hachi/` config + identity marker) inside TempDir.
+    let (src_repo, _, _, _) = create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    write_file(
+        &src_repo.join(".hachi/hachi.toml"),
+        "[hachi]\nrepo = \"https://github.com/mikhilraj/hachi.git\"\nversion = \"v1.4.6\"\n",
+    );
+    write_file(
+        &src_repo.join(".hachi/config/project.toml"),
+        "[project]\nname = \"clock\"\ndisplay_name = \"Clock\"\nenv_prefix = \"CLOCK\"\nc_prefix = \"clock\"\nkotlin_base_package = \"org.example.clock\"\n",
+    );
+    write_file(
+        &src_repo.join(".hachi/product/product.toml"),
+        "[targets]\nactive = [\"rust-runtime\"]\n",
+    );
+    git_track_all(&src_repo);
+    run_git(
+        &src_repo,
+        &["commit", "-q", "-m", "chore: add hachi config"],
+    );
+
+    // 2. Run REAL `hachi export --git-init --tag v0.1.0` to produce a zero-trace clean distribution!
+    let exported = tmp.path().join("exported-clock");
+    let (ok_exp, out_exp, err_exp) = run_hachi(
+        &src_repo,
+        &[
+            "export",
+            "--output",
+            &exported.display().to_string(),
+            "--git-init",
+            "--tag",
+            "v0.1.0",
+            "--author-name",
+            "Rusty",
+            "--author-email",
+            "5301274+mikhilraj@users.noreply.github.com",
+        ],
+    );
+    assert!(ok_exp, "hachi export failed:\n{out_exp}\n{err_exp}");
+    assert!(
+        !exported.join(".hachi").exists(),
+        "clean export must strip .hachi/"
+    );
+
+    // Compute exact exported tree digests & HEAD rev!
+    let export_rev = run_git(&exported, &["rev-parse", "HEAD"]);
+    let mut dist_digests = Vec::new();
+    let mut stack = vec![exported.clone()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur).unwrap() {
+            let p = entry.unwrap().path();
+            if p.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p
+                    .strip_prefix(&exported)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                dist_digests.push((rel, sha256_hex(fs::read(&p).unwrap())));
+            }
+        }
+    }
+    dist_digests.sort();
+    let dist_tree = canonical_manifest_sha(&dist_digests);
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &exported,
+        &export_rev,
+        &dist_digests,
+        &dist_tree,
+    );
+
+    // 3. Install exported distribution into a consumer in BOTH `copy` AND `reference` modes, always running on CI!
+    for mode in ["copy", "reference"] {
+        let consumer = tmp.path().join(format!("export-consumer-{mode}"));
+        init_consumer_repo(&consumer, &["rust-runtime"]);
+        write_file(
+            &consumer.join("runtime/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let (ok, out, err) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                mode,
+                "--approve",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &exported.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "portable export {mode} install failed:\n{out}\n{err}");
+
+        let cargo_out = Command::new("cargo")
+            .current_dir(consumer.join("runtime"))
+            .args(["test", "--workspace"])
+            .output()
+            .expect("cargo test portable export");
+        assert!(
+            cargo_out.status.success(),
+            "portable export {mode} cargo test failed:\n{}\n{}",
+            String::from_utf8_lossy(&cargo_out.stdout),
+            String::from_utf8_lossy(&cargo_out.stderr)
+        );
+        git_track_all(&consumer);
+        let (ok_b, out_b, err_b) = run_hachi(&consumer, &["boundaries"]);
+        assert!(ok_b, "portable export {mode} boundaries:\n{out_b}\n{err_b}");
+        let (ok_m, out_m, err_m) = run_hachi(&consumer, &["module-files"]);
+        assert!(
+            ok_m,
+            "portable export {mode} module-files:\n{out_m}\n{err_m}"
+        );
+        let (ok_v, out_v, err_v) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &exported.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_v, "portable export {mode} verify:\n{out_v}\n{err_v}");
+        let v: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(v["ok"], true);
+
+        // Strict target audit on the exported clean consumer MUST pass with 0 warnings!
+        let (ok_a, out_a, err_a) = run_hachi(
+            &consumer,
+            &[
+                "audit",
+                "--scope",
+                "target",
+                "--target",
+                "rust-runtime",
+                "--format",
+                "json",
+                "--fail-on",
+                "warning",
+            ],
+        );
+        assert!(
+            ok_a,
+            "portable export {mode} strict audit failed:\n{out_a}\n{err_a}"
+        );
+
+        // Live drift detection on the exported clean consumer!
+        let facade =
+            consumer.join("runtime/crates/shared/clock/infrastructure/src/adapters/facade.rs");
+        let orig_facade = fs::read_to_string(&facade).unwrap();
+        fs::remove_file(&facade).unwrap();
+        let (ok_d, out_d, _) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &exported.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_d,
+            "portable export {mode} verify must fail on missing file:\n{out_d}"
+        );
+        write_file(&facade, &orig_facade);
+    }
 }

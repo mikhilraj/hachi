@@ -44,7 +44,7 @@ Created and maintained by **Rusty**.
 flowchart LR
     S["hachi Release<br/>(28 Targets incl. _cross_target)"] --> C["Shared Cache<br/>(~/.cache/hachi)"]
     C --> P["Consumer Repo<br/>(.hachi/hachi.toml + product.toml)"]
-    P --> M["hachi mcp<br/>(25 Scoped Tools)"]
+    P --> M["hachi mcp<br/>(29 Scoped Tools)"]
     M --> A["Coding Agents<br/>(Claude · Codex · Cursor · DSH · agy)"]
     A --> G["4 Mechanical Gates<br/>(check · boundaries · module-files · rename)"]
     G --> E["hachi export<br/>(Zero-Trace OSS + Hygiene)"]
@@ -264,7 +264,7 @@ The `hachi.agent/v1` envelope contains `token`, `workflow`, `scope`, `snapshot_i
 | `scaffold` | `layout` of `skeleton`, `stub` or `complete` | A layout or module exists and module names are unique per target |
 | `documentation` | `audience` string array | Applicable comment templates or checklist rows exist |
 | `review` | `public_api` boolean | Contract index and active target bindings resolve |
-| `blocks` | `capability` string | Reuse-first building-block discovery, ownership check, preview plan and lock verification |
+| `blocks` | `capability` string | Active target readiness, reuse-first discovery or local ownership, and live `.hachi/blocks.lock.toml`, catalog digest, Cargo.toml, and `dependency-owners.toml` verification |
 
 Choose a scope and supply only its listed selection arguments. If omitted, `repo_dir` defaults to the server working directory.
 
@@ -434,8 +434,17 @@ Both `check` and `todo` run all 19 configuration checks and allow ten minutes by
 | `hachi rename [--check]` | `--check` verifies tracked project identity references. Without it, print a plan and exit 2. Neither form writes files. |
 | `hachi upgrade <version> [--sha256 <hash>] [--no-check]` | Bump `hachi.toml` to a new stack tag/commit, print `STACK.md` upgrade notes, and run `hachi check --todo` |
 | `hachi audit [--scope ...] [--from ...] [--to ...] [--format text\|json\|sarif] [--fail-on ...]` | Audit repo/local/stack-upgrade drift with CI-consumable JSON/SARIF reports and exit codes |
+| `hachi blocks search [QUERY] [--target <T>] [--feature <TAG>] [--installable-only] [--max-bytes <N>]` | Check local owners first, then search the pre-indexed catalog within a strict byte cap (`--feature` matches catalog search capability tags) |
+| `hachi blocks show <ID>` | Show one building block's full manifest, provenance, availability, target slots and digest counts |
+| `hachi blocks install <ID> --target <T> [--mode reference\|copy] [--feature <CARGO_FEAT>] [--approve]` | Preview a verified `hachi.change_plan/v1` (or apply via `--approve`); `--feature` enables Cargo optional features declared in `[reference]` (reference mode only) |
+| `hachi blocks verify [--cache-dir <DIR>]` | Verify `.hachi/blocks.lock.toml` file hashes, catalog digests, local edit drift and live Cargo/owner wiring |
 | `hachi export --output <DIR> [--dry-run] [--git-init] [--tag <TAG>]` | Export product files outside the repository to a new or empty directory |
 | `hachi mcp` | Start the target-scoped stdio MCP JSON-RPC 2.0 server |
+
+### Building blocks catalog & cache setup
+
+- **Search capability tags vs. Cargo optional features:** `hachi blocks search --feature <TAG>` (and MCP `hachi_blocks_search.features`) filters catalog metadata tags declared under `entries[].features` (for example `wall-clock`, `fixed-test-clock`, `kernel-reuse`, `http`, `uds`). `hachi blocks install --feature <NAME>` (and MCP `hachi_blocks_install.features`) enables actual Cargo features declared in `[reference].optional_features` or `[reference.target_gated_features]` in `reference` mode only (passing Cargo `--feature` in `copy` mode is rejected).
+- **Local distribution cache:** Installing or verifying `copy`-mode or non-kernel port files reads verified clean-export bundles from `--cache-dir <DIR>` (or MCP `cache_dirs`), `HACHI_BLOCKS_CACHE_DIR`, or `${XDG_CACHE_HOME:-~/.cache}/hachi/catalogs/<block-id>/<rev>/` and checks every file against the manifest's SHA-256 tree digest before emitting a plan.
 
 ### Contract ownership
 

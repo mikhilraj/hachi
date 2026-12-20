@@ -90,6 +90,7 @@ pub fn plan_install(
     let closure = resolve_closure(&loaded, &request.block_id)?;
 
     let local_view = workspace.scan_local_owners(Some(&request.target))?;
+    let existing_wiring = workspace.inspect_workspace_wiring(&ws_root)?;
     let existing_lock = workspace.read_lock()?;
     let mut updated_lock = existing_lock.clone();
     if updated_lock.schema_version == 0 {
@@ -124,6 +125,25 @@ pub fn plan_install(
 
         let slot = block.slot_for_target(&request.target);
         let owner_key = format!("{slot}-{}", block.layer);
+        let lock_key = BlocksLock::key(&request.target, &block.id);
+
+        // Fail closed on in-place mode changes (`reference <-> copy`) so stale external deps /
+        // workspace edges / owns_external entries are never orphaned silently.
+        if let Some(prev) = existing_lock.blocks.get(&lock_key)
+            && prev.mode != mode
+        {
+            conflicts.push(InstallConflict {
+                path: LOCK_REL_PATH.into(),
+                code: "mode_mismatch".into(),
+                message: format!(
+                    "block '{}' is already installed on '{}' in '{}' mode; refusing silent switch to '{}' mode without explicit removal/migration",
+                    block.id,
+                    request.target,
+                    prev.mode.as_str(),
+                    mode.as_str()
+                ),
+            });
+        }
 
         // Reuse existing `shared-kernel-domain` when present & supported so we NEVER duplicate Timestamp/Clock!
         let use_kernel_port = block.reuse_kernel_port && local_view.has_shared_kernel_domain;
@@ -203,7 +223,6 @@ pub fn plan_install(
 
         // 1. If NOT reusing an existing kernel port, install the pure zero-dep `domain` port in `copy` mode!
         let domain_pkg_name = if use_kernel_port {
-            let existing_wiring = workspace.inspect_workspace_wiring(&ws_root)?;
             if !existing_wiring
                 .workspace_dep_keys
                 .contains_key("shared-kernel-domain")
@@ -222,7 +241,7 @@ pub fn plan_install(
 
             if !block.port_copy_files.is_empty() {
                 for mapping in &block.port_copy_files {
-                    let bytes = catalog.read_distribution_file(block, &mapping.source)?;
+                    let bytes = read_verified_mapped_source(catalog, digest, block, mapping)?;
                     let text = String::from_utf8(bytes).map_err(|_| {
                         HachiError::InvalidManifest(format!(
                             "non-UTF-8 port file '{}'",
@@ -237,6 +256,8 @@ pub fn plan_install(
                     existing_dom_cargo.as_deref(),
                     &domain_pkg,
                     &domain_lib,
+                    &existing_wiring.workspace_package,
+                    &block.msrv,
                     &[],
                 )?;
                 planned_files.insert(format!("{domain_dir}/Cargo.toml"), dom_cargo);
@@ -273,8 +294,19 @@ pub fn plan_install(
         let mut owns_external = block.wraps_external.clone();
         let mut ref_pkg_name: Option<String> = None;
         let mut ref_pkg_version: Option<String> = None;
+        let mut ref_source_kind: Option<String> = None;
+        let mut ref_git_url: Option<String> = None;
+        let mut ref_default_features: Option<bool> = None;
         let mut resolved_features: Vec<String> = Vec::new();
         let mut resolved_target_gated: BTreeMap<String, String> = BTreeMap::new();
+
+        // Scope caller-requested `--feature` flags strictly to the explicitly requested block
+        // (never blindly forwarding them onto transitive closure dependencies).
+        let block_requested_features: &[String] = if block.id == request.block_id {
+            &request.requested_features
+        } else {
+            &[]
+        };
 
         match mode {
             InstallMode::Reference => {
@@ -286,7 +318,7 @@ pub fn plan_install(
                 })?;
 
                 // Validate requested features against declared optional_features.
-                for feat in &request.requested_features {
+                for feat in block_requested_features {
                     if !spec.optional_features.contains(feat) {
                         return Err(HachiError::InvalidArgument(format!(
                             "block '{}' does not declare optional feature '{feat}' (available: [{}])",
@@ -296,14 +328,23 @@ pub fn plan_install(
                     }
                 }
 
-                // Union with any previously locked features for additive upgrades.
-                let lock_key = BlocksLock::key(&request.target, &block.id);
-                let mut combined_features: BTreeSet<String> = existing_lock
-                    .blocks
-                    .get(&lock_key)
-                    .map(|b| b.reference_features.iter().cloned().collect())
-                    .unwrap_or_default();
-                combined_features.extend(request.requested_features.iter().cloned());
+                // Union with previously locked features AND revalidate every retained feature against
+                // the new manifest version's `optional_features` on upgrades.
+                let mut combined_features: BTreeSet<String> = BTreeSet::new();
+                if let Some(prev) = existing_lock.blocks.get(&lock_key) {
+                    for prior_feat in &prev.reference_features {
+                        if !spec.optional_features.contains(prior_feat) {
+                            return Err(HachiError::InvalidArgument(format!(
+                                "previously locked feature '{prior_feat}' on block '{}' is no longer declared in version {} (available: [{}])",
+                                block.id,
+                                block.version,
+                                spec.optional_features.join(", ")
+                            )));
+                        }
+                        combined_features.insert(prior_feat.clone());
+                    }
+                }
+                combined_features.extend(block_requested_features.iter().cloned());
 
                 let mut normal_feats = Vec::new();
                 let mut target_feats: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -322,20 +363,25 @@ pub fn plan_install(
 
                 // Pin common version/git with default-features = false in [workspace.dependencies].
                 let (ver, git, rev) = match request.reference_source {
-                    ReferenceSourceMode::GitRev => (
-                        None,
-                        Some(
-                            request
-                                .reference_git_override
-                                .clone()
-                                .unwrap_or_else(|| block.provenance.repo.clone()),
-                        ),
-                        Some(block.provenance.rev.clone()),
-                    ),
+                    ReferenceSourceMode::GitRev => {
+                        let effective_git = request
+                            .reference_git_override
+                            .clone()
+                            .unwrap_or_else(|| block.provenance.repo.clone());
+                        ref_source_kind = Some("git-rev".into());
+                        ref_git_url = Some(effective_git.clone());
+                        (
+                            None,
+                            Some(effective_git),
+                            Some(block.provenance.rev.clone()),
+                        )
+                    }
                     ReferenceSourceMode::VersionPin => {
+                        ref_source_kind = Some("version".into());
                         (Some(format!("={}", spec.package_version)), None, None)
                     }
                 };
+                ref_default_features = Some(spec.default_features);
                 new_ws_deps.push(WorkspaceDepSpec::ExternalPinned {
                     name: spec.package_name.clone(),
                     version: ver,
@@ -376,7 +422,7 @@ pub fn plan_install(
                     )));
                 }
                 for mapping in mappings {
-                    let bytes = read_mapped_source(catalog, block, mapping)?;
+                    let bytes = read_verified_mapped_source(catalog, digest, block, mapping)?;
                     let raw = String::from_utf8(bytes).map_err(|_| {
                         HachiError::InvalidManifest(format!(
                             "non-UTF-8 facade '{}'",
@@ -388,6 +434,14 @@ pub fn plan_install(
                 }
             }
             InstallMode::Copy => {
+                // Reject optional Cargo feature flags in `copy` mode (copy mode has no external
+                // reference package dependency edge to carry Cargo feature flags).
+                if let Some(bad_feat) = block_requested_features.first() {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "block '{}' in copy mode does not accept Cargo feature '{bad_feat}'; use reference mode for optional Cargo features",
+                        block.id
+                    )));
+                }
                 let mappings = if use_kernel_port && !block.kernel_copy_files.is_empty() {
                     &block.kernel_copy_files
                 } else {
@@ -400,7 +454,7 @@ pub fn plan_install(
                     )));
                 }
                 for mapping in mappings {
-                    let bytes = read_mapped_source(catalog, block, mapping)?;
+                    let bytes = read_verified_mapped_source(catalog, digest, block, mapping)?;
                     let raw = String::from_utf8(bytes).map_err(|_| {
                         HachiError::InvalidManifest(format!(
                             "non-UTF-8 copy source '{}'",
@@ -419,6 +473,8 @@ pub fn plan_install(
             existing_infra_cargo.as_deref(),
             &infra_pkg,
             &infra_lib,
+            &existing_wiring.workspace_package,
+            &block.msrv,
             &infra_edges,
         )?;
         planned_files.insert(format!("{infra_dir}/Cargo.toml"), infra_cargo);
@@ -486,8 +542,8 @@ pub fn plan_install(
 
         new_owners.push(OwnerEntrySpec {
             owner_key: owner_key.clone(),
-            crate_path: infra_member,
-            package_name: infra_pkg,
+            crate_path: infra_member.clone(),
+            package_name: infra_pkg.clone(),
             block_id: block.id.clone(),
             mode: mode.as_str().to_string(),
             owns_external,
@@ -500,14 +556,15 @@ pub fn plan_install(
             mode: mode.as_str().to_string(),
             slot: slot.clone(),
             used_kernel_port: use_kernel_port,
-            repo: block.provenance.repo.clone(),
+            repo: ref_git_url
+                .clone()
+                .unwrap_or_else(|| block.provenance.repo.clone()),
             rev: block.provenance.rev.clone(),
             distribution_tree_sha256: block.provenance.distribution_tree_sha256.clone(),
             package_name: ref_pkg_name.clone(),
             features: resolved_features.clone(),
         });
 
-        let lock_key = BlocksLock::key(&request.target, &block.id);
         updated_lock.blocks.insert(
             lock_key,
             LockedBlock {
@@ -531,10 +588,15 @@ pub fn plan_install(
                 update_policy: block.provenance.update_policy,
                 reference_package: ref_pkg_name,
                 reference_version: ref_pkg_version,
+                reference_source_kind: ref_source_kind,
+                reference_git_url: ref_git_url,
+                reference_default_features: ref_default_features,
                 reference_features: resolved_features,
                 target_gated_features: resolved_target_gated,
                 installed_members: block_installed_members,
                 owner_key,
+                owner_crate_path: infra_member,
+                owner_package: infra_pkg,
                 files: block_locked_files,
             },
         );
@@ -610,15 +672,56 @@ pub fn plan_install(
     Ok(plan)
 }
 
-fn read_mapped_source(
+/// Reads a mapped template or distribution file and verifies its exact bytes against the
+/// manifest's pinned SHA-256 digest right at read time (eliminating TOCTOU and unhashed reads).
+fn read_verified_mapped_source(
     catalog: &impl CatalogStore,
+    digest: &impl DigestPort,
     block: &BlockManifest,
     mapping: &blocks_domain::model::CopyMapping,
 ) -> Result<Vec<u8>> {
-    match mapping.from {
-        CopySource::Template => catalog.read_template_file(block, &mapping.source),
-        CopySource::Distribution => catalog.read_distribution_file(block, &mapping.source),
+    let (bytes, expected) = match mapping.from {
+        CopySource::Template => {
+            let expected = block
+                .template_files
+                .iter()
+                .find(|f| f.path == mapping.source)
+                .ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "block '{}' maps template file '{}' without a pinned [[template_files]] SHA-256 digest",
+                        block.id, mapping.source
+                    ))
+                })?;
+            (
+                catalog.read_template_file(block, &mapping.source)?,
+                expected,
+            )
+        }
+        CopySource::Distribution => {
+            let expected = block
+                .distribution_files
+                .iter()
+                .find(|f| f.path == mapping.source)
+                .ok_or_else(|| {
+                    HachiError::InvalidManifest(format!(
+                        "block '{}' maps distribution file '{}' without a pinned [[distribution_files]] SHA-256 digest",
+                        block.id, mapping.source
+                    ))
+                })?;
+            (
+                catalog.read_distribution_file(block, &mapping.source)?,
+                expected,
+            )
+        }
+    };
+    let actual = digest.sha256_hex(&bytes);
+    if actual != expected.sha256 {
+        return Err(HachiError::InvalidManifest(format!(
+            "SHA-256 mapped source mismatch for block '{}' file '{}': expected {}, got {actual}",
+            block.id, mapping.source, expected.sha256
+        )));
     }
+    Ok(bytes)
 }
 
 fn validate_block_compatibility(block: &BlockManifest, request: &InstallRequest) -> Result<()> {
@@ -722,23 +825,13 @@ pub fn verify_block_integrity(
         )));
     }
 
-    let first_probe = catalog.read_distribution_file(block, &block.distribution_files[0].path);
-    if !require_distribution && first_probe.is_err() {
+    let has_bundle = catalog.has_distribution_bundle(block)?;
+    if !require_distribution && !has_bundle {
         return Ok(());
     }
     let mut dist_entries = Vec::with_capacity(block.distribution_files.len());
-    for (idx, expected) in block.distribution_files.iter().enumerate() {
-        let bytes = if idx == 0 {
-            first_probe.as_ref().map_err(|e| {
-                HachiError::InvalidManifest(format!(
-                    "distribution verification failed for '{}': {e}",
-                    block.id
-                ))
-            })?;
-            catalog.read_distribution_file(block, &expected.path)?
-        } else {
-            catalog.read_distribution_file(block, &expected.path)?
-        };
+    for expected in &block.distribution_files {
+        let bytes = catalog.read_distribution_file(block, &expected.path)?;
         let actual = digest.sha256_hex(&bytes);
         if actual != expected.sha256 {
             return Err(HachiError::InvalidManifest(format!(

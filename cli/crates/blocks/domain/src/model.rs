@@ -138,6 +138,8 @@ impl BlockAvailability {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogIndexEntry {
     pub source_kind: CatalogSourceKind,
+    /// Exact directory root for External / ProjectLocal layers (None for held Stack lease).
+    pub source_root: Option<String>,
     pub id: String,
     pub version: String,
     pub manifest_path: String,
@@ -177,6 +179,8 @@ pub struct CatalogSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockProvenance {
     pub source_kind: CatalogSourceKind,
+    /// Exact directory root for External / ProjectLocal layers (None for held Stack lease).
+    pub source_root: Option<String>,
     pub repo: String,
     pub subdir: String,
     pub tag: String,
@@ -299,7 +303,15 @@ impl BlockManifest {
                 return Err("cannot install a catalog block in create mode".into());
             }
             Some(explicit) => explicit,
-            None => self.default_mode,
+            None => {
+                if self.default_mode == InstallMode::Create {
+                    return Err(format!(
+                        "block '{}' declares invalid default_mode 'create'",
+                        self.id
+                    ));
+                }
+                self.default_mode
+            }
         };
         if !self.supported_modes.contains(&mode) {
             let supported = self
@@ -370,10 +382,15 @@ pub struct LockedBlock {
     pub update_policy: UpdatePolicy,
     pub reference_package: Option<String>,
     pub reference_version: Option<String>,
+    pub reference_source_kind: Option<String>,
+    pub reference_git_url: Option<String>,
+    pub reference_default_features: Option<bool>,
     pub reference_features: Vec<String>,
     pub target_gated_features: BTreeMap<String, String>,
     pub installed_members: Vec<String>,
     pub owner_key: String,
+    pub owner_crate_path: String,
+    pub owner_package: String,
     pub files: Vec<LockedFile>,
 }
 

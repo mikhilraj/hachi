@@ -1,6 +1,6 @@
 //! Purpose: Exposes the single-owner infrastructure clock facade wrapping the pinned
-//! external hachi-clock-infrastructure package behind the workspace's own domain clock
-//! port so no other crate imports the external package directly.
+//! external hachi-clock package behind this workspace's own domain clock port so no other
+//! crate imports the external package directly across module boundaries.
 //!
 //! Stakeholders:
 //! Created_on: 20th-Dec-2026
@@ -15,7 +15,7 @@
 /*
 Purpose: Declares the adapters submodule containing the thin single-owner clock facade
 that delegates host-time observation and deterministic testing to the pinned external
-hachi-clock-infrastructure package without leaking foreign domain types.
+hachi-clock package cleanly without leaking foreign domain types upward.
 
 Stakeholders:
 Created_on: 20th-Dec-2026

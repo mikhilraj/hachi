@@ -356,6 +356,13 @@ impl McpServer {
                         ));
                     }
                 };
+                let limit = opt_uint("limit", 1)?.unwrap_or(10);
+                if limit > blocks_application::domain::search::SearchQuery::MAX_LIMIT {
+                    return Err(ToolCallError::InvalidParams(format!(
+                        "limit must be in 1..={} (got {limit})",
+                        blocks_application::domain::search::SearchQuery::MAX_LIMIT
+                    )));
+                }
                 let query = blocks_application::domain::search::SearchQuery {
                     query: opt_str("query")?.unwrap_or_default().to_owned(),
                     target: opt_str("target")?.map(str::to_owned),
@@ -369,12 +376,11 @@ impl McpServer {
                     installable_only,
                     required_features: str_vec("features")?,
                     cursor: opt_str("cursor")?.map(str::to_owned),
-                    limit: opt_uint("limit", 1)?.unwrap_or(10),
+                    limit,
                     max_bytes: max_bytes()?,
                 };
                 let text = crate::blocks::mcp_search(
                     repo,
-                    offline,
                     query,
                     path_vec("extra_catalogs")?,
                     path_vec("cache_dirs")?,
@@ -394,7 +400,6 @@ impl McpServer {
                     };
                 let val = crate::blocks::mcp_show(
                     repo,
-                    offline,
                     id,
                     path_vec("extra_catalogs")?,
                     path_vec("cache_dirs")?,
@@ -432,7 +437,6 @@ impl McpServer {
                 let (val, ok) = crate::blocks::mcp_install_preview(
                     &self.graphs,
                     repo,
-                    offline,
                     req,
                     path_vec("extra_catalogs")?,
                     path_vec("cache_dirs")?,
@@ -454,7 +458,6 @@ impl McpServer {
                     };
                 let (val, ok) = crate::blocks::mcp_verify(
                     repo,
-                    offline,
                     path_vec("extra_catalogs")?,
                     path_vec("cache_dirs")?,
                 )

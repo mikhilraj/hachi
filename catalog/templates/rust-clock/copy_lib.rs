@@ -14,8 +14,8 @@
 
 /*
 Purpose: Declares the adapters submodule grouping the verified copied wall-clock provider
-primitives and concrete SystemClock and FixedClock adapters implementing the workspace's
-domain clock port.
+primitives and concrete SystemClock and FixedClock adapters implementing this workspace's
+domain clock port strictly inside the shared infrastructure boundary with zero external dependencies.
 
 Stakeholders:
 Created_on: 20th-Dec-2026

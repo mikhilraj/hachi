@@ -17,8 +17,8 @@ use {{domain_crate}}::{ClockError, ClockPort, Timestamp};
 
 /*
 Purpose: Live system-clock adapter bridging locally copied StdWallClock into this
-workspace's domain ClockPort interface while confining std::time::SystemTime strictly
-within the shared infrastructure crate boundary.
+workspace's domain ClockPort interface while confining std::time::SystemTime access and
+provider error translation strictly within the shared infrastructure crate boundary.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -176,9 +176,9 @@ impl FixedClock {
 
 impl ClockPort for FixedClock {
     /*
-    Purpose: Reads the current simulated UTC millisecond timestamp from FixedWallClock
-    and converts it into this workspace's local domain Timestamp without performing any
-    operating-system calls.
+    Purpose: Reads the current simulated UTC millisecond timestamp from the locally copied
+    FixedWallClock primitive and converts it into this workspace's local domain Timestamp
+    value object cleanly without performing any operating-system clock calls.
 
     Returns:
     Result<Timestamp, ClockError> holding the current simulated UTC timestamp.

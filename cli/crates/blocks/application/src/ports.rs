@@ -41,13 +41,36 @@ pub struct OwnerEntrySpec {
     pub notice_sha256: Option<String>,
 }
 
-/// Observed live Cargo & owner wiring for one installed block (used by `verify`).
+/// Which `[workspace.package]` fields the consumer workspace actually defines for inheritance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WorkspacePackageFields {
+    pub has_version: bool,
+    pub has_edition: bool,
+    pub has_rust_version: bool,
+    pub has_license: bool,
+}
+
+/// Observed live Cargo & owner wiring for one installed block (used by `verify` and install).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
     pub workspace_members: Vec<String>,
+    pub workspace_package: WorkspacePackageFields,
     pub workspace_dep_keys: BTreeMap<String, WorkspaceDepObserved>,
-    pub crate_dep_edges: BTreeMap<String, Vec<String>>,
+    pub crate_dep_edges: BTreeMap<String, Vec<CrateDepObserved>>,
     pub owner_entries: BTreeMap<String, OwnerEntryObserved>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CrateDepObserved {
+    pub key: String,
+    pub workspace: bool,
+    pub version: Option<String>,
+    pub git: Option<String>,
+    pub rev: Option<String>,
+    pub path: Option<String>,
+    pub package_alias: Option<String>,
+    pub features: Vec<String>,
+    pub target_cfg: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -58,6 +81,7 @@ pub struct WorkspaceDepObserved {
     pub path: Option<String>,
     pub package_alias: Option<String>,
     pub default_features: Option<bool>,
+    pub features: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -74,6 +98,7 @@ pub trait CatalogStore {
     fn load_index(&self) -> Result<CatalogSnapshot>;
     fn load_manifest(&self, id: &str) -> Result<BlockManifest>;
     fn read_template_file(&self, block: &BlockManifest, rel_path: &str) -> Result<Vec<u8>>;
+    fn has_distribution_bundle(&self, block: &BlockManifest) -> Result<bool>;
     fn read_distribution_file(&self, block: &BlockManifest, rel_path: &str) -> Result<Vec<u8>>;
 }
 
@@ -97,6 +122,8 @@ pub trait WorkspaceStore {
         existing_cargo_toml: Option<&str>,
         package_name: &str,
         lib_name: &str,
+        ws_package: &WorkspacePackageFields,
+        fallback_msrv: &str,
         edges: &[CrateDepEdgeSpec],
     ) -> Result<String>;
     fn patch_dependency_owners_non_destructive(

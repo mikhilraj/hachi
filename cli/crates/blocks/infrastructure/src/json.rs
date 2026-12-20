@@ -6,34 +6,84 @@ use blocks_domain::plan::BlockInstallPlan;
 use blocks_domain::search::{SearchResponse, format_cursor};
 use shared_serialization_infrastructure::serde_json::{self, Value, json};
 
+/// UTF-8 char-boundary safe truncation appending `"..."` when shortened.
+fn truncate_utf8(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        return;
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str("...");
+}
+
+/// Set `payload["budget"]["used_bytes"]` to the exact UTF-8 byte length of its serialized JSON
+/// via fixed-point convergence, returning `Some(encoded)` iff `encoded.len() <= cap`.
+fn try_encode_exact(payload: &mut Value, cap: usize) -> Option<String> {
+    let mut len = 0usize;
+    for _ in 0..4 {
+        payload["budget"]["used_bytes"] = json!(len);
+        let encoded = serde_json::to_string(payload).ok()?;
+        if encoded.len() == len {
+            return (encoded.len() <= cap).then_some(encoded);
+        }
+        len = encoded.len();
+    }
+    None
+}
+
 /// Encode `SearchResponse` into compact JSON strictly guaranteed `<= max_bytes`
-/// (including escaping, first hit, local_owners, folded exclusions, cursor, and guidance).
+/// with UTF-8 safe trimming, forward progress guarantee (never dropping the first hit due to
+/// echoed long query/guidance text, never emitting a zero-progress cursor), and exact `used_bytes`.
 pub fn encode_search_bounded(res: &SearchResponse, max_bytes: usize) -> String {
     let cap = max_bytes.max(512);
     let mut hits = res.hits.clone();
     let mut local_owners = res.local_owners.clone();
     let mut excluded_by_reason = res.excluded_by_reason.clone();
     let mut warnings = res.warnings.clone();
+    let mut query_text = res.query.clone();
     let mut guidance = res.guidance.clone();
     let mut trim_level: u8 = 0;
+
+    // Never allow echoed query text to starve hits under a tight 1 KiB budget.
+    if query_text.len() > 128 {
+        truncate_utf8(&mut query_text, 128);
+    }
 
     loop {
         let truncated = res.truncated
             || hits.len() < res.hits.len()
             || local_owners.len() < res.local_owners.len()
-            || trim_level > 0;
-        let next_cursor = if res.offset + hits.len() < res.matched {
-            Some(format_cursor(
-                &res.catalog_snapshot,
-                res.offset + hits.len(),
-            ))
+            || trim_level > 0
+            || query_text.len() < res.query.len();
+        // Progress guarantee: NEVER emit a cursor unless at least one hit was returned (`hits.len() > 0`)!
+        let next_cursor = if !hits.is_empty() && res.offset + hits.len() < res.matched {
+            Some(format_cursor(&res.cursor_scope, res.offset + hits.len()))
         } else {
-            res.next_cursor.clone()
+            None
         };
 
         let hits_json: Vec<Value> = hits
             .iter()
             .map(|h| {
+                if trim_level >= 4 {
+                    return json!({
+                        "id": h.id,
+                        "version": h.version,
+                        "availability": h.availability.as_str(),
+                        "recommended_mode": h.recommended_mode.as_str(),
+                    });
+                }
                 let mut obj = json!({
                     "id": h.id,
                     "version": h.version,
@@ -88,7 +138,7 @@ pub fn encode_search_bounded(res: &SearchResponse, max_bytes: usize) -> String {
 
         let mut payload = json!({
             "catalog_snapshot": res.catalog_snapshot,
-            "query": res.query,
+            "query": query_text,
             "total_catalog_blocks": res.total_catalog_blocks,
             "matched": res.matched,
             "returned": hits.len(),
@@ -109,26 +159,16 @@ pub fn encode_search_bounded(res: &SearchResponse, max_bytes: usize) -> String {
             },
         });
 
-        let encoded = serde_json::to_string(&payload).unwrap_or_default();
-        // Account for exact digit count of `used_bytes`.
-        let final_len = encoded.len().saturating_add(6);
-        if final_len <= cap {
-            payload["budget"]["used_bytes"] = json!(encoded.len());
-            let mut out = serde_json::to_string(&payload).unwrap_or_default();
-            if out.len() <= cap {
-                // Recompute once if digit count shifted.
-                payload["budget"]["used_bytes"] = json!(out.len());
-                out = serde_json::to_string(&payload).unwrap_or_default();
-                if out.len() <= cap {
-                    return out;
-                }
-            }
+        if let Some(encoded) = try_encode_exact(&mut payload, cap) {
+            return encoded;
         }
 
-        // Progressive deterministic shedding to strictly satisfy `out.len() <= cap`.
+        // Progressive deterministic shedding preserving at least 1 hit whenever `matched > 0`!
         if hits.len() > 1 {
             hits.pop();
-        } else if trim_level < 3 {
+        } else if query_text.len() > 32 {
+            truncate_utf8(&mut query_text, 32);
+        } else if trim_level < 4 {
             trim_level += 1;
         } else if !excluded_by_reason.is_empty() {
             excluded_by_reason.clear();
@@ -136,25 +176,217 @@ pub fn encode_search_bounded(res: &SearchResponse, max_bytes: usize) -> String {
             warnings.clear();
         } else if local_owners.len() > 1 {
             local_owners.pop();
-        } else if guidance.len() > 64 {
-            guidance.truncate(60);
-            guidance.push_str("...");
-        } else if !hits.is_empty() {
-            hits.pop();
+        } else if guidance.len() > 48 {
+            truncate_utf8(&mut guidance, 48);
         } else if !local_owners.is_empty() {
             local_owners.pop();
+        } else if !hits.is_empty() {
+            hits.pop();
         } else {
-            // Minimal guaranteed-valid JSON envelope within `cap`.
-            let minimal = json!({
+            // Minimal guaranteed-valid JSON envelope retaining `hits`, `next_cursor`, and exact `used_bytes`.
+            let mut minimal = json!({
                 "catalog_snapshot": &res.catalog_snapshot[..res.catalog_snapshot.len().min(16)],
                 "matched": res.matched,
                 "returned": 0,
+                "hits": [],
+                "next_cursor": Value::Null,
                 "excluded_count": res.excluded_count,
                 "recommended_action": res.recommended_action,
-                "budget": { "max_bytes": cap, "truncated": true },
+                "budget": { "max_bytes": cap, "used_bytes": 0, "truncated": true },
             });
-            return serde_json::to_string(&minimal).unwrap_or_default();
+            return try_encode_exact(&mut minimal, cap)
+                .unwrap_or_else(|| serde_json::to_string(&minimal).unwrap_or_default());
         }
+    }
+}
+
+/// Attach workflow `guidance` to an already-encoded `hachi_blocks_search` JSON payload while
+/// preserving its strict `budget.max_bytes` cap and exact `budget.used_bytes == encoded.len()`.
+pub fn attach_search_guidance(mut value: Value, guidance: Value) -> String {
+    let cap = value["budget"]["max_bytes"]
+        .as_u64()
+        .map(|n| n as usize)
+        .unwrap_or(16_384)
+        .max(512);
+    value["guidance"] = guidance;
+    if let Some(encoded) = try_encode_exact(&mut value, cap) {
+        return encoded;
+    }
+
+    value["budget"]["truncated"] = json!(true);
+    // Trim overly long workflow start repo_dir/arguments if needed first.
+    if value["guidance"]["next_step"]["tool"] == "hachi_workflow_start" {
+        let args = &mut value["guidance"]["next_step"]["arguments"];
+        *args = json!({
+            "workflow": args["workflow"],
+            "scope": "repository",
+            "repo_dir": args["repo_dir"],
+        });
+        if let Some(encoded) = try_encode_exact(&mut value, cap) {
+            return encoded;
+        }
+        if serde_json::to_string(&value["guidance"])
+            .map(|s| s.len())
+            .unwrap_or(0)
+            > cap / 2
+            && let Some(next) = value["guidance"]["next_step"].as_object_mut()
+        {
+            if let Some(a) = next.get_mut("arguments").and_then(Value::as_object_mut) {
+                a.remove("repo_dir");
+            }
+            next.insert(
+                "rationale".into(),
+                json!("Supply the original repo_dir to start."),
+            );
+            if let Some(encoded) = try_encode_exact(&mut value, cap) {
+                return encoded;
+            }
+        }
+    }
+
+    // Shed optional query/hit/auxiliary text before dropping hits, keeping exact `used_bytes`.
+    let trim_field_str = |v: &mut Value, key: &str, max_len: usize| -> bool {
+        if let Some(s) = v.get(key).and_then(Value::as_str)
+            && s.len() > max_len
+        {
+            let mut copy = s.to_owned();
+            truncate_utf8(&mut copy, max_len);
+            v[key] = json!(copy);
+            return true;
+        }
+        false
+    };
+
+    let strip_hit_keys = |v: &mut Value, keys: &[&str]| -> bool {
+        let mut changed = false;
+        if let Some(hits) = v.get_mut("hits").and_then(Value::as_array_mut) {
+            for hit in hits {
+                if let Some(obj) = hit.as_object_mut() {
+                    for &k in keys {
+                        if obj.remove(k).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    };
+
+    loop {
+        if let Some(encoded) = try_encode_exact(&mut value, cap) {
+            return encoded;
+        }
+        if trim_field_str(&mut value, "query", 32) {
+            continue;
+        }
+        if strip_hit_keys(&mut value, &["why"]) {
+            continue;
+        }
+        if strip_hit_keys(&mut value, &["summary"]) {
+            continue;
+        }
+        if strip_hit_keys(
+            &mut value,
+            &[
+                "title",
+                "targets",
+                "features",
+                "reuse_kernel_port",
+                "source_kind",
+            ],
+        ) {
+            continue;
+        }
+        if value
+            .get("excluded_by_reason")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            value["excluded_by_reason"] = json!({});
+            continue;
+        }
+        if value
+            .get("warnings")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            value["warnings"] = json!([]);
+            continue;
+        }
+        if trim_field_str(&mut value, "adoption_guidance", 48) {
+            continue;
+        }
+        if value
+            .get("local_owners")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            value["local_owners"].as_array_mut().unwrap().pop();
+            continue;
+        }
+        if strip_hit_keys(
+            &mut value,
+            &[
+                "capability",
+                "layer",
+                "provider",
+                "msrv",
+                "license",
+                "score",
+            ],
+        ) {
+            continue;
+        }
+        if value
+            .get("hits")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() > 1)
+        {
+            value["hits"].as_array_mut().unwrap().pop();
+            let remaining = value["hits"].as_array().unwrap().len();
+            value["returned"] = json!(remaining);
+            if let Some(cursor_str) = value["next_cursor"].as_str().map(str::to_owned)
+                && let Some((prefix, off)) = cursor_str.rsplit_once(':')
+                && let Ok(n) = off.parse::<usize>()
+                && n > 1
+            {
+                value["next_cursor"] = json!(format!("{prefix}:{}", n - 1));
+            }
+            continue;
+        }
+        if value
+            .get("hits")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            value["hits"] = json!([]);
+            value["returned"] = json!(0);
+            value["next_cursor"] = Value::Null;
+            continue;
+        }
+        // Final minimal fallback preserving guidance + exact `used_bytes`.
+        let mut minimal = json!({
+            "catalog_snapshot": value["catalog_snapshot"].as_str().map(|s| &s[..s.len().min(16)]).unwrap_or(""),
+            "matched": value["matched"],
+            "returned": 0,
+            "hits": [],
+            "next_cursor": Value::Null,
+            "excluded_count": value["excluded_count"],
+            "recommended_action": value["recommended_action"],
+            "guidance": value["guidance"],
+            "budget": { "max_bytes": cap, "used_bytes": 0, "truncated": true },
+        });
+        if let Some(encoded) = try_encode_exact(&mut minimal, cap) {
+            return encoded;
+        }
+        // If even guidance alone exceeded a very small cap, strip guidance next_step arguments.
+        if let Some(next) = minimal["guidance"]["next_step"].as_object_mut() {
+            next.remove("arguments");
+            next.remove("rationale");
+        }
+        return try_encode_exact(&mut minimal, cap)
+            .unwrap_or_else(|| serde_json::to_string(&minimal).unwrap_or_default());
     }
 }
 

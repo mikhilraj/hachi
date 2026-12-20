@@ -3,8 +3,8 @@
 use crate::catalog_fs::read_dir_string_optional;
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
-    CrateDepEdgeSpec, OwnerEntryObserved, OwnerEntrySpec, WorkspaceDepObserved, WorkspaceDepSpec,
-    WorkspaceStore, WorkspaceWiringSnapshot,
+    CrateDepEdgeSpec, CrateDepObserved, OwnerEntryObserved, OwnerEntrySpec, WorkspaceDepObserved,
+    WorkspaceDepSpec, WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
     BlocksLock, CatalogSourceKind, InstallMode, LocalOwner, LockedBlock, LockedFile, UpdatePolicy,
@@ -304,12 +304,34 @@ impl WorkspaceStore for FsWorkspaceStore {
         existing_cargo_toml: Option<&str>,
         package_name: &str,
         lib_name: &str,
+        ws_package: &WorkspacePackageFields,
+        fallback_msrv: &str,
         edges: &[CrateDepEdgeSpec],
     ) -> Result<String> {
         let base = existing_cargo_toml.map(str::to_string).unwrap_or_else(|| {
-            format!(
-                "[package]\nname = \"{package_name}\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\nlicense.workspace = true\npublish = false\n\n[lib]\nname = \"{lib_name}\"\n"
-            )
+            let mut manifest = format!("[package]\nname = \"{package_name}\"\n");
+            if ws_package.has_version {
+                manifest.push_str("version.workspace = true\n");
+            } else {
+                manifest.push_str("version = \"0.1.0\"\n");
+            }
+            if ws_package.has_edition {
+                manifest.push_str("edition.workspace = true\n");
+            } else {
+                manifest.push_str("edition = \"2024\"\n");
+            }
+            if ws_package.has_rust_version {
+                manifest.push_str("rust-version.workspace = true\n");
+            } else if !fallback_msrv.is_empty() {
+                manifest.push_str(&format!("rust-version = \"{fallback_msrv}\"\n"));
+            }
+            if ws_package.has_license {
+                manifest.push_str("license.workspace = true\n");
+            }
+            manifest.push_str(&format!(
+                "publish = false\n\n[lib]\nname = \"{lib_name}\"\n"
+            ));
+            manifest
         });
         let mut doc = base.parse::<toml_edit::DocumentMut>().map_err(|e| {
             HachiError::InvalidManifest(format!("crate Cargo.toml parse error: {e}"))
@@ -441,6 +463,14 @@ impl WorkspaceStore for FsWorkspaceStore {
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect();
             }
+            if let Some(pkg) = ws.get("package").and_then(toml::Value::as_table) {
+                snap.workspace_package = WorkspacePackageFields {
+                    has_version: pkg.contains_key("version"),
+                    has_edition: pkg.contains_key("edition"),
+                    has_rust_version: pkg.contains_key("rust-version"),
+                    has_license: pkg.contains_key("license"),
+                };
+            }
             if let Some(deps) = ws.get("dependencies").and_then(toml::Value::as_table) {
                 for (k, v) in deps {
                     let obs = match v {
@@ -472,11 +502,45 @@ impl WorkspaceStore for FsWorkspaceStore {
                             default_features: tbl
                                 .get("default-features")
                                 .and_then(toml::Value::as_bool),
+                            features: tbl
+                                .get("features")
+                                .and_then(toml::Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| x.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                         },
                         _ => WorkspaceDepObserved::default(),
                     };
                     snap.workspace_dep_keys.insert(k.clone(), obs);
                 }
+            }
+        }
+
+        // Inspect each workspace member's Cargo.toml `[dependencies]` and `[target.*.dependencies]` edges.
+        for member in &snap.workspace_members {
+            let crate_cargo_rel = format!("{workspace_root}/{member}/Cargo.toml");
+            if let Some(raw) = self.read_file(&crate_cargo_rel)?
+                && let Ok(table) = raw.parse::<toml::Table>()
+            {
+                let mut edges = Vec::new();
+                if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
+                    collect_observed_crate_edges(deps, None, &mut edges);
+                }
+                if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+                    for (cfg, cfg_val) in targets {
+                        if let Some(deps) = cfg_val
+                            .as_table()
+                            .and_then(|t| t.get("dependencies"))
+                            .and_then(toml::Value::as_table)
+                        {
+                            collect_observed_crate_edges(deps, Some(cfg.clone()), &mut edges);
+                        }
+                    }
+                }
+                snap.crate_dep_edges.insert(member.clone(), edges);
             }
         }
 
@@ -522,6 +586,62 @@ impl WorkspaceStore for FsWorkspaceStore {
         }
 
         Ok(snap)
+    }
+}
+
+fn collect_observed_crate_edges(
+    deps: &toml::Table,
+    target_cfg: Option<String>,
+    out: &mut Vec<CrateDepObserved>,
+) {
+    for (k, v) in deps {
+        let obs = match v {
+            toml::Value::String(ver) => CrateDepObserved {
+                key: k.clone(),
+                version: Some(ver.clone()),
+                target_cfg: target_cfg.clone(),
+                ..Default::default()
+            },
+            toml::Value::Table(tbl) => CrateDepObserved {
+                key: k.clone(),
+                workspace: tbl
+                    .get("workspace")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false),
+                version: tbl
+                    .get("version")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string),
+                git: tbl
+                    .get("git")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string),
+                rev: tbl
+                    .get("rev")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string),
+                path: tbl
+                    .get("path")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string),
+                package_alias: tbl
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string),
+                features: tbl
+                    .get("features")
+                    .and_then(toml::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                target_cfg: target_cfg.clone(),
+            },
+            _ => continue,
+        };
+        out.push(obs);
     }
 }
 
@@ -644,6 +764,12 @@ struct RawLockedBlock {
     reference_package: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_source_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_git_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_default_features: Option<bool>,
     #[serde(default)]
     reference_features: Vec<String>,
     #[serde(default)]
@@ -652,6 +778,10 @@ struct RawLockedBlock {
     installed_members: Vec<String>,
     #[serde(default)]
     owner_key: String,
+    #[serde(default)]
+    owner_crate_path: String,
+    #[serde(default)]
+    owner_package: String,
     #[serde(default)]
     files: Vec<RawLockedFile>,
 }
@@ -690,10 +820,15 @@ impl RawBlocksLock {
                     update_policy: v.update_policy.as_str().to_string(),
                     reference_package: v.reference_package.clone(),
                     reference_version: v.reference_version.clone(),
+                    reference_source_kind: v.reference_source_kind.clone(),
+                    reference_git_url: v.reference_git_url.clone(),
+                    reference_default_features: v.reference_default_features,
                     reference_features: v.reference_features.clone(),
                     target_gated_features: v.target_gated_features.clone(),
                     installed_members: v.installed_members.clone(),
                     owner_key: v.owner_key.clone(),
+                    owner_crate_path: v.owner_crate_path.clone(),
+                    owner_package: v.owner_package.clone(),
                     files: v
                         .files
                         .iter()
@@ -752,10 +887,15 @@ impl RawBlocksLock {
                     update_policy,
                     reference_package: v.reference_package,
                     reference_version: v.reference_version,
+                    reference_source_kind: v.reference_source_kind,
+                    reference_git_url: v.reference_git_url,
+                    reference_default_features: v.reference_default_features,
                     reference_features: v.reference_features,
                     target_gated_features: v.target_gated_features,
                     installed_members: v.installed_members,
                     owner_key: v.owner_key,
+                    owner_crate_path: v.owner_crate_path,
+                    owner_package: v.owner_package,
                     files: v
                         .files
                         .into_iter()

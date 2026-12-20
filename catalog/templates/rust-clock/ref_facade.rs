@@ -37,9 +37,9 @@ pub struct SystemClock {
 
 impl SystemClock {
     /*
-    Purpose: Constructs a zero-sized live SystemClock single-owner facade delegating to
-    StdWallClock so composition roots obtain host wall-clock time without importing
-    external provider crates directly.
+    Purpose: Constructs a zero-sized live SystemClock single-owner facade delegating
+    operating-system wall-clock reads to StdWallClock so composition roots obtain UTC
+    wall-clock timestamps cleanly without importing external provider crates directly.
 
     Returns:
     Self representing the constructed live SystemClock facade.
@@ -98,9 +98,9 @@ impl ClockPort for SystemClock {
 }
 
 /*
-Purpose: Deterministic atomic test-clock facade wrapping hachi_clock::FixedWallClock
-and implementing this workspace's local ClockPort trait for repeatable unit and integration
-testing without touching host system time.
+Purpose: Deterministic atomic test-clock facade wrapping the pinned hachi_clock::FixedWallClock
+primitive and implementing this workspace's local ClockPort trait for repeatable unit and
+integration testing across threads without touching host operating-system time.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -176,9 +176,9 @@ impl FixedClock {
 
 impl ClockPort for FixedClock {
     /*
-    Purpose: Reads the current simulated UTC millisecond timestamp from FixedWallClock
-    and converts it into this workspace's local domain Timestamp without performing any
-    operating-system calls.
+    Purpose: Reads the current simulated UTC millisecond timestamp from the pinned
+    FixedWallClock primitive and converts it into this workspace's local domain Timestamp
+    value object cleanly without performing any operating-system clock calls.
 
     Returns:
     Result<Timestamp, ClockError> holding the current simulated UTC timestamp.

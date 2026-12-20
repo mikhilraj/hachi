@@ -1541,7 +1541,7 @@ pub fn project_context_with<C>(
         "1. Inspect local owners first (`hachi_blocks_search` returns matching local workspace owners; if sufficient, reuse without adding packages).".to_owned(),
         "2. Search the pinned catalog (`hachi_blocks_search`) with target, MSRV, license, and feature filters under a strict byte cap.".to_owned(),
         "3. Inspect chosen block metadata (`hachi_blocks_show`), preview a `hachi.change_plan/v1` (`hachi_blocks_install`), apply once via transactional `hachi_apply_plan`, and verify (`hachi_blocks_verify` + `hachi boundaries` + `hachi module-files`).".to_owned(),
-        "4. Fall back to `hachi_scaffold` (`create` mode) only when no compatible catalog block fits; start guided checks via `hachi_workflow_start(workflow=\"blocks\")`.".to_owned(),
+        "4. Fall back to `hachi_scaffold` (`create` mode) only when no compatible catalog block fits; start guided checks via `hachi_workflow_start(workflow=\"blocks\", scope=\"repository\")`.".to_owned(),
     ];
     budget.charge_all(capability_workflow.iter().map(String::as_str))?;
 

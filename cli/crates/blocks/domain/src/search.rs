@@ -8,7 +8,7 @@ use crate::semver::msrv_compatible;
 use shared_kernel_domain::error::{HachiError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SearchQuery {
     pub query: String,
     pub target: Option<String>,
@@ -26,11 +26,100 @@ pub struct SearchQuery {
     pub max_bytes: usize,
 }
 
+impl Default for SearchQuery {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            target: None,
+            language: None,
+            layer: None,
+            role: None,
+            provider: None,
+            msrv: None,
+            license_allowlist: Vec::new(),
+            mode: None,
+            installable_only: false,
+            required_features: Vec::new(),
+            cursor: None,
+            limit: Self::DEFAULT_LIMIT,
+            max_bytes: Self::DEFAULT_MAX_BYTES,
+        }
+    }
+}
+
 impl SearchQuery {
     pub const DEFAULT_LIMIT: usize = 10;
+    pub const MIN_LIMIT: usize = 1;
+    pub const MAX_LIMIT: usize = 100;
     pub const DEFAULT_MAX_BYTES: usize = 16_384;
     pub const MIN_MAX_BYTES: usize = 1_024;
     pub const MAX_MAX_BYTES: usize = 65_536;
+
+    pub fn validate(&self) -> Result<()> {
+        if !(Self::MIN_LIMIT..=Self::MAX_LIMIT).contains(&self.limit) {
+            return Err(HachiError::InvalidArgument(format!(
+                "limit must be in {}..={} (got {})",
+                Self::MIN_LIMIT,
+                Self::MAX_LIMIT,
+                self.limit
+            )));
+        }
+        if !(Self::MIN_MAX_BYTES..=Self::MAX_MAX_BYTES).contains(&self.max_bytes) {
+            return Err(HachiError::InvalidArgument(format!(
+                "max_bytes must be in {}..={} (got {})",
+                Self::MIN_MAX_BYTES,
+                Self::MAX_MAX_BYTES,
+                self.max_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Canonical serialized filter/query key used to bind continuation cursors to the exact search.
+    pub fn canonical_scope_key(
+        &self,
+        catalog_snapshot: &str,
+        local_view: &WorkspaceLocalView,
+        installed_ids: &BTreeSet<String>,
+    ) -> String {
+        let mut licenses = self.license_allowlist.clone();
+        licenses.sort();
+        let mut features = self.required_features.clone();
+        features.sort();
+        let mut owners: Vec<String> = local_view
+            .owners
+            .iter()
+            .map(|o| {
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    o.target,
+                    o.slot,
+                    o.layer,
+                    o.crate_path,
+                    o.owns_external.join(",")
+                )
+            })
+            .collect();
+        owners.sort();
+        let installed: Vec<&str> = installed_ids.iter().map(String::as_str).collect();
+        format!(
+            "snap={catalog_snapshot}|q={}|t={}|lang={}|layer={}|role={}|prov={}|msrv={}|lic={}|mode={}|inst={}|feat={}|k={}|owners={}|lock={}",
+            self.query.trim().to_ascii_lowercase(),
+            self.target.as_deref().unwrap_or(""),
+            self.language.as_deref().unwrap_or("").to_ascii_lowercase(),
+            self.layer.as_deref().unwrap_or("").to_ascii_lowercase(),
+            self.role.map(|r| r.as_str()).unwrap_or(""),
+            self.provider.as_deref().unwrap_or("").to_ascii_lowercase(),
+            self.msrv.as_deref().unwrap_or(""),
+            licenses.join(","),
+            self.mode.map(|m| m.as_str()).unwrap_or(""),
+            self.installable_only,
+            features.join(","),
+            local_view.has_shared_kernel_domain,
+            owners.join(";"),
+            installed.join(","),
+        )
+    }
 }
 
 /// One ranked catalog hit with availability status and concise scoring reasons.
@@ -72,6 +161,8 @@ pub struct FallbackAdvice {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchResponse {
     pub catalog_snapshot: String,
+    /// Exact snapshot + normalized query/filter/local-owner cursor binding token.
+    pub cursor_scope: String,
     pub query: String,
     pub total_catalog_blocks: usize,
     pub matched: usize,
@@ -249,14 +340,21 @@ pub fn search_snapshot(
     local_view: &WorkspaceLocalView,
     installed_ids: &BTreeSet<String>,
     query: &SearchQuery,
+    cursor_scope_hash: &str,
 ) -> Result<SearchResponse> {
+    query.validate()?;
     let limit = if query.limit == 0 {
         SearchQuery::DEFAULT_LIMIT
     } else {
         query.limit
     };
+    let cursor_scope = if cursor_scope_hash.is_empty() {
+        snapshot.index_sha256.clone()
+    } else {
+        cursor_scope_hash.to_string()
+    };
     let offset = match &query.cursor {
-        Some(raw) => parse_cursor(raw, &snapshot.index_sha256)?,
+        Some(raw) => parse_cursor(raw, &cursor_scope)?,
         None => 0,
     };
 
@@ -269,27 +367,11 @@ pub fn search_snapshot(
         .cloned()
         .collect();
 
-    // Step 1: Discover matching workspace-local owners first.
+    // Step 1: Discover matching workspace-local owners FIRST, honoring ALL active constraints!
     let local_owners: Vec<LocalOwner> = local_view
         .owners
         .iter()
-        .filter(|owner| {
-            if let Some(target) = &query.target
-                && !owner.is_kernel_port
-                && &owner.target != target
-            {
-                return false;
-            }
-            if direct_tokens.is_empty() {
-                return true;
-            }
-            let owner_terms: BTreeSet<String> = tokenize(&owner.slot)
-                .into_iter()
-                .chain(tokenize(&owner.package_name))
-                .chain(owner.owns_external.iter().flat_map(|e| tokenize(e)))
-                .collect();
-            owner_terms.iter().any(|t| all_intent_tokens.contains(t))
-        })
+        .filter(|owner| local_owner_matches(owner, query, &direct_tokens, &all_intent_tokens))
         .cloned()
         .collect();
 
@@ -355,7 +437,8 @@ pub fn search_snapshot(
     let page: Vec<SearchHit> = scored.into_iter().skip(offset).take(limit).collect();
     let returned = page.len();
     let truncated = offset + returned < matched;
-    let next_cursor = truncated.then(|| format_cursor(&snapshot.index_sha256, offset + returned));
+    let next_cursor =
+        (returned > 0 && truncated).then(|| format_cursor(&cursor_scope, offset + returned));
 
     let has_non_kernel_local = local_owners.iter().any(|o| !o.is_kernel_port);
     let (recommended_action, recommended_mode, guidance, fallback) = if has_non_kernel_local {
@@ -414,6 +497,7 @@ pub fn search_snapshot(
 
     Ok(SearchResponse {
         catalog_snapshot: snapshot.index_sha256.clone(),
+        cursor_scope,
         query: query.query.clone(),
         total_catalog_blocks: snapshot.entries.len(),
         matched,
@@ -430,6 +514,82 @@ pub fn search_snapshot(
         fallback,
         truncated,
     })
+}
+
+fn local_owner_matches(
+    owner: &LocalOwner,
+    query: &SearchQuery,
+    direct_tokens: &BTreeSet<String>,
+    all_intent_tokens: &BTreeSet<String>,
+) -> bool {
+    if let Some(target) = &query.target
+        && !owner.is_kernel_port
+        && &owner.target != target
+    {
+        return false;
+    }
+    if let Some(lang) = &query.language
+        && !lang.eq_ignore_ascii_case("rust")
+    {
+        return false;
+    }
+    if let Some(layer) = &query.layer
+        && !owner.layer.eq_ignore_ascii_case(layer)
+    {
+        return false;
+    }
+    if let Some(role) = query.role {
+        let owner_matches_role = match role {
+            BlockRole::Port => owner.layer == "domain",
+            BlockRole::Adapter | BlockRole::Facade => {
+                owner.layer == "infrastructure" || owner.layer == "presentation"
+            }
+        };
+        if !owner_matches_role {
+            return false;
+        }
+    }
+    if let Some(provider) = &query.provider {
+        let prov_lc = provider.to_ascii_lowercase();
+        let has_provider = owner.owns_external.iter().any(|e| {
+            e.to_ascii_lowercase() == prov_lc || e.to_ascii_lowercase().contains(&prov_lc)
+        }) || owner.package_name.to_ascii_lowercase().contains(&prov_lc)
+            || (prov_lc == "std"
+                && owner.owns_external.is_empty()
+                && (owner.slot == "clock" || owner.slot == "time"));
+        if !has_provider {
+            return false;
+        }
+    }
+    if !query.required_features.is_empty() {
+        let owner_terms: BTreeSet<String> = tokenize(&owner.slot)
+            .into_iter()
+            .chain(tokenize(&owner.package_name))
+            .chain(owner.owns_external.iter().flat_map(|e| tokenize(e)))
+            .collect();
+        let all_feats_match = query.required_features.iter().all(|f| {
+            let f_lc = f.to_ascii_lowercase();
+            owner
+                .owns_external
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&f_lc))
+                || owner_terms.contains(&f_lc)
+        });
+        if !all_feats_match {
+            return false;
+        }
+    }
+    if direct_tokens.is_empty() {
+        // When browsing with NO text query and NO provider/feature filter, list local owners
+        // only for the selected target/layer, never recommending an unrelated owner for a specific filter.
+        return true;
+    }
+    let owner_terms: BTreeSet<String> = tokenize(&owner.slot)
+        .into_iter()
+        .chain(tokenize(&owner.package_name))
+        .chain(owner.owns_external.iter().flat_map(|e| tokenize(e)))
+        .collect();
+    owner_terms.iter().any(|t| all_intent_tokens.contains(t))
 }
 
 fn exclusion_bucket(entry: &CatalogIndexEntry, query: &SearchQuery) -> Result<Option<String>> {
@@ -563,6 +723,7 @@ mod tests {
     fn sample_entry(id: &str, msrv: &str, avail: BlockAvailability) -> CatalogIndexEntry {
         CatalogIndexEntry {
             source_kind: CatalogSourceKind::Stack,
+            source_root: None,
             id: id.into(),
             version: "0.1.0".into(),
             manifest_path: format!("blocks/{id}.toml"),
@@ -620,6 +781,7 @@ mod tests {
                 msrv: Some("1.89".into()),
                 ..Default::default()
             },
+            &snap.index_sha256,
         )
         .unwrap();
         assert_eq!(res.matched, 1);
@@ -664,6 +826,7 @@ mod tests {
                 target: Some("rust-runtime".into()),
                 ..Default::default()
             },
+            &snap.index_sha256,
         )
         .unwrap();
         assert_eq!(res.recommended_action, "reuse_local_owner");

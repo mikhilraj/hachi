@@ -14,7 +14,8 @@
 
 /*
 Purpose: Declares the facade submodule implementing this workspace's domain clock port
-on top of the locally copied StdWallClock and FixedWallClock provider primitives.
+on top of the locally copied StdWallClock, FixedWallClock, and FixedSignedWallClock provider
+primitives while keeping operating-system calls isolated inside infrastructure.
 
 Stakeholders:
 Created_on: 20th-Dec-2026
@@ -29,8 +30,9 @@ Related_tickets: N/A
 pub mod facade;
 
 /*
-Purpose: Declares the provider submodule copied from hachi-clock-infrastructure holding
-raw StdWallClock, FixedWallClock, and StdClockError host-time primitives.
+Purpose: Declares the provider submodule copied from the verified hachi-clock release
+holding raw StdWallClock, FixedWallClock, FixedSignedWallClock, and StdClockError
+host-time primitives so adapters bridge wall-clock reads without external dependencies.
 
 Stakeholders:
 Created_on: 20th-Dec-2026

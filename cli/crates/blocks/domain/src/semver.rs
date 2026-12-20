@@ -2,21 +2,41 @@
 
 use shared_kernel_domain::error::{HachiError, Result};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Version {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Version {
     pub fn parse(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim();
-        let core = trimmed
-            .split(['-', '+'])
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches('v');
+        let trimmed = raw.trim().trim_start_matches('v');
+        let without_build = trimmed.split('+').next().unwrap_or_default();
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+            _ => (without_build, None),
+        };
         let parts: Vec<&str> = core.split('.').collect();
         if !(2..=3).contains(&parts.len()) {
             return Err(HachiError::InvalidArgument(format!(
@@ -40,7 +60,15 @@ impl Version {
             major,
             minor,
             patch,
+            pre,
         })
+    }
+}
+
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    match (Version::parse(a), Version::parse(b)) {
+        (Ok(va), Ok(vb)) => va.cmp(&vb),
+        _ => a.cmp(b),
     }
 }
 

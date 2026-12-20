@@ -13,9 +13,9 @@
 //! Related_tickets: N/A
 
 /*
-Purpose: Declares the facade submodule bridging pinned hachi-clock-infrastructure
-primitives into this workspace's local domain ClockPort trait without exposing external
-provider types across the shared infrastructure boundary.
+Purpose: Declares the facade submodule bridging pinned external hachi-clock primitives
+into this workspace's local domain ClockPort trait without exposing external provider
+types or dependency details across the shared infrastructure boundary.
 
 Stakeholders:
 Created_on: 20th-Dec-2026

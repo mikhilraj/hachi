@@ -196,6 +196,7 @@ impl Binding {
             active,
             scope_ok: true,
             file_digest: None,
+            blocks_digest: None,
             diff_summary: None,
             inventory: format!(
                 "{targets} targets, {contracts} contracts, {rules} ranked rules, {templates} templates, {checks} checks"
@@ -209,7 +210,19 @@ impl Binding {
             module_found,
             comments,
             layouts,
+            blocks_lock_present: false,
+            blocks_verify_failed: false,
+            blocks_installed: 0,
+            blocks_local_owners: 0,
         };
+        if spec.workflow == Workflow::Blocks {
+            let b = crate::blocks::inspect_workflow_blocks(&self.repo, spec.target.as_deref())?;
+            live.blocks_digest = Some(b.digest);
+            live.blocks_lock_present = b.lock_present;
+            live.blocks_verify_failed = b.verify_failed;
+            live.blocks_installed = b.installed_blocks;
+            live.blocks_local_owners = b.local_owners;
+        }
         if let Some(path) = &spec.artifact {
             let (digest, ok) = arch.inspect_artifact(&self.repo, path)?;
             live.file_digest = digest;
@@ -330,7 +343,8 @@ impl Session {
             State::Complete => ("complete", None),
         };
         let mut obligations = Vec::new();
-        for (id, summary, ok) in self.flow.live.checks(&self.flow.spec) {
+        let blocks_searched = self.flow.tools.contains("hachi_blocks_search");
+        for (id, summary, ok) in self.flow.live.checks(&self.flow.spec, blocks_searched) {
             let status = match self.flow.state {
                 State::Complete | State::Failed if ok => "satisfied",
                 State::Failed => "failed",
@@ -359,6 +373,21 @@ impl Session {
             "snapshot",
             "Derived",
         );
+        if self.flow.spec.workflow == Workflow::Blocks {
+            fact(
+                "blocks",
+                "blocks",
+                format!(
+                    "{} installed block(s), {} local owner(s), lock_present={}, verify_ok={}",
+                    self.flow.live.blocks_installed,
+                    self.flow.live.blocks_local_owners,
+                    self.flow.live.blocks_lock_present,
+                    !self.flow.live.blocks_verify_failed,
+                ),
+                "blocks",
+                "Derived",
+            );
+        }
         if let Some(name) = &self.flow.spec.target {
             fact("target", "target", name.clone(), "product", "Declared");
         }
@@ -470,7 +499,9 @@ impl McpServer {
             return self.dispatch_tool(name, args);
         }
         let graph = graph_fields(name).is_some();
-        let key = if graph || preview {
+        let blocks = name.starts_with("hachi_blocks_");
+        let blocks_preview = name == "hachi_blocks_install";
+        let key = if graph || preview || blocks {
             "repo_dir"
         } else {
             "repo_path"
@@ -478,7 +509,7 @@ impl McpServer {
         let repo = string(args, key)?
             .filter(|s| Path::new(s).is_absolute())
             .ok_or_else(|| invalid("absolute repository path required"))?;
-        let repo = if (!graph && !preview) || name == "hachi_task_pack" {
+        let repo = if (!graph && !preview && !blocks) || name == "hachi_task_pack" {
             graph::guidance_root(Path::new(repo), name != "hachi_run_gates")
                 .map_err(ToolCallError::ToolError)?
         } else {
@@ -499,7 +530,9 @@ impl McpServer {
                 return Err(invalid("workflow token belongs to another repository"));
             }
         }
-        if preview && let Some(handle) = &handle {
+        if (preview || blocks_preview)
+            && let Some(handle) = &handle
+        {
             let mut session = handle.lock().unwrap_or_else(|e| e.into_inner());
             session.update(&self.graphs, Event::Status, None, None)?;
             if session.flow.state == State::Stale {
@@ -521,7 +554,7 @@ impl McpServer {
             let snapshot = value
                 .get("snapshot_id")
                 .unwrap_or(&value["runs"][0]["properties"]["snapshot_id"]);
-            if preview
+            if (preview || blocks_preview)
                 && !matches!(
                     name,
                     "hachi_apply_plan" | "hachi_export_clean" | "hachi_check_commits"
@@ -549,6 +582,10 @@ impl McpServer {
                 | "hachi_render_artifact"
                 | "hachi_get_folder_structure"
                 | "hachi_task_pack" => "scaffold",
+                "hachi_blocks_search"
+                | "hachi_blocks_show"
+                | "hachi_blocks_install"
+                | "hachi_blocks_verify" => "blocks",
                 "hachi_get_template"
                     if args
                         .get("path")
@@ -578,6 +615,8 @@ impl McpServer {
         };
         body.text = if graph {
             graph::with_guidance(value, guidance)
+        } else if name == "hachi_blocks_search" {
+            crate::blocks::attach_mcp_search_guidance(value, guidance)
         } else {
             if name == "hachi_audit" && value["version"] == "2.1.0" {
                 value["runs"][0]["properties"]["guidance"] = guidance;
