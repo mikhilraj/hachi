@@ -2872,7 +2872,7 @@ fn discovery_scaling_hard_4kib_cap_folded_exclusions_cursor_and_ambiguity_at_6_1
         v_inst["excluded_by_reason"]["metadata_only"]
             .as_u64()
             .unwrap()
-            >= 5
+            >= 4
     );
 
     // 2. Synthetic 100-entry and 1,000-entry catalogs with JSON-escaping-heavy text + duplicate-id warning.
@@ -4036,6 +4036,42 @@ fn stack_catalog_index_and_rust_clock_manifest_integrity_is_verified() {
     assert_eq!(show["template_file_count"], 8);
     assert!(show["distribution_file_count"].as_u64().unwrap() >= 25);
     assert_eq!(show["reference"]["package_name"], "hachi-clock");
+
+    // Verify `rust-identity` (Wave-1 #1) is also installable with verified template/distribution digests.
+    let (ok_ids, out_ids, err_ids) = run_hachi(
+        &consumer,
+        &[
+            "blocks",
+            "search",
+            "uuid",
+            "--installable-only",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_ids,
+        "stack catalog rust-identity search failed:\n{out_ids}\n{err_ids}"
+    );
+    let id_search: Value = serde_json::from_str(&out_ids).unwrap();
+    assert_eq!(id_search["matched"], 1);
+    assert_eq!(id_search["hits"][0]["id"], "rust-identity");
+    assert_eq!(id_search["hits"][0]["availability"], "installable");
+
+    let (ok_idsh, out_idsh, err_idsh) = run_hachi(
+        &consumer,
+        &["blocks", "show", "rust-identity", "--format", "json"],
+    );
+    assert!(
+        ok_idsh,
+        "stack catalog rust-identity show failed:\n{out_idsh}\n{err_idsh}"
+    );
+    let id_show: Value = serde_json::from_str(&out_idsh).unwrap();
+    assert_eq!(id_show["id"], "rust-identity");
+    assert_eq!(id_show["template_file_count"], 3);
+    assert!(id_show["distribution_file_count"].as_u64().unwrap() >= 30);
+    assert_eq!(id_show["reference"]["package_name"], "hachi-identity");
+    assert_eq!(id_show["reuse_kernel_port"], true);
 }
 
 #[test]
@@ -6274,4 +6310,684 @@ fn verify_rejects_build_dep_cycles_and_forged_cargo_toml_hashes_while_preserving
             );
         }
     }
+}
+
+#[test]
+fn rust_identity_all_targets_kernel_reuse_and_uuid_owner_conflict() {
+    let tmp = TempDir::new("identity-all-targets");
+    let dist_repo = tmp.path().join("dist-hachi-identity");
+    fs::create_dir_all(&dist_repo).unwrap();
+    run_git(&dist_repo, &["init", "-q", "-b", "main"]);
+    run_git(&dist_repo, &["config", "user.name", "Rusty"]);
+    run_git(
+        &dist_repo,
+        &[
+            "config",
+            "user.email",
+            "5301274+mikhilraj@users.noreply.github.com",
+        ],
+    );
+
+    // Self-contained zero-network offline `hachi-identity` fixture matching the real API surface,
+    // combined with the REAL bundled `catalog/templates/rust-identity/*` templates!
+    let domain_lib = r#"//! Purpose: Exposes the pure domain identity interfaces module with zero external
+//! dependencies so domain and application crates mint 128-bit identifiers strictly through
+//! abstract IdFactory contracts across backend, SDK, and runtime targets.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Title: Identity Domain Interfaces Module
+
+Module Description: Declares the domain identity interfaces submodule containing the inward
+Hexagonal IdFactory trait implemented by concrete infrastructure UUIDv7, UUIDv4, ULID, and
+deterministic sequence factories while keeping business logic uuid-free.
+
+Purpose: Declares the domain identity interfaces submodule containing the inward Hexagonal
+IdFactory trait implemented by concrete infrastructure identifier factories and test doubles
+while keeping domain and application layers decoupled from external entropy crates across
+backend, SDK, and runtime workspaces with zero external dependencies.
+
+Architecture Layer: Domain layer (shared identity capability).
+
+Bounded Context: Shared portable 128-bit identifier minting context.
+
+Domain Responsibility: Defines the abstract inward port boundary through which domain and
+application logic mints opaque 128-bit [u8; 16] identifiers without importing uuid.
+
+Business Rules:
+- All entity and correlation IDs must be minted through IdFactory rather than direct RNG calls.
+- Domain and application crates must never depend directly on uuid or random generator crates.
+
+Cross-Cutting Usage: Consumed by domain factories, application command handlers, and owning
+infrastructure adapters implementing IdFactory across workspace crates.
+
+Key Constants: No standalone numeric constants are declared in this module; it exports pure inward domain port traits exclusively.
+
+Usage Guidelines:
+- Inject &dyn IdFactory, Arc<dyn IdFactory>, or generic IdFactory bounds into application services.
+- Bind UuidIdFactory, UlidIdFactory, or SequenceIdFactory strictly at the composition root.
+
+Team: Rusty (Core Architecture), Tyler (Senior Domain Architect), Sonny (Product Owner).
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod interfaces;
+
+pub use interfaces::IdFactory;
+"#;
+
+    let domain_interfaces_mod = r#"//! Purpose: Groups inward Hexagonal domain identity port traits inside the interfaces
+//! module directory so application and infrastructure crates depend strictly on abstract
+//! identifier minting contracts.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Module Purpose: Declares and re-exports the id_factory submodule containing Hachi's
+canonical inward Hexagonal IdFactory domain trait so backend, SDK, and runtime workspaces
+decouple every identifier-minting domain factory and application use case from external
+uuid or entropy crates. Live UUIDv7, UUIDv4, ULID, and deterministic sequence adapters
+implement this trait strictly inside the owning shared infrastructure crate with zero
+third-party dependencies leaking into pure domain crates.
+
+Purpose: Declares the id_factory submodule exporting the inward Hexagonal IdFactory trait
+implemented by single-owner infrastructure identifier factories and deterministic test
+doubles without coupling callers to uuid or OS random generators across backend, SDK, and
+runtime targets.
+
+Contract Philosophy: Cryptographic randomness and wall-clock UUIDv7/ULID generation are
+impure infrastructure concerns that break test determinism and violate dependency purity
+when invoked inside business logic. Modeling identifier minting strictly as a single
+infallible, object-safe inward trait returning [u8; 16] with Send + Sync bounds keeps
+domain IDs uuid-free, enables deterministic unit testing via SequenceIdFactory, and
+matches shared_kernel_domain::IdFactory byte-for-byte across workspaces.
+
+Design Principles:
+- Keep the port minimal with a single fn new_id(&self) -> [u8; 16] contract.
+- Enforce Send + Sync so shared identifier factories compose cleanly across async tasks.
+- Keep zero external crate dependencies on the trait definition and its return type.
+
+Key Contracts:
+- IdFactory: inward Hexagonal trait minting fresh opaque 128-bit [u8; 16] identifiers.
+
+Implementation Location: Implemented strictly inside the owning shared infrastructure id
+crate (UuidIdFactory, UuidV4IdFactory, UlidIdFactory, and SequenceIdFactory).
+
+Related Modules:
+- Crate root lib.rs: re-exports IdFactory for pure domain and application consumers across backend, SDK, and runtime workspaces.
+- Owning infrastructure facade: implements IdFactory using pinned hachi-identity factories without leaking uuid upward.
+
+Usage Patterns:
+- Accept &dyn IdFactory, Arc<dyn IdFactory>, or generic IdFactory bounds in domain
+  factories and application handlers so production composition roots inject UuidIdFactory
+  or UlidIdFactory without modifying domain logic.
+- Inject SequenceIdFactory in unit and integration tests to generate reproducible,
+  predictable 128-bit entity and correlation identifiers without entropy flakiness.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub mod id_factory;
+
+pub use id_factory::IdFactory;
+"#;
+
+    let domain_id_factory = r#"//! Purpose: Declares the inward Hexagonal domain IdFactory trait matching canonical
+//! shared_kernel_domain::IdFactory so domain entities and application handlers mint
+//! 128-bit identifiers without depending on uuid or OS entropy APIs.
+//!
+//! Stakeholders:
+//! Created_on: 20th-Dec-2026
+//! Created_by: Rusty
+//! Updated_on: N/A
+//! Updated_by: N/A
+//! Reviewed_by: Tyler (Senior Domain Architect)
+//! Review_date: N/A
+//! Domain_expert: Sonny (Product Owner)
+//! Related_tickets: N/A
+
+/*
+Description: IdFactory is the canonical inward Hexagonal domain port trait through which
+domain factories, application command handlers, and portable runtime workflows mint fresh
+128-bit [u8; 16] identifier payloads without depending on uuid or operating-system entropy
+sources. Declaring this port as a Send + Sync object-safe trait inside the zero-dependency
+domain crate matches shared_kernel_domain::IdFactory byte-for-byte, keeps every domain
+newtype strictly uuid-free, and allows owning infrastructure adapters to supply RFC 9562
+UUIDv7, UUIDv4, monotonic ULID, or deterministic atomic test sequences transparently.
+
+Purpose: Inward Hexagonal domain port for minting fresh opaque 128-bit [u8; 16] identifiers
+while allowing infrastructure layers to supply cryptographic UUIDv7/UUIDv4/ULID factories
+or deterministic test doubles without altering business logic across backend, SDK, and
+runtime workspaces.
+
+Contract Guarantees:
+- Implementations must be thread-safe (Send + Sync) and infallible in production use.
+- Every call returns a fresh 128-bit [u8; 16] payload suitable for wrapping in domain IDs.
+- Production implementations draw entropy from OS CSPRNG without exposing third-party types.
+
+Implementation Responsibilities:
+- Live adapters must mint globally unique 128-bit payloads (UUIDv7, UUIDv4, or ULID).
+- Test doubles must provide reproducible deterministic sequences without external RNG I/O.
+
+Persistence Rules:
+IdFactory defines a strictly in-memory transient identifier minting boundary that never
+owns database connections, filesystem handles, or durable sequence tables. Implementations
+must refrain from writing records, opening storage locks, or mutating persistent files
+during ID generation; callers that persist entities tagged with minted identifiers own all
+repository transactions and uniqueness constraints across backend, SDK, and runtime layers.
+
+Usage Context: Injected as &dyn IdFactory, Arc<dyn IdFactory>, or generic bounds into
+domain entity factories, correlation-ID generators, and application orchestration handlers.
+
+Methods:
+- new_id(&self) -> [u8; 16]: mints and returns a fresh 128-bit identifier byte array.
+
+Generics:
+None - IdFactory declares no generic type parameters.
+
+Lifetimes:
+None - IdFactory introduces no explicit lifetime parameters.
+
+Stakeholders:
+Created_on: 20th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tyler (Senior Domain Architect)
+Review_date: N/A
+Domain_expert: Sonny (Product Owner)
+Related_tickets: N/A
+*/
+pub trait IdFactory: Send + Sync {
+    /*
+    Description: Mints a fresh 128-bit [u8; 16] identifier payload through this abstract
+    Hexagonal domain port so domain entities, correlation envelopes, and idempotency keys
+    acquire globally unique or test-deterministic byte identities without coupling business
+    logic directly to the uuid crate or operating-system CSPRNG calls.
+
+    Purpose: Mints a fresh 128-bit [u8; 16] identifier payload through this Hexagonal domain
+    port so callers construct strongly typed domain IDs consistently across backend, SDK,
+    and runtime targets without depending on external identifier libraries.
+
+    Algorithm:
+    Concrete infrastructure adapters either generate a time-ordered RFC 9562 UUIDv7, random
+    UUIDv4, or monotonic ULID using OS CSPRNG entropy, or increment a lock-free atomic
+    sequence counter for deterministic test doubles, returning raw big-endian [u8; 16] bytes.
+
+    Parameters:
+    None - this method takes only the shared receiver reference (&self) with no arguments.
+
+    Returns:
+    [u8; 16] array containing the freshly minted 128-bit identifier payload in canonical
+    big-endian byte order, ready to be wrapped into RawId or any domain-specific entity
+    identifier newtype via from_bytes without heap allocation or third-party uuid types.
+
+    Errors:
+    None - infallible contract returning [u8; 16] directly without a domain Result wrapper.
+
+    Persistence Errors:
+    No storage or database persistence errors can occur during IdFactory::new_id because
+    identifier minting operates strictly in memory using host entropy or an atomic counter
+    without opening files, sockets, or database transactions.
+
+    Persistence Impact:
+    Zero persistent storage impact occurs when invoking IdFactory::new_id; minting a 128-bit
+    byte array writes no database rows, appends no WAL frames, touches no local filesystem
+    paths, and creates no transactional or schema side effects across any workspace layer.
+
+    Persistence Rules:
+    This port enforces a strictly transient identifier-generation contract across backend,
+    SDK, and runtime workspaces: implementations must never persist counters to disk, mutate
+    database sequences, acquire storage locks, or couple ID minting to repository writes.
+
+    Persistence Standards:
+    Pure in-memory identifier minting boundary with no schema, migration, or storage format requirements.
+
+    Validation Steps:
+    1. Mint 16 bytes according to the concrete adapter's RFC 9562, ULID, or sequence invariant.
+    2. Return the raw [u8; 16] array directly for domain newtype wrapping via from_bytes.
+
+    Pre-conditions:
+    - The concrete identifier factory has been initialized cleanly by the composition root or
+      deterministic test harness and remains valid for concurrent shared reads through &self.
+
+    Post-conditions:
+    - Returns a freshly generated 16-byte identifier payload honoring the concrete factory's
+      uniqueness, RFC 9562, monotonic ULID, or deterministic test sequence invariants without
+      mutating domain state, panicking, or performing persistent storage writes.
+
+    Side Effects:
+    Draws host CSPRNG entropy and/or current wall time in live adapters, or advances an
+    in-memory atomic counter in deterministic test doubles, with zero persistent storage I/O.
+
+    Performance:
+    O(1) time and zero heap allocations; typical latency is sub-microsecond in memory.
+
+    Thread Safety:
+    Safe for concurrent calls from multiple threads via the trait's Send + Sync supertraits.
+
+    Generics:
+    None - new_id declares no generic type parameters.
+
+    Lifetimes:
+    None - uses only the implicit lifetime of the shared &self receiver reference.
+
+    Stakeholders:
+    Created_on: 20th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tyler (Senior Domain Architect)
+    Review_date: N/A
+    Domain_expert: Sonny (Product Owner)
+    Related_tickets: N/A
+    */
+    fn new_id(&self) -> [u8; 16];
+}
+"#;
+
+    let dist_files: Vec<(&str, &str)> = vec![
+        ("NOTICE", "hachi-identity\nCopyright 2026 Rusty\n"),
+        (
+            "runtime/Cargo.toml",
+            "[package]\nname = \"hachi-identity\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n\n[features]\ndefault = []\n\n[dependencies]\n",
+        ),
+        (
+            "runtime/src/lib.rs",
+            "use std::sync::atomic::{AtomicU64, Ordering};\n#[derive(Debug, Default)] pub struct UuidIdFactory;\nimpl UuidIdFactory { pub const fn new() -> Self { Self } pub fn mint_v7(&self) -> [u8; 16] { [0,0,0,0,0,0,0x70,0,0x80,0,0,0,0,0,0,1] } }\n#[derive(Clone, Copy, Debug, Default)] pub struct UuidV4IdFactory;\nimpl UuidV4IdFactory { pub const fn new() -> Self { Self } pub fn mint_v4(&self) -> [u8; 16] { [0,0,0,0,0,0,0x40,0,0x80,0,0,0,0,0,0,2] } }\n#[derive(Debug, Default)] pub struct UlidIdFactory(AtomicU64);\nimpl UlidIdFactory { pub const fn new() -> Self { Self(AtomicU64::new(1)) } pub fn mint_ulid(&self) -> [u8; 16] { let n = self.0.fetch_add(1, Ordering::SeqCst); let mut b = [0u8; 16]; b[8..].copy_from_slice(&n.to_be_bytes()); b } }\n#[derive(Debug)] pub struct SequenceIdFactory { prefix: u64, next: AtomicU64 }\nimpl Default for SequenceIdFactory { fn default() -> Self { Self::new(0, 1) } }\nimpl SequenceIdFactory { pub const fn new(prefix: u64, start: u64) -> Self { Self { prefix, next: AtomicU64::new(start) } } pub fn next_bytes(&self) -> [u8; 16] { let n = self.next.fetch_add(1, Ordering::SeqCst); let mut b = [0u8; 16]; b[..8].copy_from_slice(&self.prefix.to_be_bytes()); b[8..].copy_from_slice(&n.to_be_bytes()); b } }\n",
+        ),
+        ("runtime/crates/identity/domain/src/lib.rs", domain_lib),
+        (
+            "runtime/crates/identity/domain/src/interfaces/mod.rs",
+            domain_interfaces_mod,
+        ),
+        (
+            "runtime/crates/identity/domain/src/interfaces/id_factory.rs",
+            domain_id_factory,
+        ),
+    ];
+
+    let mut dist_digests = Vec::new();
+    for (rel, content) in &dist_files {
+        write_file(&dist_repo.join(rel), content);
+        dist_digests.push(((*rel).to_string(), sha256_hex(content.as_bytes())));
+    }
+    dist_digests.sort_by(|a, b| a.0.cmp(&b.0));
+    let dist_tree = canonical_manifest_sha(&dist_digests);
+    run_git(&dist_repo, &["add", "."]);
+    run_git(&dist_repo, &["commit", "-q", "-m", "feat: clean export"]);
+    let rev = run_git(&dist_repo, &["rev-parse", "HEAD"]);
+
+    let ext_cat = tmp.path().join("ext-cat-identity");
+    let tpl_src = stack_root().join("catalog/templates/rust-identity");
+    let tpl_dest = ext_cat.join("templates/rust-identity");
+    fs::create_dir_all(&tpl_dest).unwrap();
+    let mut tpl_digests = Vec::new();
+    let mut tpl_names: Vec<String> = fs::read_dir(&tpl_src)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    tpl_names.sort();
+    for name in tpl_names {
+        let bytes = fs::read(tpl_src.join(&name)).unwrap();
+        fs::write(tpl_dest.join(&name), &bytes).unwrap();
+        tpl_digests.push((name, sha256_hex(&bytes)));
+    }
+    let tpl_tree = canonical_manifest_sha(&tpl_digests);
+
+    let mut manifest = format!(
+        r#"schema_version = 1
+id = "rust-identity"
+version = "0.1.0"
+title = "Hexagonal Identifier Factory (UUIDv7, UUIDv4, ULID)"
+summary = "Pure zero-dep IdFactory port and single-owner UUIDv7/UUIDv4/ULID/sequence facade."
+category = "identity"
+capability = "id"
+language = "rust"
+layer = "infrastructure"
+role = "adapter"
+provider = "uuid"
+targets = ["rust-backend", "rust-sdk", "rust-runtime"]
+msrv = "1.89"
+license = "Apache-2.0"
+availability = "installable"
+features = ["uuid-v7", "uuid-v4", "ulid", "deterministic-sequence", "kernel-reuse"]
+tags = ["id", "identity", "uuid", "ulid"]
+requires_blocks = []
+wraps_external = ["uuid"]
+incompatible_external_owners = ["uuid"]
+supported_modes = ["reference"]
+default_mode = "reference"
+reuse_kernel_port = true
+
+[target_slots]
+rust-backend = "id"
+rust-runtime = "id"
+rust-sdk = "id"
+
+[provenance]
+repo = "file://{repo}"
+subdir = "."
+tag = "v0.1.0"
+rev = "{rev}"
+distribution_tree_sha256 = "{dist_tree}"
+templates_dir = "templates/rust-identity"
+templates_tree_sha256 = "{tpl_tree}"
+notice_path = "NOTICE"
+update_policy = "pinned"
+
+[reference]
+package_name = "hachi-identity"
+package_version = "0.1.0"
+default_features = false
+optional_features = []
+
+[reference.target_gated_features]
+
+[[reference.facade_files]]
+source = "ref_lib.rs"
+dest = "src/lib.rs"
+
+[[reference.facade_files]]
+source = "ref_adapters_mod.rs"
+dest = "src/adapters/mod.rs"
+
+[[reference.facade_files]]
+source = "ref_facade.rs"
+dest = "src/adapters/facade.rs"
+
+[[reference.kernel_facade_files]]
+source = "ref_lib.rs"
+dest = "src/lib.rs"
+
+[[reference.kernel_facade_files]]
+source = "ref_adapters_mod.rs"
+dest = "src/adapters/mod.rs"
+
+[[reference.kernel_facade_files]]
+source = "ref_facade.rs"
+dest = "src/adapters/facade.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/identity/domain/src/lib.rs"
+dest = "src/lib.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/identity/domain/src/interfaces/mod.rs"
+dest = "src/interfaces/mod.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/identity/domain/src/interfaces/id_factory.rs"
+dest = "src/interfaces/id_factory.rs"
+"#,
+        repo = dist_repo.display()
+    );
+    for (p, h) in &tpl_digests {
+        manifest.push_str(&format!(
+            "\n[[template_files]]\npath = \"{p}\"\nsha256 = \"{h}\"\n"
+        ));
+    }
+    for (p, h) in &dist_digests {
+        manifest.push_str(&format!(
+            "\n[[distribution_files]]\npath = \"{p}\"\nsha256 = \"{h}\"\n"
+        ));
+    }
+    write_file(&ext_cat.join("blocks/rust-identity.toml"), &manifest);
+
+    // 1. Verify ALL 4 advertised target + kernel shapes pass strict audit=0, boundaries,
+    //    module-files, blocks verify, and offline cargo test!
+    let matrix = [
+        ("rust-runtime", "runtime", false),
+        ("rust-sdk", "sdk", false),
+        ("rust-backend", "backend", false),
+        ("rust-backend", "backend", true),
+    ];
+    for (target, ws, with_kernel) in matrix {
+        let consumer = tmp.path().join(format!(
+            "id-{target}-{}",
+            if with_kernel { "kernel" } else { "standalone" }
+        ));
+        init_consumer_repo(&consumer, &["_cross_target", target]);
+        let mut ws_toml = "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n".to_string();
+        if with_kernel {
+            write_file(
+                &consumer.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+                "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            write_file(
+                &consumer.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+                "pub mod id_factory;\npub use id_factory::IdFactory;\n",
+            );
+            write_file(
+                &consumer.join("contracts/crates/shared/kernel/domain/src/id_factory.rs"),
+                "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }\n",
+            );
+            ws_toml.push_str("\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n");
+        }
+        write_file(&consumer.join(format!("{ws}/Cargo.toml")), &ws_toml);
+
+        // Unsupported `--mode copy` MUST fail cleanly!
+        if target == "rust-runtime" {
+            let (ok_c, _, err_c) = run_hachi(
+                &consumer,
+                &[
+                    "blocks",
+                    "install",
+                    "rust-identity",
+                    "--target",
+                    target,
+                    "--mode",
+                    "copy",
+                    "--extra-catalog",
+                    &ext_cat.display().to_string(),
+                    "--cache-dir",
+                    &dist_repo.display().to_string(),
+                ],
+            );
+            assert!(!ok_c, "rust-identity copy mode must be rejected");
+            assert!(err_c.contains("does not support mode"), "{err_c}");
+        }
+
+        let (ok, out, err) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "install",
+                "rust-identity",
+                "--target",
+                target,
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok,
+            "{target}/kernel={with_kernel} install failed:\n{out}\n{err}"
+        );
+
+        if with_kernel {
+            assert!(
+                !consumer.join("backend/crates/shared/id/domain").exists(),
+                "kernel mode must NOT duplicate shared-id-domain"
+            );
+        }
+
+        let cargo_out = Command::new("cargo")
+            .current_dir(consumer.join(ws))
+            .args(["test", "--workspace"])
+            .output()
+            .expect("cargo test identity matrix");
+        assert!(
+            cargo_out.status.success(),
+            "{target}/kernel={with_kernel} cargo test failed:\n{}\n{}",
+            String::from_utf8_lossy(&cargo_out.stdout),
+            String::from_utf8_lossy(&cargo_out.stderr)
+        );
+
+        git_track_all(&consumer);
+        let (ok_b, out_b, err_b) = run_hachi(&consumer, &["boundaries"]);
+        assert!(
+            ok_b,
+            "{target}/kernel={with_kernel} boundaries failed:\n{out_b}\n{err_b}"
+        );
+        let (ok_m, out_m, err_m) = run_hachi(&consumer, &["module-files"]);
+        assert!(
+            ok_m,
+            "{target}/kernel={with_kernel} module-files failed:\n{out_m}\n{err_m}"
+        );
+
+        let (ok_v, out_v, err_v) = run_hachi(
+            &consumer,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_v,
+            "{target}/kernel={with_kernel} verify failed:\n{out_v}\n{err_v}"
+        );
+        let vv: Value = serde_json::from_str(&out_v).unwrap();
+        assert_eq!(vv["ok"], true, "{vv}");
+        assert_eq!(vv["wiring_drift_count"], 0, "{vv}");
+        assert_eq!(vv["blocks"][0]["used_kernel_port"], with_kernel, "{vv}");
+
+        let (ok_a, out_a, err_a) = run_hachi(
+            &consumer,
+            &[
+                "audit",
+                "--scope",
+                "target",
+                "--target",
+                target,
+                "--format",
+                "json",
+                "--fail-on",
+                "warning",
+            ],
+        );
+        assert!(
+            ok_a,
+            "{target}/kernel={with_kernel} audit failed:\n{out_a}\n{err_a}"
+        );
+        let audit: Value = serde_json::from_str(&out_a).unwrap();
+        assert_eq!(
+            audit["summary"]["total"], 0,
+            "{target}/kernel={with_kernel} audit had findings: {audit}"
+        );
+    }
+
+    // 2. Incompatible existing `uuid` owner in another shared slot MUST be refused!
+    let conflict_repo = tmp.path().join("id-uuid-conflict");
+    init_consumer_repo(&conflict_repo, &["rust-runtime"]);
+    write_file(
+        &conflict_repo.join("runtime/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/shared/identifiers/infrastructure\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &conflict_repo.join("runtime/crates/shared/identifiers/infrastructure/Cargo.toml"),
+        "[package]\nname = \"shared-identifiers-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nuuid = \"1\"\n",
+    );
+    write_file(
+        &conflict_repo.join("runtime/crates/shared/identifiers/infrastructure/src/lib.rs"),
+        "",
+    );
+    let (ok_cf_prev, out_cf_prev, err_cf_prev) = run_hachi(
+        &conflict_repo,
+        &[
+            "blocks",
+            "install",
+            "rust-identity",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_cf_prev,
+        "preview install with conflict must exit non-zero while rendering conflict JSON:\n{out_cf_prev}\n{err_cf_prev}"
+    );
+    let cf: Value = serde_json::from_str(&out_cf_prev).unwrap();
+    assert_eq!(cf["conflicts"][0]["code"], "incompatible_owner", "{cf}");
+
+    let (ok_cf_apply, _, err_cf_apply) = run_hachi(
+        &conflict_repo,
+        &[
+            "blocks",
+            "install",
+            "rust-identity",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat.display().to_string(),
+            "--cache-dir",
+            &dist_repo.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_cf_apply,
+        "approve install with existing uuid owner MUST fail closed"
+    );
+    assert!(
+        err_cf_apply.contains("incompatible_owner") || err_cf_apply.contains("already owned"),
+        "{err_cf_apply}"
+    );
+    assert!(!conflict_repo.join("runtime/crates/shared/id").exists());
 }
