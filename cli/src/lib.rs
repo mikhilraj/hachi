@@ -13,7 +13,7 @@ pub mod mcp;
 pub mod pin;
 pub mod python;
 pub mod query;
-pub mod trakr_bridge;
+pub use catalog_infrastructure::trakr_bridge;
 
 pub use proc::install_termination_handling;
 pub use query::graph;

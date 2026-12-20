@@ -721,9 +721,17 @@ impl McpServer {
                     args.get("count").and_then(Value::as_u64).unwrap_or(10),
                 )
             } else if name == "hachi_apply_plan" {
-                self.graphs.apply_plan(repo, args, &self.input_closed)
+                self.graphs
+                    .apply_plan(repo, args, &self.input_closed)
+                    .map(catalog_presentation::apply::Reply::from)
+                    .map(compiler::apply_response)
             } else {
-                self.graphs.compile_tool(repo, name, args)
+                self.graphs.compile_tool(
+                    repo,
+                    catalog_presentation::compiler::command(name)
+                        .expect("validated catalog command"),
+                    args,
+                )
             }
             .map_err(ToolCallError::ToolError)?;
             compiler::elicitation(&mut result, self.elicitation);

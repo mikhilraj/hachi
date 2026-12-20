@@ -116,7 +116,7 @@ fn external(from: &str, dep: &Dependency) -> bool {
         "sha2" => "shared-digest-infrastructure",
         "toml" | "toml_edit" | "serde_json" => "shared-serialization-infrastructure",
         "clap" => "shared-cli-presentation",
-        "petgraph" => "hachi",
+        "petgraph" => "shared-graph-infrastructure",
         // Serde's generated impls refer directly to the serde crate. Restrict
         // this exception to current derive sites, never arbitrary layers.
         "serde" => {

@@ -66,7 +66,7 @@ def local_fixture(url, dest):
     shutil.copyfile(archive, dest)
 urllib.request.urlretrieve = local_fixture
 "#,
-        include_str!("../src/compile/scaffold/verify_contracts.py")
+        include_str!("../crates/catalog/infrastructure/src/compile/scaffold/verify_contracts.py")
     );
     let mut python = hachi::python::discover_python()
         .unwrap()

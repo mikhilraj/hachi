@@ -12,9 +12,8 @@ pub use shared_stack_infrastructure::pin::{
 pub use shared_stack_infrastructure::resolution::{ResolutionMode, ResolvedStack};
 
 pub(crate) use shared_platform_infrastructure::publication::{Publication, publish_in, temp_name};
-pub(crate) use shared_stack_domain::pin::{stack_version_in_md, strip_config_prefix};
 pub(crate) use shared_stack_infrastructure::pin::{
     config_dir_name, create_manifest_in, is_init_artifact, is_staging_path, local_path_override,
     read_manifest_at, read_manifest_document_at, read_text_capped, stack_version_in_dir,
-    toml_error_position, write_manifest_in, write_manifest_preserving_in,
+    write_manifest_in, write_manifest_preserving_in,
 };

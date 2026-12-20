@@ -3,102 +3,8 @@ use super::*;
 use crate::graph::compile::{path, scaffold};
 use shared_serialization_infrastructure::serde_json;
 
-struct Tool {
-    name: &'static str,
-    description: &'static str,
-    keys: &'static [&'static str],
-    required: &'static [&'static str],
-}
-
-const CONTRACT: &[&str] = &["repo_dir", "target", "feature", "contract"];
-const TOOLS: &[Tool] = &[
-    Tool {
-        name: "hachi_audit",
-        description: "Audit repo, target, module, feature or paths. For stack-upgrade supply from and to local directories, tags or commits. JSON includes any mechanical change_plan.",
-        keys: &[
-            "repo_dir", "scope", "target", "module", "feature", "path", "paths", "from", "to",
-            "format",
-        ],
-        required: &[],
-    },
-    Tool {
-        name: "hachi_trace",
-        description: "Trace a contract, rule ID or path, module, feature or target to live files, symbols, tests and docs. Reverse by source path and optional symbol.",
-        keys: &[
-            "repo_dir", "target", "contract", "module", "feature", "rule", "path", "symbol",
-        ],
-        required: &[],
-    },
-    Tool {
-        name: "hachi_apply_plan",
-        description: "Validate a ChangePlan without writing. Only approve=true publishes validated operations, including any explicit deletes. Supply the complete preview to retain all preconditions.",
-        keys: &[
-            "repo_dir",
-            "plan",
-            "approve",
-            "expected_snapshot_id",
-            "expected_contract_fingerprint",
-        ],
-        required: &["plan"],
-    },
-    Tool {
-        name: "hachi_resolve_contract",
-        description: "Trace contract ownership, producers, consumers and missing bindings.",
-        keys: CONTRACT,
-        required: &[],
-    },
-    Tool {
-        name: "hachi_inspect_artifacts",
-        description: "Inspect source declarations, signatures and documentation coverage. Scope is repository, target or a relative directory or file.",
-        keys: &[
-            "repo_dir",
-            "target",
-            "paths",
-            "scope",
-            "include_symbols",
-            "include_comments",
-        ],
-        required: &[],
-    },
-    Tool {
-        name: "hachi_finalize_product",
-        description: "Preview mechanical contract repairs and list unresolved domain decisions.",
-        keys: CONTRACT,
-        required: &[],
-    },
-    Tool {
-        name: "hachi_scaffold",
-        description: "Preview target layouts, module skeletons and workspace membership. Use kind=oss for repository release files without a target or name.",
-        keys: &[
-            "repo_dir",
-            "target",
-            "kind",
-            "name",
-            "feature",
-            "output_dir",
-            "license",
-        ],
-        required: &["kind"],
-    },
-    Tool {
-        name: "hachi_render_artifact",
-        description: "Preview one code template with literal substitutions. For a Goose build companion, request its declared .build filename as output_path in a separate preview. Unfilled fields remain questions.",
-        keys: &[
-            "repo_dir",
-            "target",
-            "template_path",
-            "mode",
-            "output_path",
-            "substitutions",
-        ],
-        required: &["target", "template_path", "mode", "output_path"],
-    },
-    Tool {
-        name: "hachi_docs",
-        description: "Compile comment schemas, render documentation, audit drift or preview comment repairs.",
-        keys: &["repo_dir", "target", "action", "paths", "symbol_kind"],
-        required: &["target", "action"],
-    },
+use catalog_presentation::compiler::{self as catalog, Tool};
+const HOST_TOOLS: &[Tool] = &[
     Tool {
         name: "hachi_export_clean",
         description: "Preview a standalone export outside the source repository. Only approve=true writes files. Optionally initialize main and create an annotated tag. Review remaining_traces before publishing.",
@@ -120,61 +26,52 @@ const TOOLS: &[Tool] = &[
         required: &["repo_dir"],
     },
 ];
-
-pub(super) fn keys(name: &str) -> Option<&'static [&'static str]> {
-    TOOLS.iter().find(|t| t.name == name).map(|t| t.keys)
+pub(super) fn apply_response(reply: catalog_presentation::apply::Reply) -> Value {
+    use catalog_presentation::apply::Reply;
+    match reply {
+        Reply::Error {
+            code,
+            message,
+            rollback,
+        } => json!({
+            "status":"error","code":code,"message":message,"rollback":rollback,
+        }),
+        Reply::Success {
+            status,
+            snapshot_id,
+            contract_fingerprint,
+            summary,
+        } => json!({
+            "status":status,
+            "dry_run":!summary.applied,
+            "snapshot_id":snapshot_id,
+            "contract_fingerprint":contract_fingerprint,
+            "summary":{"create":summary.create,"update":summary.update,"delete":summary.delete,"noop":summary.noop},
+            "warnings":summary.warnings,
+        }),
+    }
 }
 
 fn choices(name: &str, key: &str) -> Option<&'static [&'static str]> {
-    match key {
-        "format" => Some(&["json", "sarif", "text"]),
-        "action" if name == "hachi_check_commits" => Some(&["validate", "guidelines"]),
-        "license" => Some(&["Apache-2.0", "MIT"]),
-        "action" => Some(&["schema", "render", "audit", "repair-preview"]),
-        "kind" => Some(&[
-            "repo",
-            "target",
-            "workspace",
-            "module",
-            "feature",
-            "layer",
-            "artifact",
-            "oss",
-        ]),
-        "mode" => Some(&["skeleton", "stub", "complete"]),
-        _ => None,
+    match (name, key) {
+        ("hachi_check_commits", "action") => Some(&["validate", "guidelines"]),
+        _ => catalog::choices(key),
     }
 }
 
+fn tools() -> impl Iterator<Item = &'static Tool> {
+    catalog::TOOLS.iter().chain(HOST_TOOLS)
+}
+pub(super) fn keys(name: &str) -> Option<&'static [&'static str]> {
+    tools().find(|t| t.name == name).map(|t| t.keys)
+}
 pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Result<(), String> {
-    let tool = TOOLS.iter().find(|t| t.name == name).unwrap();
-    for key in tool.required {
-        if !args.contains_key(*key) {
-            return Err(format!("missing argument '{key}'"));
-        }
-    }
-    if name == "hachi_scaffold" {
-        if args["kind"] == "oss" {
-            if args.contains_key("output_dir") || args.contains_key("feature") {
-                return Err("oss scaffolding always covers the repository root".into());
-            }
-        } else if !args.contains_key("target")
-            || !args.contains_key("name")
-            || args.contains_key("license")
-        {
-            return Err(
-                "non-oss scaffolding requires target and name and does not accept license".into(),
-            );
-        }
-    }
-    if name == "hachi_trace"
-        && (!["target", "module", "feature", "rule", "contract", "path"]
-            .iter()
-            .any(|k| args.contains_key(*k))
-            || args.contains_key("symbol") && !args.contains_key("path"))
-    {
-        return Err("provide a trace selector and a path for symbol lookup".into());
-    }
+    let tool = tools().find(|t| t.name == name).unwrap();
+    catalog::validate_selectors(
+        tool,
+        |key| args.contains_key(key),
+        args.get("kind").and_then(Value::as_str),
+    )?;
     let string = |v: &Value| {
         v.as_str()
             .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0') && s.len() <= 4096)
@@ -225,7 +122,7 @@ pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Re
 }
 
 pub(super) fn definitions(local: &Value, repo: &Value, relative: &Value) -> Vec<Value> {
-    TOOLS.iter().map(|t| {
+    tools().map(|t| {
         let mut props=json!({});
         for &key in t.keys {
             props[key]=match key {
@@ -585,7 +482,7 @@ mod tests {
         let mut server = McpServer::new(true);
         server.protocol_version = Some(DEFAULT_PROTOCOL_VERSION);
         let hub = InFlight::default();
-        for tool in TOOLS {
+        for tool in tools() {
             let mut args = json!({});
             for &key in tool.required {
                 args[key] = json!(choices(tool.name, key).map_or("example", |choices| choices[0]));

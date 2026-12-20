@@ -1,2 +1,3 @@
-//! Errors shared by the CLI, the MCP server and the stack adapters.
+//! Shared path rules and diagnostics.
+pub mod component;
 pub mod error;
