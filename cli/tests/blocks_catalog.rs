@@ -9831,3 +9831,269 @@ pub trait IdFactory: Send + Sync {{
         &deep_qualified,
     );
 }
+
+#[test]
+fn round7_multihop_bridge_wildcards_super_chain_shift_const_and_competing_opaque_glob() {
+    let tmp = TempDir::new("round7-bridge-wildcards");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+    let (id_dist, id_cat) = setup_identity_fixture_catalog(tmp.path());
+
+    let valid_cargo =
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+    let assert_valid_compiles = |label: &str,
+                                 block_id: &str,
+                                 cat_dir: &Path,
+                                 dist_dir: &Path,
+                                 lib_src: &str| {
+        let dir = tmp.path().join(format!("r7-ok-{label}"));
+        init_consumer_repo(&dir, &["rust-backend"]);
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            valid_cargo,
+        );
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            lib_src,
+        );
+        write_file(
+            &dir.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let (ok, out, err) = run_hachi(
+            &dir,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "r7 valid '{label}' install failed:\n{out}\n{err}");
+        let (ok_v, out_v, err_v) = run_hachi(
+            &dir,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_v, "r7 valid '{label}' verify failed:\n{out_v}\n{err_v}");
+        assert!(
+            Command::new("cargo")
+                .current_dir(dir.join("backend"))
+                .args(["test", "--workspace"])
+                .status()
+                .expect("cargo test r7 valid")
+                .success(),
+            "r7 valid '{label}' cargo test failed"
+        );
+    };
+
+    // 1. Multi-hop bridge `IdFactory` re-exported via wildcard `pub use ports::*;`.
+    assert_valid_compiles(
+        "bridge-id-wildcard",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        r#"
+mod primary {
+    pub trait IdFactory: Send + Sync {
+        fn new_id(&self) -> [u8; 16];
+    }
+}
+mod bridge {
+    pub use crate::primary::IdFactory;
+}
+mod ports {
+    pub use crate::bridge::IdFactory;
+}
+pub use ports::*;
+"#,
+    );
+
+    // 2a. Multi-hop bridge `Timestamp` -> `ports` defining `Clock`, root `pub use ports::*;`.
+    assert_valid_compiles(
+        "bridge-clock-wildcard",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod bridge {
+    pub use crate::primary::Timestamp;
+}
+mod ports {
+    pub use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+pub use ports::*;
+"#,
+    );
+
+    // 2b. Same bridge + explicit `pub use primary::Timestamp;` alongside `pub use ports::*;`.
+    assert_valid_compiles(
+        "bridge-clock-wildcard-plus-explicit",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod bridge {
+    pub use crate::primary::Timestamp;
+}
+mod ports {
+    pub use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+pub use ports::*;
+pub use primary::Timestamp;
+"#,
+    );
+
+    // 3. Multi-hop private parent chain `holder -> mid -> child` with `use super::*;`.
+    assert_valid_compiles(
+        "private-parent-super-chain",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod holder {
+    use crate::primary::Timestamp;
+    pub mod mid {
+        use super::Timestamp;
+        pub mod child {
+            use super::*;
+            pub trait Clock: Send + Sync {
+                fn now(&self) -> Timestamp;
+            }
+        }
+    }
+}
+pub use holder::mid::child::Clock;
+pub use primary::Timestamp;
+"#,
+    );
+
+    // 4. Flat arithmetic bitmask shifts `1u64 << 0 | ... | 1u64 << 24` must NOT trip angle depth!
+    let bitmask_expr: String = (0..=24)
+        .map(|b| format!("(1u64 << {b})"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let shift_lib = format!(
+        r#"
+pub const MASK: u64 = {bitmask_expr};
+pub trait IdFactory: Send + Sync {{
+    fn new_id(&self) -> [u8; 16];
+}}
+"#
+    );
+    assert_valid_compiles(
+        "arithmetic-shift-bitmask",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &shift_lib,
+    );
+
+    // 5. Competing real glob + opaque glob (`std::time::Instant as Timestamp`) MUST still fail!
+    let bad = tmp.path().join("r7-bad-competing-opaque-glob");
+    init_consumer_repo(&bad, &["rust-backend"]);
+    write_file(
+        &bad.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &bad.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+mod bad_bridge {
+    pub use std::time::Instant as Timestamp;
+}
+pub use primary::*;
+pub use bad_bridge::*;
+"#,
+    );
+    write_file(
+        &bad.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let before = snapshot_tree_digests(&bad);
+    let (ok_bad, out_bad, _) = run_hachi(
+        &bad,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_bad,
+        "competing real + opaque glob MUST fail pre-install:\n{out_bad}"
+    );
+    assert_eq!(snapshot_tree_digests(&bad), before);
+}

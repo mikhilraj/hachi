@@ -48,6 +48,9 @@ const MAX_REEXPORT_HOPS: usize = 32;
 /// Maximum total `(module, name)` slots retained across `pub_exports` or `lexical_scope`
 /// (units: slots; shipped default: 8_192 slots; safe bound capping peak resolver heap).
 const MAX_RESOLVED_SLOTS: usize = 8_192;
+/// Maximum total `use` / `pub use` edges accepted across all modules before allocating per-edge
+/// target-index caches (units: edges; shipped default: 4_096 edges; bounds pre-resolution heap).
+const MAX_KERNEL_USE_EDGES: usize = 4_096;
 /// Maximum total `use` edge slot evaluations across fixed-point resolution (units: visits;
 /// shipped default: 65_536 visits; safe bound capping CPU work on high fan-in glob graphs).
 const MAX_RESOLUTION_EDGE_VISITS: usize = 65_536;
@@ -313,7 +316,16 @@ enum ExportSlot<'a> {
     ExternalOpaque {
         source_edge: Option<usize>,
     },
-    Glob(DefId<'a>),
+    Glob {
+        def: DefId<'a>,
+        source_edge: usize,
+    },
+    /// Wildcard glob contribution originating from an opaque/provisional target; upgrades cleanly
+    /// if the same glob edge resolves on a later round, never overrides explicit exports, and
+    /// conflicts (`AmbiguousGlob`) against a different glob edge.
+    GlobOpaque {
+        source_edge: usize,
+    },
     AmbiguousGlob,
     Ambiguous,
     ShadowedByPrivate,
@@ -322,8 +334,11 @@ enum ExportSlot<'a> {
 impl<'a> ExportSlot<'a> {
     fn resolved_def(self) -> Option<DefId<'a>> {
         match self {
-            Self::Direct(d) | Self::ExplicitUse { def: d, .. } | Self::Glob(d) => Some(d),
+            Self::Direct(d) | Self::ExplicitUse { def: d, .. } | Self::Glob { def: d, .. } => {
+                Some(d)
+            }
             Self::ExternalOpaque { .. }
+            | Self::GlobOpaque { .. }
             | Self::AmbiguousGlob
             | Self::Ambiguous
             | Self::ShadowedByPrivate => None,
@@ -345,7 +360,15 @@ enum LexSlot<'a> {
     ExternalOpaque {
         source_edge: Option<usize>,
     },
-    Glob(DefId<'a>),
+    Glob {
+        def: DefId<'a>,
+        source_edge: Option<usize>,
+    },
+    /// Wildcard glob contribution originating from an opaque/provisional target; upgrades cleanly
+    /// if the same glob edge resolves on a later round and never masks explicit imports.
+    GlobOpaque {
+        source_edge: Option<usize>,
+    },
     AmbiguousGlob,
     Ambiguous,
 }
@@ -353,8 +376,13 @@ enum LexSlot<'a> {
 impl<'a> LexSlot<'a> {
     fn resolved_def(self) -> Option<DefId<'a>> {
         match self {
-            Self::Direct(d) | Self::ExplicitUse { def: d, .. } | Self::Glob(d) => Some(d),
-            Self::ExternalOpaque { .. } | Self::AmbiguousGlob | Self::Ambiguous => None,
+            Self::Direct(d) | Self::ExplicitUse { def: d, .. } | Self::Glob { def: d, .. } => {
+                Some(d)
+            }
+            Self::ExternalOpaque { .. }
+            | Self::GlobOpaque { .. }
+            | Self::AmbiguousGlob
+            | Self::Ambiguous => None,
         }
     }
 }
@@ -402,27 +430,90 @@ fn merge_export_slot<'a>(
                 | ExportSlot::ExplicitUse { .. }
                 | ExportSlot::ExternalOpaque { .. },
             ),
-            ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob,
+            ExportSlot::Glob { .. } | ExportSlot::GlobOpaque { .. } | ExportSlot::AmbiguousGlob,
         ) => None,
-        (Some(ExportSlot::ShadowedByPrivate), ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob) => {
-            None
-        }
+        (
+            Some(ExportSlot::ShadowedByPrivate),
+            ExportSlot::Glob { .. } | ExportSlot::GlobOpaque { .. } | ExportSlot::AmbiguousGlob,
+        ) => None,
         (Some(ExportSlot::Ambiguous), _) => None,
-        (Some(ExportSlot::AmbiguousGlob), ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob) => None,
-        (Some(ExportSlot::Glob(a)), ExportSlot::Glob(b)) => {
+        (
+            Some(ExportSlot::AmbiguousGlob),
+            ExportSlot::Glob { .. } | ExportSlot::GlobOpaque { .. } | ExportSlot::AmbiguousGlob,
+        ) => None,
+        (
+            Some(ExportSlot::Glob {
+                def: a,
+                source_edge: ea,
+            }),
+            ExportSlot::Glob {
+                def: b,
+                source_edge: eb,
+            },
+        ) => {
             if a == b {
+                None
+            } else if ea == eb {
+                Some(ExportSlot::Glob {
+                    def: b,
+                    source_edge: eb,
+                })
+            } else {
+                Some(ExportSlot::AmbiguousGlob)
+            }
+        }
+        (
+            Some(ExportSlot::GlobOpaque { source_edge: ea }),
+            ExportSlot::Glob {
+                def: b,
+                source_edge: eb,
+            },
+        ) => {
+            if ea == eb {
+                Some(ExportSlot::Glob {
+                    def: b,
+                    source_edge: eb,
+                })
+            } else {
+                Some(ExportSlot::AmbiguousGlob)
+            }
+        }
+        (
+            Some(ExportSlot::Glob {
+                source_edge: ea, ..
+            }),
+            ExportSlot::GlobOpaque { source_edge: eb },
+        ) => {
+            if ea == eb {
+                Some(ExportSlot::GlobOpaque { source_edge: eb })
+            } else {
+                Some(ExportSlot::AmbiguousGlob)
+            }
+        }
+        (
+            Some(ExportSlot::GlobOpaque { source_edge: ea }),
+            ExportSlot::GlobOpaque { source_edge: eb },
+        ) => {
+            if ea == eb {
                 None
             } else {
                 Some(ExportSlot::AmbiguousGlob)
             }
         }
-        (Some(ExportSlot::Glob(_)), ExportSlot::AmbiguousGlob) => Some(ExportSlot::AmbiguousGlob),
         (
-            Some(ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob),
+            Some(ExportSlot::Glob { .. } | ExportSlot::GlobOpaque { .. }),
+            ExportSlot::AmbiguousGlob,
+        ) => Some(ExportSlot::AmbiguousGlob),
+        (
+            Some(
+                ExportSlot::Glob { .. } | ExportSlot::GlobOpaque { .. } | ExportSlot::AmbiguousGlob,
+            ),
             ExportSlot::ExplicitUse { def, source_edge },
         ) => Some(ExportSlot::ExplicitUse { def, source_edge }),
         (
-            Some(ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob),
+            Some(
+                ExportSlot::Glob { .. } | ExportSlot::GlobOpaque { .. } | ExportSlot::AmbiguousGlob,
+            ),
             ExportSlot::ExternalOpaque { source_edge },
         ) => Some(ExportSlot::ExternalOpaque { source_edge }),
         (Some(ExportSlot::Direct(a)), ExportSlot::ExplicitUse { def: b, .. }) => {
@@ -500,7 +591,10 @@ fn merge_export_slot<'a>(
             Some(ExportSlot::ExternalOpaque { source_edge })
         }
         (Some(cur), ExportSlot::ShadowedByPrivate) => {
-            if matches!(cur, ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob) {
+            if matches!(
+                cur,
+                ExportSlot::Glob { .. } | ExportSlot::GlobOpaque { .. } | ExportSlot::AmbiguousGlob
+            ) {
                 Some(ExportSlot::ShadowedByPrivate)
             } else if matches!(cur, ExportSlot::ShadowedByPrivate) {
                 None
@@ -518,24 +612,81 @@ fn merge_lex_slot<'a>(existing: Option<LexSlot<'a>>, incoming: LexSlot<'a>) -> O
         (None, slot) => Some(slot),
         (
             Some(LexSlot::Direct(_) | LexSlot::ExplicitUse { .. } | LexSlot::ExternalOpaque { .. }),
-            LexSlot::Glob(_) | LexSlot::AmbiguousGlob,
+            LexSlot::Glob { .. } | LexSlot::GlobOpaque { .. } | LexSlot::AmbiguousGlob,
         ) => None,
         (Some(LexSlot::Ambiguous), _) => None,
-        (Some(LexSlot::AmbiguousGlob), LexSlot::Glob(_) | LexSlot::AmbiguousGlob) => None,
-        (Some(LexSlot::Glob(a)), LexSlot::Glob(b)) => {
+        (
+            Some(LexSlot::AmbiguousGlob),
+            LexSlot::Glob { .. } | LexSlot::GlobOpaque { .. } | LexSlot::AmbiguousGlob,
+        ) => None,
+        (
+            Some(LexSlot::Glob {
+                def: a,
+                source_edge: ea,
+            }),
+            LexSlot::Glob {
+                def: b,
+                source_edge: eb,
+            },
+        ) => {
             if a == b {
+                None
+            } else if ea.is_some() && ea == eb {
+                Some(LexSlot::Glob {
+                    def: b,
+                    source_edge: eb,
+                })
+            } else {
+                Some(LexSlot::AmbiguousGlob)
+            }
+        }
+        (
+            Some(LexSlot::GlobOpaque { source_edge: ea }),
+            LexSlot::Glob {
+                def: b,
+                source_edge: eb,
+            },
+        ) => {
+            if ea.is_some() && ea == eb {
+                Some(LexSlot::Glob {
+                    def: b,
+                    source_edge: eb,
+                })
+            } else {
+                Some(LexSlot::AmbiguousGlob)
+            }
+        }
+        (
+            Some(LexSlot::Glob {
+                source_edge: ea, ..
+            }),
+            LexSlot::GlobOpaque { source_edge: eb },
+        ) => {
+            if ea.is_some() && ea == eb {
+                Some(LexSlot::GlobOpaque { source_edge: eb })
+            } else {
+                Some(LexSlot::AmbiguousGlob)
+            }
+        }
+        (
+            Some(LexSlot::GlobOpaque { source_edge: ea }),
+            LexSlot::GlobOpaque { source_edge: eb },
+        ) => {
+            if ea == eb {
                 None
             } else {
                 Some(LexSlot::AmbiguousGlob)
             }
         }
-        (Some(LexSlot::Glob(_)), LexSlot::AmbiguousGlob) => Some(LexSlot::AmbiguousGlob),
+        (Some(LexSlot::Glob { .. } | LexSlot::GlobOpaque { .. }), LexSlot::AmbiguousGlob) => {
+            Some(LexSlot::AmbiguousGlob)
+        }
         (
-            Some(LexSlot::Glob(_) | LexSlot::AmbiguousGlob),
+            Some(LexSlot::Glob { .. } | LexSlot::GlobOpaque { .. } | LexSlot::AmbiguousGlob),
             LexSlot::ExplicitUse { def, source_edge },
         ) => Some(LexSlot::ExplicitUse { def, source_edge }),
         (
-            Some(LexSlot::Glob(_) | LexSlot::AmbiguousGlob),
+            Some(LexSlot::Glob { .. } | LexSlot::GlobOpaque { .. } | LexSlot::AmbiguousGlob),
             LexSlot::ExternalOpaque { source_edge },
         ) => Some(LexSlot::ExternalOpaque { source_edge }),
         (Some(LexSlot::Direct(a)), LexSlot::ExplicitUse { def: b, .. }) => {
@@ -662,6 +813,17 @@ fn resolve_crate_symbols<'a>(
         return Err(format!(
             "canonical '{CANONICAL_KERNEL_PKG}' contains {} modules exceeding resolver cap ({MAX_RESOLVED_MODULES})",
             api.modules.len()
+        ));
+    }
+
+    let total_use_edges: usize = api
+        .modules
+        .values()
+        .map(|m| m.pub_uses.len().saturating_add(m.local_uses.len()))
+        .fold(0usize, usize::saturating_add);
+    if total_use_edges > MAX_KERNEL_USE_EDGES {
+        return Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' contains {total_use_edges} use edges exceeding resolver cap ({MAX_KERNEL_USE_EDGES})"
         ));
     }
 
@@ -880,7 +1042,8 @@ fn resolve_crate_symbols<'a>(
                                 ExportSlot::Ambiguous | ExportSlot::AmbiguousGlob => {
                                     ExportSlot::Ambiguous
                                 }
-                                ExportSlot::ExternalOpaque { .. } => ExportSlot::ExternalOpaque {
+                                ExportSlot::ExternalOpaque { .. }
+                                | ExportSlot::GlobOpaque { .. } => ExportSlot::ExternalOpaque {
                                     source_edge: Some(edge_i),
                                 },
                                 ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
@@ -934,12 +1097,16 @@ fn resolve_crate_symbols<'a>(
                                 match slot {
                                     ExportSlot::Ambiguous => ExportSlot::Ambiguous,
                                     ExportSlot::AmbiguousGlob => ExportSlot::AmbiguousGlob,
-                                    ExportSlot::ExternalOpaque { .. } => {
-                                        ExportSlot::ExternalOpaque { source_edge: None }
-                                    }
+                                    ExportSlot::ExternalOpaque { .. }
+                                    | ExportSlot::GlobOpaque { .. } => ExportSlot::GlobOpaque {
+                                        source_edge: edge_i,
+                                    },
                                     ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
                                     other => match other.resolved_def() {
-                                        Some(def_id) => ExportSlot::Glob(def_id),
+                                        Some(def_id) => ExportSlot::Glob {
+                                            def: def_id,
+                                            source_edge: edge_i,
+                                        },
                                         None => continue,
                                     },
                                 }
@@ -1021,7 +1188,11 @@ fn resolve_crate_symbols<'a>(
                     source_edge: None,
                 },
                 ExportSlot::ExternalOpaque { .. } => LexSlot::ExternalOpaque { source_edge: None },
-                ExportSlot::Glob(d) => LexSlot::Glob(d),
+                ExportSlot::Glob { def, .. } => LexSlot::Glob {
+                    def,
+                    source_edge: None,
+                },
+                ExportSlot::GlobOpaque { .. } => LexSlot::GlobOpaque { source_edge: None },
                 ExportSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
                 ExportSlot::Ambiguous => LexSlot::Ambiguous,
                 ExportSlot::ShadowedByPrivate => {
@@ -1109,7 +1280,7 @@ fn resolve_crate_symbols<'a>(
                             match pub_slot {
                                 ExportSlot::Direct(d)
                                 | ExportSlot::ExplicitUse { def: d, .. }
-                                | ExportSlot::Glob(d) => {
+                                | ExportSlot::Glob { def: d, .. } => {
                                     if d.kind == DefKind::Module {
                                         modules_with_module_alias[mod_idx] = true;
                                     }
@@ -1118,7 +1289,8 @@ fn resolve_crate_symbols<'a>(
                                         source_edge: Some(edge_i),
                                     }
                                 }
-                                ExportSlot::ExternalOpaque { .. } => LexSlot::ExternalOpaque {
+                                ExportSlot::ExternalOpaque { .. }
+                                | ExportSlot::GlobOpaque { .. } => LexSlot::ExternalOpaque {
                                     source_edge: Some(edge_i),
                                 },
                                 ExportSlot::Ambiguous | ExportSlot::AmbiguousGlob => {
@@ -1135,7 +1307,7 @@ fn resolve_crate_symbols<'a>(
                             match lex_slot {
                                 LexSlot::Direct(d)
                                 | LexSlot::ExplicitUse { def: d, .. }
-                                | LexSlot::Glob(d) => {
+                                | LexSlot::Glob { def: d, .. } => {
                                     if d.kind == DefKind::Module {
                                         modules_with_module_alias[mod_idx] = true;
                                     }
@@ -1144,9 +1316,11 @@ fn resolve_crate_symbols<'a>(
                                         source_edge: Some(edge_i),
                                     }
                                 }
-                                LexSlot::ExternalOpaque { .. } => LexSlot::ExternalOpaque {
-                                    source_edge: Some(edge_i),
-                                },
+                                LexSlot::ExternalOpaque { .. } | LexSlot::GlobOpaque { .. } => {
+                                    LexSlot::ExternalOpaque {
+                                        source_edge: Some(edge_i),
+                                    }
+                                }
                                 LexSlot::Ambiguous | LexSlot::AmbiguousGlob => LexSlot::Ambiguous,
                             }
                         } else {
@@ -1215,9 +1389,14 @@ fn resolve_crate_symbols<'a>(
                                 let incoming = match slot {
                                     LexSlot::Direct(d)
                                     | LexSlot::ExplicitUse { def: d, .. }
-                                    | LexSlot::Glob(d) => LexSlot::Glob(d),
-                                    LexSlot::ExternalOpaque { .. } => {
-                                        LexSlot::ExternalOpaque { source_edge: None }
+                                    | LexSlot::Glob { def: d, .. } => LexSlot::Glob {
+                                        def: d,
+                                        source_edge: Some(edge_i),
+                                    },
+                                    LexSlot::ExternalOpaque { .. } | LexSlot::GlobOpaque { .. } => {
+                                        LexSlot::GlobOpaque {
+                                            source_edge: Some(edge_i),
+                                        }
                                     }
                                     LexSlot::Ambiguous => LexSlot::Ambiguous,
                                     LexSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
@@ -1257,12 +1436,16 @@ fn resolve_crate_symbols<'a>(
                                 let incoming = match slot {
                                     ExportSlot::Ambiguous => LexSlot::Ambiguous,
                                     ExportSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
-                                    ExportSlot::ExternalOpaque { .. } => {
-                                        LexSlot::ExternalOpaque { source_edge: None }
-                                    }
+                                    ExportSlot::ExternalOpaque { .. }
+                                    | ExportSlot::GlobOpaque { .. } => LexSlot::GlobOpaque {
+                                        source_edge: Some(edge_i),
+                                    },
                                     ExportSlot::ShadowedByPrivate => continue,
                                     other => match other.resolved_def() {
-                                        Some(def_id) => LexSlot::Glob(def_id),
+                                        Some(def_id) => LexSlot::Glob {
+                                            def: def_id,
+                                            source_edge: Some(edge_i),
+                                        },
                                         None => continue,
                                     },
                                 };
@@ -1549,10 +1732,10 @@ fn resolve_root_export<'a>(
         return Err(missing_help.to_string());
     };
     match slot {
-        ExportSlot::Direct(d) | ExportSlot::ExplicitUse { def: d, .. } | ExportSlot::Glob(d) => {
-            Ok(d)
-        }
-        ExportSlot::ExternalOpaque { .. } => Err(format!(
+        ExportSlot::Direct(d)
+        | ExportSlot::ExplicitUse { def: d, .. }
+        | ExportSlot::Glob { def: d, .. } => Ok(d),
+        ExportSlot::ExternalOpaque { .. } | ExportSlot::GlobOpaque { .. } => Err(format!(
             "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` refers to an external, conditional, or unresolvable item outside the supported verification subset"
         )),
         ExportSlot::AmbiguousGlob => Err(format!(
@@ -2041,6 +2224,26 @@ mod tests {
             verify_kernel_api(&huge_priv, RequiredKernelPort::IdFactory, "rust-identity")
                 .unwrap_err()
                 .contains("private slot cap")
+        );
+
+        // Preflight cap on total use edges rejects BEFORE allocating target-index caches.
+        let mut huge_edges = KernelCrateApi::default();
+        let mut edge_root = KernelModuleApi::default();
+        for i in 0..=MAX_KERNEL_USE_EDGES {
+            edge_root.local_uses.push(KernelUseEdge {
+                leading_colon: false,
+                leading_crate: true,
+                super_count: 0,
+                leading_self: false,
+                path_segments: vec![format!("m{i}")],
+                target: KernelUseTarget::Glob,
+            });
+        }
+        huge_edges.modules.insert(Vec::new(), edge_root);
+        assert!(
+            verify_kernel_api(&huge_edges, RequiredKernelPort::IdFactory, "rust-identity")
+                .unwrap_err()
+                .contains("use edges exceeding resolver cap")
         );
     }
 }

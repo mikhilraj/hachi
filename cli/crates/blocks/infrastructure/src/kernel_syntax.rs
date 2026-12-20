@@ -1183,8 +1183,9 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
             continue;
         }
         // Skip two-char arrow/comparison tokens so they do not perturb angle-bracket nesting.
-        // Do NOT skip `<<`: qualified generic types like `Result<<u8 as Word>::Out, ...>` contain
-        // consecutive `<` angle brackets that must both be counted.
+        // For `<<`: only skip as an unambiguous arithmetic left-shift when followed (after optional
+        // ASCII spaces) by a digit `0..=9` (a Rust qualified type `<Type as Trait>` can never start
+        // with a digit, so `Result<<u8 as Word>::Out, ...>` still counts both `<` brackets).
         if i + 1 < bytes.len()
             && matches!(
                 (b, bytes[i + 1]),
@@ -1193,6 +1194,16 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
         {
             i += 2;
             continue;
+        }
+        if b == b'<' && i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+            let mut look = i + 2;
+            while look < bytes.len() && matches!(bytes[look], b' ' | b'\t') {
+                look += 1;
+            }
+            if look < bytes.len() && bytes[look].is_ascii_digit() {
+                i += 2;
+                continue;
+            }
         }
 
         match b {
@@ -1431,6 +1442,14 @@ mod tests {
                         .unwrap_err()
                         .contains("generic angle nesting depth")
                 );
+
+                // Clear arithmetic shifts `1u64 << 0 | ... | 1u64 << 24` must NOT trip angle depth!
+                let shift_mask: String = (0..=24)
+                    .map(|bit| format!("(1u64 << {bit})"))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let shift_const = format!("pub const MASK: u64 = {shift_mask};");
+                assert!(check_source_bounds(&shift_const).is_ok());
 
                 // Duplicate `#[path = "time.rs"]` modules rejected BEFORE reading the file twice!
                 let mut dup_reads = 0usize;
