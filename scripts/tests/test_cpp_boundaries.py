@@ -29,6 +29,47 @@ class CppBoundaries(unittest.TestCase):
         for diagnostic in expected:
             self.assertIn(diagnostic, result.stdout)
 
+    def test_installed_surfaces_and_layer_include_roots(self):
+        files, failures = {}, []
+        for target in ("cpp-backend", "cpp-runtime"):
+            path = f"{target}/modules/orders/presentation/src/endpoint.cpp"
+            files[path] = '''#include <demo/shared/books/domain/models/item.hpp>
+#include "shared/books/domain/models/item.hpp"
+#include <books/domain/models/item.hpp>
+#include <demo/orders/domain/models/item.hpp>
+#include <demo/shared/books/application/dtos/result.hpp>
+#include <vendor/shared/books/domain/models/item.hpp>
+#include "demo/shared/books/domain/models/item.hpp"
+'''
+            files[f"{target}/modules/shared/books/domain/include/demo/shared/books/domain/models/item.hpp"] = ""
+            files[f"{target}/modules/orders/domain/include/demo/orders/domain/models/item.hpp"] = ""
+            files[f"{target}/modules/shared/books/application/include/demo/shared/books/application/dtos/result.hpp"] = ""
+            # Only the quoted include resolves to this presentation-local helper.
+            files[f"{target}/modules/orders/presentation/src/demo/shared/books/domain/models/item.hpp"] = ""
+            for line in range(1, 5):
+                failures.append(f"{path}:{line}: forbidden")
+        for target, header, surface in (
+            ("cpp-runtime", "runtime.hpp", "presentation"),
+            ("cpp-sdk", "sdk.hpp", "api"),
+        ):
+            files[f"{target}/include/demo/{header}"] = ""
+            files[f"{target}/modules/shared/books/domain/{header}"] = (
+                f'#include <demo/{header}>\n#include "../../../../include/demo/{header}"\n'
+            )
+            files[f"{target}/src/composition/{header}"] = f'#include <demo/{header}>\n'
+            failures.extend([f"domain -> {surface} via 'demo/{header}'",
+                             f"domain -> {surface} via '../../../../include/demo/{header}'"])
+        files["cpp-runtime/include/books/presentation/exports/facade.hpp"] = (
+            '#include <books/domain/models/internal.hpp>\n')
+        files["cpp-runtime/include/books/domain/models/internal.hpp"] = ""
+        failures.append("presentation -> domain via 'books/domain/models/internal.hpp'")
+        files["cpp-runtime/modules/books/domain/item.hpp"] = (
+            '#include "books/presentation/exports/facade.hpp"\n')
+        failures.append("domain -> presentation via 'books/presentation/exports/facade.hpp'")
+        files["cpp-sdk/include/demo/kernel/sdk.hpp"] = ""
+        files["cpp-sdk/modules/books/domain/item.hpp"] = '#include <demo/kernel/sdk.hpp>\n'
+        self.check(files, failures)
+
     def test_includes_and_links_obey_the_same_matrix(self):
         files, failures = {}, []
         for target in ("cpp-runtime", "cpp-sdk", "cpp-backend"):

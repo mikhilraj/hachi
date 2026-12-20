@@ -9788,18 +9788,48 @@ native_owner() {
   fi
 }
 
+# The backend and runtime expose headers below each layer's include root.
+# Accept both <project/shared/books/domain/...> and the shorter <books/domain/...>
+# only when the corresponding tracked header exists in this target.
+native_layer_header() {
+  local target="$1" header="$2" candidate owner layer
+  local qualified='^([^/]+/)?(shared/[^/]+|[^/]+)/(domain|application|infrastructure|presentation|api)/.+$'
+  [[ "$header" =~ $qualified ]] || return 1
+  owner="${BASH_REMATCH[2]}"
+  layer="${BASH_REMATCH[3]}"
+  if [ -n "${BASH_REMATCH[1]}" ]; then
+    candidate="$target/modules/$owner/$layer/include/$header"
+    if [ -f "$candidate" ] && is_tracked "$candidate"; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  else
+    for candidate in "$target/modules/$owner/$layer/include/"*/"$header" \
+                     "$target/modules/shared/$owner/$layer/include/"*/shared/"$header"; do
+      if [ -f "$candidate" ] && is_tracked "$candidate"; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
 # Only the layer slot of modules/{name}/ or modules/shared/{capability}/ counts.
 # A nested folder named kernel is not the public include/{project}/kernel/ tree.
 native_include() {
   local path="$1" line="$2" header="$3" resolved="$4" target="${1%%/*}" dep src="" module="" local_header=0
   local layout='^[^/]+/modules/(shared/[^/]+|[^/]+)/(domain|application|infrastructure|presentation|api)/'
-  if [[ "$path" =~ $layout ]]; then
+  local installed='^[^/]+/include/([^/]+)/(domain|application|infrastructure|presentation|api)/'
+  local umbrella='^[^/]+/include/[^/]+/[^/]+$'
+  if [[ "$path" =~ $layout || "$path" =~ $installed ]]; then
     module="${BASH_REMATCH[1]}"
     src="${BASH_REMATCH[2]}"
   else
     case "$path" in
       *-sdk/kernel/*|*-sdk/include/*/kernel/*) src=kernel ;;
       *-sdk/include/*) src=api ;;
+      c-runtime/include/*/runtime.h|cpp-runtime/include/*/runtime.hpp) src=presentation ;;
     esac
   fi
   # Detect server contracts even at the runtime composition root. Preserve
@@ -9818,6 +9848,11 @@ native_include() {
     local_header=1
   elif [[ "$header" == */* ]] && is_tracked "$target/modules/shared/$header" && [ -f "$target/modules/shared/$header" ]; then
     dep="$target/modules/shared/$header"
+    local_header=1
+  elif [ -f "$target/include/$header" ] && is_tracked "$target/include/$header"; then
+    dep="$target/include/$header"
+    local_header=1
+  elif [[ "$target" != *-sdk && "$header" == */*/* ]] && dep="$(native_layer_header "$target" "$header")"; then
     local_header=1
   else
     case "$header" in
@@ -9842,6 +9877,17 @@ native_include() {
     dep="${dep#"$target/modules/"}"
     [[ "$dep" == shared/* ]] || dep="${dep%%/*}"
     native_edge "$path:$line" "$src" "" "$header" "$module" "$dep"
+  elif [[ "$local_header" == 1 && "$dep" =~ $installed ]]; then
+    # Installed module headers retain their layer, but no shared/ prefix.
+    native_edge "$path:$line" "$src" "${BASH_REMATCH[2]}" "$header" "$module" "${BASH_REMATCH[1]}"
+  elif [[ "$local_header" == 1 && "$dep" =~ $umbrella ]]; then
+    # Importing an installed umbrella reaches the same surface as its re-exports.
+    case "$dep" in
+      c-sdk/include/*/sdk.h|c-sdk/include/*/sdk_factory.h|cpp-sdk/include/*/sdk.hpp)
+        native_edge "$path:$line" "$src" api "$header" "$module" "$module" ;;
+      c-runtime/include/*/runtime.h|cpp-runtime/include/*/runtime.hpp)
+        native_edge "$path:$line" "$src" presentation "$header" "$module" "$module" ;;
+    esac
   fi
   # A quoted header physically local to the module can share a system header name.
   [ "$local_header" -eq 0 ] || return 0

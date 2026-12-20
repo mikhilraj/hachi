@@ -29,6 +29,48 @@ class CTargetBoundaries(unittest.TestCase):
         for diagnostic in expected:
             self.assertIn(diagnostic, result.stdout)
 
+    def test_installed_surfaces_and_layer_include_roots(self):
+        files, failures = {}, []
+        for target in ("c-backend", "c-runtime"):
+            path = f"{target}/modules/orders/presentation/src/endpoint.c"
+            files[path] = '''#include <demo/shared/books/domain/models/item.h>
+#include "shared/books/domain/models/item.h"
+#include <books/domain/models/item.h>
+#include <demo/orders/domain/models/item.h>
+#include <demo/shared/books/application/dtos/result.h>
+#include <vendor/shared/books/domain/models/item.h>
+#include "demo/shared/books/domain/models/item.h"
+'''
+            files[f"{target}/modules/shared/books/domain/include/demo/shared/books/domain/models/item.h"] = ""
+            files[f"{target}/modules/orders/domain/include/demo/orders/domain/models/item.h"] = ""
+            files[f"{target}/modules/shared/books/application/include/demo/shared/books/application/dtos/result.h"] = ""
+            # Only the quoted include resolves to this presentation-local helper.
+            files[f"{target}/modules/orders/presentation/src/demo/shared/books/domain/models/item.h"] = ""
+            for line in range(1, 5):
+                failures.append(f"{path}:{line}: forbidden")
+        for target, header, surface in (
+            ("c-runtime", "runtime.h", "presentation"),
+            ("c-sdk", "sdk.h", "api"),
+            ("c-sdk", "sdk_factory.h", "api"),
+        ):
+            files[f"{target}/include/demo/{header}"] = ""
+            files[f"{target}/modules/shared/books/domain/{header}"] = (
+                f'#include <demo/{header}>\n#include "../../../../include/demo/{header}"\n'
+            )
+            files[f"{target}/src/composition/{header}"] = f'#include <demo/{header}>\n'
+            failures.extend([f"domain -> {surface} via 'demo/{header}'",
+                             f"domain -> {surface} via '../../../../include/demo/{header}'"])
+        files["c-runtime/include/books/presentation/exports/facade.h"] = (
+            '#include <books/domain/models/internal.h>\n')
+        files["c-runtime/include/books/domain/models/internal.h"] = ""
+        failures.append("presentation -> domain via 'books/domain/models/internal.h'")
+        files["c-runtime/modules/books/domain/item.h"] = (
+            '#include "books/presentation/exports/facade.h"\n')
+        failures.append("domain -> presentation via 'books/presentation/exports/facade.h'")
+        files["c-sdk/include/demo/kernel/sdk.h"] = ""
+        files["c-sdk/modules/books/domain/item.h"] = '#include <demo/kernel/sdk.h>\n'
+        self.check(files, failures)
+
     def test_includes_and_links_obey_the_same_matrix(self):
         files, failures = {}, []
         for target in ("c-runtime", "c-sdk", "c-backend"):
