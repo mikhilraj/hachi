@@ -2143,10 +2143,15 @@ def compare_code_mirror(ctx, result, lang_dir):
         m_lines, m_wrong = normalise_refs(m_text, own=MODULES_SEGMENT, other=SHARED_SEGMENT)
         s_lines, s_wrong = normalise_refs(s_text, own=SHARED_SEGMENT, other=MODULES_SEGMENT)
         if lang_dir.name == "goose":
-            # These imports resolve from the executable root. The shared
-            # twin must explicitly address its own module under shared/.
-            m_lines = [re.sub(r"^([ \t]*import[ \t]+modules\.)\{module\}\.",
-                              r"\g<1>shared.{module}.", line) for line in m_lines]
+            # Root-relative imports and the file's own documented path must point
+            # at the shared module. Do not rewrite other prose or code literals.
+            prefix = lang_dir.parent.parent.name + "/modules/"
+            for i, line in enumerate(m_lines):
+                if i and m_lines[i - 1] == "## Path" and line.startswith(prefix + "{module}/"):
+                    m_lines[i] = prefix + "shared/" + line[len(prefix):]
+                else:
+                    m_lines[i] = re.sub(r"^([ \t]*import[ \t]+modules\.)\{module\}\.",
+                                        r"\g<1>shared.{module}.", line)
         for number in m_wrong:
             result.failures.append(
                 "%s: modules/_template/%s:%d comment_structure_ref names the shared mirror"

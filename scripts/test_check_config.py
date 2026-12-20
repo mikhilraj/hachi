@@ -99,6 +99,26 @@ class ProductConfigurationTests(unittest.TestCase):
         self.assertEqual(lines, [text.replace('ref = "own/', 'ref = "comment-structures/')])
         self.assertFalse(wrong)
 
+    def test_goose_mirror_adjusts_only_own_path_and_imports(self):
+        folder = "goose-backend/code-structures/goose"
+        base = "goose-backend/modules/{module}/domain/item.goose"
+        shared = base.replace("modules/", "modules/shared/")
+        code = ('[template]\ncode = """\n/*\n## Path\n' + base + '\n*/\n'
+                'import modules.{module}.domain.errors.error;\n'
+                '// example ' + base + '\nstruct Item {}\n"""\n')
+        twin = code.replace(base, shared, 1).replace("import modules.", "import modules.shared.")
+        path = folder + "/shared/_template/item.toml"
+        for text, valid in ((twin, True), (code, False),
+                            (twin.replace(shared, base), False),
+                            (twin.replace(shared, shared.replace("item.goose", "other.goose")), False),
+                            (twin.replace(base, shared), False),
+                            (twin.replace("struct Item", "struct Other"), False)):
+            with self.subTest(text=text):
+                ctx = self.fixture({folder + "/modules/_template/item.toml": code, path: text})
+                result = check_config.Result("mirrors")
+                check_config.compare_code_mirror(ctx, result, ctx.path(folder))
+                self.assertEqual(not result.failures, valid, result.failures)
+
     def test_safety_scope_boundaries(self):
         table = {"binds": ["one"], "excludes": {"c-lib": "L-01"}}
         for scope, suffix in (("redaction", "-preview"), ("rule:scope.host", "s")):
