@@ -47,6 +47,7 @@ pub type Sanctions = BTreeSet<(String, String)>;
 
 pub const SHELL: &str = "desktop/crates/shell/infrastructure";
 const SDK_CABI: &str = "sdk/crates/shared/cabi/presentation";
+const SDK_WASM: &str = "sdk/crates/shared/wasm/presentation";
 
 pub fn normalized(name: &str) -> String {
     name.replace('_', "-")
@@ -135,6 +136,26 @@ pub struct Edge<'a> {
 }
 
 impl Edge<'_> {
+    /// The standalone SDK redactor fronts just one application service (S1).
+    /// The feature must be a physical workspace dependency. The shared API
+    /// can also come from a versioned contract in an artifact consumer.
+    fn redactor_dependency(&self, name: &str) -> bool {
+        if self.declaration.kind != Kind::Normal {
+            return false;
+        }
+        match self.effective.destination.as_deref() {
+            Some("sdk/crates/rules/application") => name == "rules-application",
+            Some("contracts/crates/shared/api/application") => name == "shared-api-application",
+            None if self.effective.path.is_none() && !self.effective.inherit => {
+                matches!(
+                    name,
+                    "shared-api-application" | "thiserror" | "wasm-bindgen"
+                )
+            }
+            _ => false,
+        }
+    }
+
     pub fn findings(&self, sanctioned: &Sanctions, policy: ModulePolicy) -> Vec<String> {
         let Self {
             directory: dir,
@@ -147,6 +168,13 @@ impl Edge<'_> {
         let name = normalized(&effective.name);
         let workspace = dir.split('/').next().unwrap_or_default();
         let dst = destination.unwrap_or_default();
+        if policy == ModulePolicy::DddV1
+            && dir == "sdk"
+            && matches!(dep.kind, Kind::Normal | Kind::Build)
+            && (dst == SDK_WASM || name == "shared-wasm-presentation")
+        {
+            results.push("the SDK root cannot depend on the standalone WASM redactor (S1)".into());
+        }
         if dir == SHELL && dst == "sdk" && !(dep.cabi || effective.cabi) {
             results.push("desktop SDK dependency must enable the cabi feature".into());
         }
@@ -189,6 +217,13 @@ impl Edge<'_> {
                 && (dst.starts_with("contracts/crates/") || by_name.is_some_and(|u| u.contract()))
             {
                 results.push(format!("contract kernel and serialization crates cannot depend on another contract crate (via '{}'; S-65)",dep.key));
+            } else if policy == ModulePolicy::DddV1 && dir == SDK_WASM {
+                if !self.redactor_dependency(&name) {
+                    results.push(format!(
+                        "forbidden SDK WASM redactor edge to '{}' via '{}' (S1)",
+                        effective.name, dep.key
+                    ));
+                }
             } else {
                 if let Some(owner) = path_owner.or(by_name)
                     && let Some(reason) =

@@ -1,7 +1,7 @@
 //! Production dependencies belong to a first-party layer, a shared adapter
 //! or an explicitly named site. Workspace pins describe versions and paths.
 //! Ownership is checked at the consuming manifest, using the resolved package.
-use super::{Edge, Kind, Sanctions, Unit, normalized, role};
+use super::{Edge, Kind, SDK_WASM, Sanctions, Unit, normalized, role};
 use shared_architecture_domain::paths::SDK_HOST;
 use std::collections::BTreeMap;
 
@@ -241,7 +241,7 @@ fn grant(root: &str, dir: &str, name: &str, kind: Kind, cli: bool) -> Option<boo
             normal
                 && matches!(
                     dir,
-                    "sdk/crates/shared/wasm/presentation"
+                    SDK_WASM
                         | "wasm/crates/shared/wasm/presentation"
                         | "wasm/cdylib"
                         | "graphics/crates/webgpu/presentation"

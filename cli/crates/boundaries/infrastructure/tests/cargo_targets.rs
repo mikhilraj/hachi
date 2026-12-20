@@ -391,3 +391,92 @@ fn rust_source_references_obey_the_same_package_boundary() {
     "##;
     assert!(inspect(&[(domain, local)]).is_empty());
 }
+
+#[test]
+fn sdk_wasm_redactor_can_reach_only_the_primary_rules_application() {
+    const WASM: &str = "sdk/crates/shared/wasm/presentation/Cargo.toml";
+    const ROOT: &str = "sdk/Cargo.toml";
+    let pin = "workspace.dependencies.redact={package='rules-application',path='crates/rules/application'}";
+    for manifest in [
+        "dependencies.redact={package='rules-application',path='../../../rules/application'}",
+        "dependencies.redact.workspace=true",
+    ] {
+        let files = [(ROOT, pin), (WASM, manifest)];
+        assert_eq!(inspect(&files), Vec::<String>::new());
+        assert!(
+            inspect_with_policy(&files, false)
+                .iter()
+                .any(|s| s.contains("cross-module"))
+        );
+    }
+    for illegal in [
+        "build-dependencies.redact.workspace=true",
+        "dependencies.rules-application='1'",
+    ] {
+        let errors = inspect(&[(ROOT, pin), (WASM, illegal)]);
+        assert!(errors.iter().any(|s| s.contains("edge")), "{errors:?}");
+    }
+    for (src, path) in [
+        (WASM, "crates/orders/application"),
+        (WASM, "crates/rules/domain"),
+        (WASM, "host/crates/rules/application"),
+        (
+            "sdk/host/crates/shared/wasm/presentation/Cargo.toml",
+            "crates/rules/application",
+        ),
+        (
+            "sdk/crates/shared_wasm/presentation/Cargo.toml",
+            "crates/rules/application",
+        ),
+    ] {
+        let target = pin.replace("crates/rules/application", path);
+        let errors = inspect(&[(ROOT, &target), (src, "dependencies.redact.workspace=true")]);
+        assert!(
+            errors
+                .iter()
+                .any(|s| s.starts_with(src) && s.contains("edge")),
+            "{src} -> {path}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn sdk_wasm_adapter_has_a_closed_set_of_production_dependencies() {
+    let adapter = "sdk/crates/shared/wasm/presentation/Cargo.toml";
+    let root = "sdk/Cargo.toml";
+    let deps = r#"
+        [dependencies]
+        thiserror = "1"
+        binding = { package = "wasm-bindgen", version = "0.2" }
+        api.workspace = true
+    "#;
+    for owner in [
+        "workspace.dependencies.api={package='shared-api-application',path='../contracts/crates/shared/api/application'}",
+        "workspace.dependencies.api={package='shared-api-application',version='1'}",
+    ] {
+        let errors = inspect(&[(root, owner), (adapter, deps)]);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    for manifest in [
+        "dependencies.shared-async-application={path='../../async/application'}",
+        "dependencies.shared-common-presentation={path='../../common/presentation'}",
+        "dependencies.shared-api-application={path='../../other/application'}",
+        "dependencies.wasm-bindgen={path='../../common/presentation'}",
+        "dependencies.unrelated={path='../../../rules/application'}",
+    ] {
+        let errors = inspect(&[(adapter, manifest)]);
+        assert!(
+            errors.iter().any(|s| s.contains("edge")),
+            "{manifest}: {errors:?}"
+        );
+    }
+    for edge in [
+        "dependencies.bindings={package='shared-wasm-presentation',path='crates/shared/wasm/presentation'}",
+        "workspace.dependencies.bindings={package='shared-wasm-presentation',path='crates/shared/wasm/presentation'}\ndependencies.bindings.workspace=true",
+    ] {
+        let errors = inspect(&[(root, edge)]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("SDK root"));
+        assert!(inspect_with_policy(&[(root, edge)], false).is_empty());
+    }
+}

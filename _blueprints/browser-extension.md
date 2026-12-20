@@ -831,7 +831,7 @@ Assumptions: the `web/` workspace root and lockfile stay `react-web`'s and accep
 - A native bridge: native messaging to a separately installed host, a Swift `safari/` slice, an App Group, and Safari's containing-app handler. Option B of the research; later, only for a product that needs installed-app capabilities.
 - A generated Xcode wrapper for Safari: the App Store Connect ZIP packager is the v1 path; a wrapper is added only with the native bridge.
 - Embedding the Safari extension in `swift-app`: never; `swift-app` is the iOS product app, and its extension targets are iOS app extensions, not Safari Web Extensions.
-- A WASM core or the full Rust core in the browser: only the narrow `shared-wasm-bindings` redactor. SQLCipher, tokio and reqwest are not usable as the sdk uses them.
+- Running the full Rust SDK in the browser. SQLCipher, Tokio and reqwest rely on host facilities. The extension uses only the `shared-wasm-presentation` redactor.
 - Push and a push SDK: D34; `browser.notifications` is local and optional.
 - `externally_connectable`, `nativeMessaging`, `webRequest`, `cookies`, `tabs`, `downloads`, a side panel as the primary surface, a Chromium-only API as a requirement, Firefox Android, Chrome on iOS, and Safari automation.
 - A durable offline mutation queue; a second storage engine; a SQLite/WASM cache.

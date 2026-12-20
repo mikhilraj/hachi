@@ -126,6 +126,8 @@ Only `shared-cabi-presentation` can import every feature's application facade an
 `shared-serialization-presentation` for C ABI records. It uses `core::ffi` and has no UniFFI dependency.
 Runtime `uniffi` is confined to `crates/*/presentation/`, `crates/shared/common/presentation/`
 and the SDK root package. Only `shared-wasm-presentation` may name `wasm-bindgen`.
+That adapter reaches one feature through `rules-application`. Its remaining direct
+dependencies are `shared-api-application`, `thiserror` and `wasm-bindgen` (S1).
 
 `xtask` is a workspace member that is a dependency of nothing; it names `cbindgen`, `uniffi` (feature `cli`), `toml` and `walkdir` directly and is excluded from the firewall scan roots (as `contracts/xtask` is in its workspace). The cargo-fuzz package `sdk/fuzz/` is excluded from the firewall in the same way (its own `[workspace]`, naming `libfuzzer-sys`, a dependency of nothing), and stays in the compliance scan roots as test code.
 
