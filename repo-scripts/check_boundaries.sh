@@ -40,8 +40,9 @@
 # package.json exports entries and tsconfig extends/references are not resolved, because
 # a lexical scan cannot follow node_modules or symlinks.
 #
-# C includes: every tracked .c, .h, .cc, .hpp, .cxx and .cpp file is read byte for byte (a NUL
-# byte is dropped, as clang ignores it, and a UTF-8 byte order mark may open the first line), and
+# C includes: every tracked .c, .h, .cc, .hpp, .cxx and .cpp file and .hh in C++ targets
+# is read byte for byte (a NUL byte is dropped, as clang ignores it, and a UTF-8 byte order
+# mark may open the first line), and
 # a line is a directive when it starts, after blanks, with # include and a <...> or "..." spelling
 # and it is not inside a /* ... */ comment a previous line opened (a string or // never opens one).
 # The compiler's -I folders are not known, so after any leading ./ is dropped a spelling resolves
@@ -56,7 +57,7 @@
 # (<android/log.h>, <ios/x.h>). An include from ios/swift-sdk/ or c/ into rust-sdk fails. That
 # edge is artefact-only. Not read: a directive split by a backslash continuation,
 # a macro spelling (#include HEADER),
-# #include_next and #import, files ending .hh, .hxx, .inc, .ipp, .m or .mm, and a header reached
+# #include_next and #import, files ending .hxx, .inc, .ipp, .m or .mm, and a header reached
 # only through an -I folder that none of these rules names.
 #
 # --self-test builds throwaway fixture repositories in a mktemp -d tree and asserts that
@@ -9713,13 +9714,162 @@ c_includes() {
     }'
 }
 
+# S-75..S-80. Includes and literal CMake links use the same layer matrix.
+# The legacy c-lib target uses its own layout and never enters this check.
+native_edge() {
+  local location="$1" src="$2" dep="$3" spelling="$4" from="$5" to="$6" family
+  case "$location" in
+    cpp-*) family="S-75/S-76/S-77 C++" ;;
+    c-*) family="S-78/S-79/S-80 C" ;;
+  esac
+  case "$src:$dep" in
+    domain:application|domain:infrastructure|domain:presentation|domain:api|\
+    application:infrastructure|application:presentation|application:api|\
+    infrastructure:presentation|infrastructure:api|\
+    presentation:domain|presentation:infrastructure|api:domain|api:infrastructure)
+      violation "$location: forbidden $family layer edge $src -> $dep via '$spelling'" ;;
+    kernel:*) violation "$location: SDK kernel must not depend on module '$spelling'" ;;
+    *)
+      if [[ "$location" == c-* && -n "$from" && "$from" != shared/* && "$to" != shared/* && "$from" != "$to" ]]; then
+        violation "$location: forbidden cross-module dependency $from -> $to via '$spelling' (S-78..S-80)"
+      fi ;;
+  esac
+}
+
+# Recognize literal framework headers and common imported CMake targets. The
+# SDK splits transport and codecs. Runtime wire adapters belong to the gateway.
+native_owner() {
+  local location="$1" target="$2" module="$3" src="$4" dep="$5" lib owner
+  case "$dep" in
+    h2o.h|h2o/*|h2o|libh2o) lib=h2o ;;
+    libpq-fe.h|postgresql/libpq-fe.h|pq|libpq|PostgreSQL::PostgreSQL) lib=pq ;;
+    drogon/orm/*|pqxx/*|libpqxx::pqxx) lib=orm ;;
+    drogon/*) lib=drogon ;;
+    yyjson.h|yyjson|yyjson::yyjson) lib=yyjson ;;
+    simdjson.h|simdjson/*|glaze/*|simdjson::simdjson|glaze::glaze) lib=cpp_json ;;
+    curl/*|curl|libcurl|CURL::libcurl) lib=curl ;;
+    boost/asio.hpp|boost/asio/*|Boost::asio) lib=asio ;;
+    boost/beast.hpp|boost/beast/*|Boost::beast) lib=beast ;;
+    uv.h|uv/*|uv|libuv|libuv::uv) lib=uv ;;
+    sqlite3.h|sqlite3|SQLite::SQLite3|SQLiteCpp/*|SQLiteCpp) lib=sqlite ;;
+    shared-api-presentation|shared_api_presentation|contracts/crates/shared/api/presentation/*|shared-api-presentation/*|shared_api_presentation/*)
+      lib=server_contract ;;
+    *) return 0 ;;
+  esac
+  case "$target:$lib" in
+    c-backend:h2o|cpp-backend:drogon) owner=shared/web/presentation ;;
+    c-backend:pq|cpp-backend:pq|cpp-backend:orm) owner=shared/db/infrastructure ;;
+    c-backend:yyjson|cpp-backend:cpp_json)
+      case "$module/$src" in
+        shared/json/infrastructure|shared/json/presentation) return 0 ;;
+        *) owner='shared/json/{infrastructure,presentation}' ;;
+      esac ;;
+    *-sdk:curl|cpp-sdk:asio|cpp-sdk:beast) owner=shared/transport/infrastructure ;;
+    c-sdk:yyjson|cpp-sdk:cpp_json) owner=shared/contracts/infrastructure ;;
+    c-runtime:uv|c-runtime:yyjson|cpp-runtime:asio|cpp-runtime:cpp_json) owner=shared/gateway/infrastructure ;;
+    *-sdk:sqlite|*-runtime:sqlite) owner=shared/storage/infrastructure ;;
+    c-*:h2o|c-*:pq|c-*:uv|c-*:curl|c-*:sqlite)
+      # Other targets may wrap additional drivers in infrastructure. The
+      # backend HTTP framework itself is never a client dependency.
+      if [[ "$lib" == h2o || "$src" == kernel || "$src" == domain || "$src" == application || "$src" == presentation || "$src" == api ]]; then
+        violation "$location: '$dep' has no permitted owner in $target $src"
+      fi
+      return 0 ;;
+    *-runtime:server_contract)
+      violation "$location: backend-only presentation contract '$dep' is forbidden in $target"
+      return 0 ;;
+    *) return 0 ;;
+  esac
+  if [ "$module/$src" != "$owner" ]; then
+    violation "$location: '$dep' is confined to modules/$owner in $target"
+  fi
+}
+
+# Only the layer slot of modules/{name}/ or modules/shared/{capability}/ counts.
+# A nested folder named kernel is not the public include/{project}/kernel/ tree.
+native_include() {
+  local path="$1" line="$2" header="$3" resolved="$4" target="${1%%/*}" dep src="" module="" local_header=0
+  local layout='^[^/]+/modules/(shared/[^/]+|[^/]+)/(domain|application|infrastructure|presentation|api)/'
+  if [[ "$path" =~ $layout ]]; then
+    module="${BASH_REMATCH[1]}"
+    src="${BASH_REMATCH[2]}"
+  else
+    case "$path" in
+      *-sdk/kernel/*|*-sdk/include/*/kernel/*) src=kernel ;;
+      *-sdk/include/*) src=api ;;
+    esac
+  fi
+  # Detect server contracts even at the runtime composition root. Preserve
+  # the canonical path for relative includes that traverse several folders.
+  case "$target:${resolved#"$ROOT_ABS"/}" in
+    *-runtime:contracts/crates/shared/api/presentation/*)
+      native_owner "$path:$line" "$target" "$module" "$src" "${resolved#"$ROOT_ABS"/}"
+      return 0 ;;
+  esac
+  # Respect a real quote-local header before interpreting -I spellings.
+  if [[ "$resolved" == "$ROOT_ABS/$target/"* ]] && is_tracked "${resolved#"$ROOT_ABS"/}" && [ -f "$resolved" ]; then
+    dep="${resolved#"$ROOT_ABS"/}"
+    local_header=1
+  elif [[ "$header" == */* ]] && is_tracked "$target/modules/$header" && [ -f "$target/modules/$header" ]; then
+    dep="$target/modules/$header"
+    local_header=1
+  elif [[ "$header" == */* ]] && is_tracked "$target/modules/shared/$header" && [ -f "$target/modules/shared/$header" ]; then
+    dep="$target/modules/shared/$header"
+    local_header=1
+  else
+    case "$header" in
+      "$target"/modules/*) dep="$header" ;;
+      modules/*) dep="$target/$header" ;;
+      shared/*|"$module"/*) dep="$target/modules/$header" ;;
+      "${module#shared/}"/*) dep="$target/modules/shared/$header" ;;
+      domain/*|application/*|infrastructure/*|presentation/*|api/*) dep="$target/modules/${module:-_}/$header" ;;
+      kernel/*) dep="" ;;
+      *)
+        if [[ -n "$module" && "${header#*/}" == "$module/"* ]]; then
+          dep="$target/modules/${header#*/}"
+        else
+          dep="${resolved#"$ROOT_ABS"/}"
+        fi ;;
+    esac
+  fi
+  if [[ "$dep" == "$target/modules/"* && "$dep" =~ $layout ]]; then
+    native_edge "$path:$line" "$src" "${BASH_REMATCH[2]}" "$header" "$module" "${BASH_REMATCH[1]}"
+  elif [[ "$dep" == "$target/modules/"* ]]; then
+    # Private headers at a module root still cross the module boundary.
+    dep="${dep#"$target/modules/"}"
+    [[ "$dep" == shared/* ]] || dep="${dep%%/*}"
+    native_edge "$path:$line" "$src" "" "$header" "$module" "$dep"
+  fi
+  # A quoted header physically local to the module can share a system header name.
+  [ "$local_header" -eq 0 ] || return 0
+  if [[ "$src" == domain || "$src" == application || ( "$target" == c-runtime && "$src" == presentation ) ]]; then
+    case "$target:$header" in
+      c-runtime:uv.h|c-runtime:uv/*|c-runtime:sys/*|c-runtime:unistd.h|c-runtime:windows.h|\
+      c-runtime:winsock2.h|c-runtime:pthread.h|c-runtime:fcntl.h|c-runtime:stdio.h|c-runtime:threads.h|c-runtime:time.h|\
+      cpp-runtime:boost/*|cpp-runtime:sys/*|cpp-runtime:unistd.h|cpp-runtime:windows.h|\
+      cpp-runtime:winsock2.h|cpp-runtime:pthread.h|cpp-runtime:filesystem|cpp-runtime:thread|cpp-runtime:mutex)
+        violation "$path:$line: host OS/runtime header '$header' forbidden in portable $target $src layer"
+        return 0 ;;
+      c-sdk:stdio.h|c-sdk:unistd.h|c-sdk:fcntl.h|c-sdk:sys/socket.h|c-sdk:winsock2.h|c-sdk:pthread.h|\
+      cpp-sdk:fstream|cpp-sdk:filesystem|cpp-sdk:sys/socket.h|cpp-sdk:winsock2.h|cpp-sdk:boost/*|\
+      cpp-sdk:curl/*|cpp-sdk:simdjson.h|cpp-sdk:glaze/*|cpp-sdk:sqlite3.h)
+        violation "$path:$line: external or I/O header '$header' forbidden in $target $src layer"
+        return 0 ;;
+      cpp-*:trantor/*|cpp-*:drogon/*|c-*:h2o.h|c-*:h2o/*|c-*:libpq-fe.h|c-*:curl/*|c-*:sqlite3.h|c-*:yyjson.h)
+        violation "$path:$line: framework/adapter header '$header' forbidden in $target $src layer"
+        return 0 ;;
+    esac
+  fi
+  native_owner "$path:$line" "$target" "$module" "$src" "$header"
+}
+
 # Quoted includes the C resolver reads beside the including file, as "file:line" keys. The
 # iOS text scan below skips exactly these: clang reads the package-local header, and the
 # include scan above has already decided the edge, so the line is no cross-workspace
 # reference.
 : > "$TMP/c_local_includes"
 
-matching_files '\.(c|h|cc|hpp|cxx|cpp)$'
+matching_files '\.(c|h|cc|hpp|cxx|cpp)$|^cpp-(backend|sdk|runtime)/.*\.hh$'
 while IFS= read -r file; do
   # A tracked file deleted from the working tree has no directives to read.
   [ -f "$file" ] || continue
@@ -9778,6 +9928,10 @@ while IFS= read -r file; do
         fi
         # Any other angle spelling is a system or vendored header.
         ;;
+    esac
+    case "$src_target" in
+      cpp-backend|cpp-sdk|cpp-runtime|c-backend|c-sdk|c-runtime)
+        native_include "$file" "$lineno" "$spelled" "$resolved" ;;
     esac
     case "$resolved" in
       "$ROOT_ABS"/*) rel="${resolved#"$ROOT_ABS"/}" ;;
@@ -11687,6 +11841,201 @@ if [ -f "wasm/worker/tsconfig.worker.json" ] && is_tracked "wasm/worker/tsconfig
     violation "wasm/worker/tsconfig.worker.json: \"DOM\" lib is forbidden in Worker tsconfig (S-72 worker-isolation)"
   fi
 fi
+
+# CMake checks are lexical. Inspect literal target_link_libraries calls using the
+# documented {module}_{layer} convention, without evaluating CMake, aliases,
+# generator expressions or variables. Skip comments and bracket arguments.
+matching_files '^(c|cpp)-(backend|sdk|runtime)/(.*/)?CMakeLists\.txt$'
+while IFS= read -r file; do
+  [ -f "$file" ] || continue
+  LC_ALL=C awk '
+    function token(value) {
+      if (!link || value == "") return
+      if (!have_src) { src = value; have_src = 1 }
+      else if (src ~ /^[a-zA-Z0-9_-]+$/ && value ~ /^[a-zA-Z0-9_:-]+$/ && value !~ /^(PUBLIC|PRIVATE|INTERFACE)$/)
+        print FNR "\t" src "\t" value
+    }
+    {
+      rest = $0
+      while (length(rest)) {
+        if (bracket != "") {
+          pos = index(rest, bracket)
+          if (!pos) break
+          rest = substr(rest, pos + length(bracket))
+          bracket = ""
+        } else if (match(rest, /^#?\[=*\[/)) {
+          if (substr(rest,1,1) != "#") token("?")
+          bracket = substr(rest, 1, RLENGTH)
+          rest = substr(rest, RLENGTH + 1)
+          sub(/^#/, "", bracket)
+          gsub(/\[/, "]", bracket)
+        } else if (rest ~ /^#/) break
+        else if (match(rest, /^[[:space:]]+/)) rest = substr(rest, RLENGTH + 1)
+        else if (match(rest, /^"([^"\\]|\\.)*"/)) {
+          quoted = substr(rest, 2, RLENGTH - 2)
+          rest = substr(rest, RLENGTH + 1)
+          token(quoted)
+        } else if (match(rest, /^[^[:space:]()#"]+/)) {
+          word = substr(rest, 1, RLENGTH)
+          rest = substr(rest, RLENGTH + 1)
+          if (depth == 0) command = tolower(word)
+          else if (depth == 1) token(word)
+        } else {
+          c = substr(rest, 1, 1)
+          rest = substr(rest, 2)
+          if (c == "(" && depth++ == 0) {
+            link = (command == "target_link_libraries")
+            have_src = 0
+          } else if (c == ")" && depth > 0 && --depth == 0) {
+            link = 0
+            command = ""
+          }
+        }
+      }
+    }
+  ' "./$file" > "$TMP/native_links"
+  while IFS=$'\t' read -r line src name; do
+    target="${file%%/*}"
+    layer="${src##*_}"
+    case "$layer" in
+      domain|application|infrastructure|presentation|api) ;;
+      *) layer="" ;;
+    esac
+    from="${src%_*}"
+    from="${from/#shared_/shared/}"
+    case "$name" in
+      shared_api_presentation|shared-api-presentation)
+        native_owner "$file:$line" "$target" "$from" "$layer" "$name" ;;
+      *_domain|*_application|*_infrastructure|*_presentation|*_api)
+        if [[ -n "$layer" && "$name" != *::* ]]; then
+          to="${name%_*}"
+          native_edge "$file:$line" "$layer" "${name##*_}" "$name" "$from" "${to/#shared_/shared/}"
+        fi ;;
+      *) native_owner "$file:$line" "$target" "$from" "$layer" "$name" ;;
+    esac
+  done < "$TMP/native_links"
+done < "$TMP/matches"
+
+# ------------------------------------ goose-backend / goose-sdk / goose-runtime (S-81..S-83) ----
+# Track the actual layer slot. A later directory called kernel or domain
+# does not change the edge. Leading-dot imports are local to the source.
+matching_files '^goose-(backend|sdk|runtime)/.*\.(goose|build)$'
+while IFS= read -r file; do
+  case "$file" in */build/*|*/out/*) continue ;; esac
+  [ -f "$file" ] || continue
+  printf '%s\n' "$file"
+done < "$TMP/matches" > "$TMP/goose_files"
+LC_ALL=C awk '
+  function fail(line, message) { print file ":" line ": " message " (S-81..S-83)" }
+  function layer(parts) {
+    if (target == "goose-sdk" && parts[1] ~ /^(kernel|api)$/) return parts[1]
+    if (parts[1] != "modules") return ""
+    return parts[parts[2] == "shared" ? 4 : 3]
+  }
+  function edge(imp, ln,    dst, to) {
+    if (imp == "os" && !local_os[target]) {
+      os_import[target] = 1
+      own_os[file] = 1
+      if (portable) fail(ln, "OS import forbidden in portable " target " " src)
+      return
+    }
+    if (imp !~ /^modules\./) return
+    split(imp, dst, /\./)
+    to = layer(dst)
+    if (src == "kernel")
+      fail(ln, "goose-sdk/kernel must not import module " imp)
+    else if (src == "domain" && to ~ /^(application|infrastructure|presentation|api)$/ ||
+             src == "application" && to ~ /^(infrastructure|presentation|api)$/ ||
+             src == "infrastructure" && to ~ /^(presentation|api)$/ ||
+             src ~ /^(presentation|api)$/ && to ~ /^(domain|infrastructure)$/)
+      fail(ln, "forbidden S-81/S-82/S-83 Goose layer edge " src " -> " to " via " imp)
+    else if (mod != "" && mod != "shared" && dst[2] != "shared" && mod != dst[2])
+      fail(ln, "forbidden cross-module Goose import " mod " -> " dst[2] " via " imp)
+  }
+  # A program imports os once for all of its files. Check direct calls too.
+  function token(t,    host) {
+    if (start) {
+      if (t == ";") { edge(imp, start); start = 0 }
+      else imp = imp t
+    } else if (t == "import") {
+      start = ln
+      imp = ""
+    } else if (t == "extern" && pure) {
+      fail(ln, "extern FFI declaration forbidden in pure Goose " target " " src)
+    } else if (portable && t == "(" && !declaration) {
+      host = prev ~ /^(thread_spawn|thread_spawn_contained|thread_wait|hardware_threads)$/
+      if (host) fail(ln, "thread call " prev " forbidden in portable " target " " src)
+      else if (prev ~ /^(file_exists|read_file|write_file|write_file_atomic|append_file|delete_file|rename_file|make_dir|is_dir|delete_dir|list_dir|time_ns|clock_ns|sleep_ms)$/) {
+        call_file[++calls] = file
+        call_target[calls] = target
+        call_line[calls] = ln
+        call_name[calls] = prev
+      }
+    }
+    declaration = (prev == "fn" || prev == ".")
+    prev = t
+  }
+  # Lex tokens, preserving the line where each statement begins. Goose
+  # supports nested block comments and multi-line triple-quoted strings.
+  function scan(s,    c, pos) {
+    while (length(s)) {
+      if (raw) {
+        pos = index(s, "\"\"\"")
+        if (!pos) return
+        s = substr(s, pos + 3)
+        raw = 0
+      } else if (depth) {
+        if (!match(s, /\/\*|\*\//)) return
+        depth += (substr(s, RSTART, 2) == "/*" ? 1 : -1)
+        s = substr(s, RSTART + 2)
+      } else if (s ~ /^\/\//) return
+      else if (s ~ /^\/\*/) { depth++; s = substr(s, 3) }
+      else if (s ~ /^"""/) { raw = 1; s = substr(s, 4) }
+      else if (match(s, /^[[:space:]]+|^"([^"\\]|\\.)*"|^\047([^\047\\]|\\.)*\047/))
+        s = substr(s, RLENGTH + 1)
+      else {
+        match(s, /^[[:alnum:]_]+|^./)
+        c = substr(s, 1, RLENGTH)
+        s = substr(s, RLENGTH + 1)
+        token(c)
+      }
+    }
+  }
+  NR == FNR {
+    if ($0 ~ /^goose-[^\/]+\/os\.goose$/) local_os[substr($0, 1, index($0, "/") - 1)] = 1
+    next
+  }
+  {
+    file = $0
+    target = substr(file, 1, index(file, "/") - 1)
+    split(substr(file, length(target) + 2), path, "/")
+    src = layer(path)
+    if (!src && !/^goose-[^\/]+\/(main|sdk|src\/.*)\.goose$/) next
+    mod = (path[1] == "modules" ? path[2] : "")
+    pure = src ~ /^(domain|application|kernel|api)$/ || (target == "goose-runtime" && src == "presentation")
+    portable = pure && target != "goose-backend"
+    if (file ~ /\.build$/) {
+      if (pure) fail(1, "C-interop .build sidecar forbidden in pure Goose " target " " src)
+      next
+    }
+    depth = raw = start = ln = declaration = 0
+    prev = ""
+    while ((status = getline text < file) > 0) { ln++; scan(text) }
+    if (status < 0) exit 1
+    close(file)
+  }
+  END {
+    for (i = 1; i <= calls; i++) {
+      file = call_file[i]
+      if (os_import[call_target[i]] && !own_os[file])
+        fail(call_line[i], "host call " call_name[i] " forbidden in portable Goose")
+    }
+  }
+' "$TMP/goose_files" "$TMP/goose_files" > "$TMP/goose_edges"
+while IFS= read -r msg; do
+  [ -n "$msg" ] || continue
+  violation "$msg"
+done < "$TMP/goose_edges"
 
 # --------------------------------------------------------------- verdict ----
 if [ "$VIOLATIONS" -gt 0 ]; then

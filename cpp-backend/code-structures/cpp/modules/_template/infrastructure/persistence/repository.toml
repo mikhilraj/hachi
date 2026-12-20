@@ -1,0 +1,99 @@
+[metadata]
+layer = "infrastructure"
+category = "persistence"
+comment_structure_ref = "comment-structures/modules/_template/infrastructure/persistence"
+file_name = "postgres_catalog_repository.hpp"
+
+[template]
+code = """
+/*
+ * Parameterized database adapter for a worker dispatched by shared web presentation.
+ * Created_on: {date}
+ */
+#pragma once
+
+#include "{module}/domain/interfaces/catalog_repository.hpp"
+
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace {project}::{module}::infrastructure::persistence {
+
+// The shared database owner implements this interface off the Trantor event loop.
+struct ParameterizedDbClient {
+    virtual ~ParameterizedDbClient() = default;
+    [[nodiscard]] virtual auto query_archived_state(
+        std::string_view sql, std::string_view id, std::chrono::milliseconds timeout) const
+        -> std::optional<bool> = 0;
+    [[nodiscard]] virtual auto archive_if_active(
+        std::string_view sql, std::string_view id, std::chrono::milliseconds timeout) const
+        -> bool = 0;
+};
+
+/**
+ * Read validated domain objects and guard concurrent updates with a conditional write.
+ *
+ * Created_on: {date}
+ * Created_by: {author}
+ * Updated_on: {date}
+ * Updated_by: {author}
+ * Reviewed_by: {reviewer}
+ * Review_date: {date}
+ * Domain_expert: {domain_expert}
+ */
+class PostgresCatalogRepository final : public domain::interfaces::CatalogRepository {
+    using Error = domain::errors::CatalogDomainError;
+    using Item = domain::models::CatalogItem;
+    static constexpr std::chrono::milliseconds kTimeout{2000};
+    static constexpr std::string_view kSelect =
+        "SELECT archived FROM catalog_items WHERE id = $1 LIMIT 1";
+    static constexpr std::string_view kArchive =
+        "UPDATE catalog_items SET archived = TRUE WHERE id = $1 AND archived = FALSE";
+
+public:
+    explicit PostgresCatalogRepository(std::shared_ptr<const ParameterizedDbClient> db) noexcept
+        : db_(std::move(db)) {}
+
+    [[nodiscard]] auto find_by_id(std::string_view id) const noexcept
+        -> std::expected<Item, Error> override {
+        if (id.empty()) {
+            return std::unexpected(Error::kInvalidIdentifier);
+        }
+        if (!db_) {
+            return std::unexpected(Error::kStorageFailure);
+        }
+        try {
+            const auto archived = db_->query_archived_state(kSelect, id, kTimeout);
+            if (!archived) {
+                return std::unexpected(Error::kNotFound);
+            }
+            return Item::create(std::string(id), *archived);
+        } catch (...) {
+            return std::unexpected(Error::kStorageFailure);
+        }
+    }
+
+    [[nodiscard]] auto save(const Item& item) noexcept -> std::expected<void, Error> override {
+        if (!db_ || !item.archived()) {
+            return std::unexpected(Error::kStorageFailure);
+        }
+        try {
+            if (!db_->archive_if_active(kArchive, item.id(), kTimeout)) {
+                return std::unexpected(Error::kAlreadyArchived);
+            }
+            return {};
+        } catch (...) {
+            return std::unexpected(Error::kStorageFailure);
+        }
+    }
+
+private:
+    std::shared_ptr<const ParameterizedDbClient> db_;
+};
+
+}  // namespace {project}::{module}::infrastructure::persistence
+"""

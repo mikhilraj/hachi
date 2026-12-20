@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 // Each path exercises the shipped registry, including the nested web and Android roots.
-const CASES: [(&str, &str, &str); 19] = [
+const CASES: [(&str, &str, &str); 28] = [
     ("_cross_target", "contracts/api/domain/src/item.rs", ""),
     (
         "rust-backend",
@@ -94,6 +94,51 @@ const CASES: [(&str, &str, &str); 19] = [
         "android/wear/feature/catalog/src/main/kotlin/org/example/Item.kt",
         "composition_root/class",
     ),
+    (
+        "cpp-backend",
+        "cpp-backend/modules/catalog/domain/src/item.cpp",
+        "composition_root/function",
+    ),
+    (
+        "cpp-sdk",
+        "cpp-sdk/modules/catalog/domain/src/item.cpp",
+        "composition_root/function",
+    ),
+    (
+        "cpp-runtime",
+        "cpp-runtime/modules/catalog/domain/src/item.cpp",
+        "composition_root/function",
+    ),
+    (
+        "c-backend",
+        "c-backend/modules/catalog/domain/src/item.c",
+        "composition_root/function",
+    ),
+    (
+        "c-sdk",
+        "c-sdk/modules/catalog/domain/src/item.c",
+        "composition_root/function",
+    ),
+    (
+        "c-runtime",
+        "c-runtime/modules/catalog/domain/src/item.c",
+        "composition_root/function",
+    ),
+    (
+        "goose-backend",
+        "goose-backend/modules/catalog/domain/src/item.goose",
+        "composition_root/function",
+    ),
+    (
+        "goose-sdk",
+        "goose-sdk/modules/catalog/domain/src/item.goose",
+        "composition_root/function",
+    ),
+    (
+        "goose-runtime",
+        "goose-runtime/modules/catalog/domain/src/item.goose",
+        "composition_root/function",
+    ),
 ];
 
 fn source(path: &str) -> (&'static str, &'static str) {
@@ -102,7 +147,8 @@ fn source(path: &str) -> (&'static str, &'static str) {
         "kt" => ("kotlin", "class Item\n"),
         "swift" => ("swift", "package struct Item {}\n"),
         "ts" => ("typescript", "export function item() {}\n"),
-        "h" | "cpp" => ("c", "int item(void);\n"),
+        "c" | "h" | "cpp" => ("c", "int item(void);\n"),
+        "goose" => ("goose", "fn item() -> i32 { return 0; }\n"),
         "py" => ("python", "class Item:\n    pass\n"),
         "wgsl" => ("wgsl", "@compute @workgroup_size(1)\nfn item() {}\n"),
         "toml" => ("toml", "[item]\nlabel = '# retained'\n"),
@@ -162,7 +208,8 @@ fn fixture() -> TempDir {
         }
         let layer = match target {
             "rust-backend" | "rust-sdk" | "rust-runtime" | "kotlin-sdk" | "swift-sdk"
-            | "typescript-sdk" => "domain",
+            | "typescript-sdk" | "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend"
+            | "c-sdk" | "c-runtime" | "goose-backend" | "goose-sdk" | "goose-runtime" => "domain",
             "wasm-runtime" => "application",
             "desktop" => "commands",
             "swift-app" | "macos-app" | "watchos-app" | "wear-app" | "kotlin-app" => "presentation",
@@ -270,6 +317,15 @@ fn scoped_queries_graph_and_workflows() {
             "graphics",
             "python-worker",
             "react-web",
+            "cpp-backend",
+            "cpp-sdk",
+            "cpp-runtime",
+            "c-backend",
+            "c-sdk",
+            "c-runtime",
+            "goose-backend",
+            "goose-sdk",
+            "goose-runtime",
         ])
     );
     assert!(plan["next_questions"].as_array().unwrap().iter().any(|q| {
@@ -1176,5 +1232,40 @@ fn runtime_templates_render_their_literal_code() {
         }
         assert_eq!(count, expected);
     }
+    session.finish();
+}
+
+#[test]
+fn goose_declaration_docs_preserve_the_module_header() {
+    let schema = "goose-backend/comment-structures/composition_root/function.toml";
+    let tmp = schema_repo("goose-backend", schema);
+    let repo = tmp.path();
+    let path = "goose-backend/main.goose";
+    let header = "/*\n# Catalog\n\n## Purpose\nKeep catalog operations separate.\n*/\n\n";
+    let first = "fn item() -> i32 { return 0; }\n";
+    let second = "fn count(id: i32) -> i32 { return id; }\n";
+    let summary = "// Purpose: Count the catalog items.\n";
+    write_file(
+        &repo.join(path),
+        &format!("{header}{first}{summary}{second}"),
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.current_dir(repo);
+    });
+    let mut args = json!({"target":"goose-backend","paths":[path],"action":"repair-preview"});
+    let plan = preview(&mut session, repo, "hachi_docs", args.clone());
+    assert_eq!(plan["schemas"][0]["path"], schema);
+    let output = fs::read_to_string(repo.join(path)).unwrap();
+    assert!(
+        output.starts_with(&format!("{header}// Purpose:")),
+        "{output}"
+    );
+    assert!(output.contains(&format!("{first}{summary}")), "{output}");
+    assert!(output.ends_with(second), "{output}");
+    assert_eq!(output.matches("// Purpose:").count(), 2, "{output}");
+    args["action"] = json!("audit");
+    let report = tool_payload(&session.call("hachi_docs", args));
+    assert_eq!(report["coverage"]["documented"], 2);
+    assert_eq!(report["coverage"]["matched"], 2);
     session.finish();
 }

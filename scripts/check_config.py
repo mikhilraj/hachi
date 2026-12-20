@@ -2142,6 +2142,11 @@ def compare_code_mirror(ctx, result, lang_dir):
         # short form "comment-structures/{layer}/{category}/"; both spellings compare equal.
         m_lines, m_wrong = normalise_refs(m_text, own=MODULES_SEGMENT, other=SHARED_SEGMENT)
         s_lines, s_wrong = normalise_refs(s_text, own=SHARED_SEGMENT, other=MODULES_SEGMENT)
+        if lang_dir.name == "goose":
+            # These imports resolve from the executable root. The shared
+            # twin must explicitly address its own module under shared/.
+            m_lines = [re.sub(r"^([ \t]*import[ \t]+modules\.)\{module\}\.",
+                              r"\g<1>shared.{module}.", line) for line in m_lines]
         for number in m_wrong:
             result.failures.append(
                 "%s: modules/_template/%s:%d comment_structure_ref names the shared mirror"
@@ -2154,7 +2159,7 @@ def compare_code_mirror(ctx, result, lang_dir):
             )
         if m_lines != s_lines:
             result.failures.append(
-                "%s: %s differs between the mirrors beyond comment_structure_ref (first at line %d)"
+                "%s: %s differs between the mirrors beyond mirror-specific references (first at line %d)"
                 % (label, name, first_difference(m_lines, s_lines))
             )
         elif not m_wrong and not s_wrong:
@@ -4108,9 +4113,9 @@ def check_manifest(ctx):
                     % (label, exports, layers)
                 )
 
-        # Strict non-skipping 4-layer Hexagonal DDD for Rust DDD targets (S-65, S-70, S-72):
+        # Strict non-skipping 4-layer Hexagonal DDD for presentation-layered DDD targets (S-65, S-70, S-72, S-75, S-77, S-78, S-80, S-81, S-83):
         # unused outer layers may be omitted only in dependency order; never skip a middle layer.
-        if target in ("rust-backend", "rust-sdk", "rust-runtime", "wasm-runtime"):
+        if target in ("rust-backend", "rust-sdk", "rust-runtime", "wasm-runtime", "cpp-backend", "cpp-runtime", "c-backend", "c-runtime", "goose-backend", "goose-runtime"):
             layer_set = {v for v in layers if isinstance(v, str)}
             if not layer_set:
                 result.failures.append(
@@ -4127,7 +4132,7 @@ def check_manifest(ctx):
                     "%s: layers %r includes 'presentation' without 'application' (S-65)"
                     % (label, layers)
                 )
-        elif target in ("kotlin-sdk", "swift-sdk", "typescript-sdk"):
+        elif target in ("kotlin-sdk", "swift-sdk", "typescript-sdk", "cpp-sdk", "c-sdk", "goose-sdk"):
             layer_set = {v for v in layers if isinstance(v, str)}
             if not layer_set:
                 result.failures.append(
@@ -5649,7 +5654,7 @@ DECLARATIONS_ALLOW_FILE = "scripts/declarations_allow.toml"
 # source (template, contract structure, product data or allow list) made it pass.
 DECLARATIONS_SHOW_ACCEPTED = False
 
-DECLARATIONS_LANGS = ("rust", "kotlin", "swift", "typescript", "c", "python")
+DECLARATIONS_LANGS = ("rust", "kotlin", "swift", "typescript", "c", "cpp", "goose", "python")
 # The one target whose `presentation/` templates are the UniFFI surface the host SDKs generate
 # their records, objects, enums and errors from (uniffi-contract.toml, D40).
 DECLARATIONS_UNIFFI_PRODUCER = "rust-sdk"
@@ -5707,6 +5712,16 @@ DECLARATIONS_PRIMITIVES = {
         "bool char double float int int8_t int16_t int32_t int64_t long short size_t ssize_t "
         "uint8_t uint16_t uint32_t uint64_t unsigned void".split()
     ),
+    "cpp": frozenset(
+        "bool char double float int int8_t int16_t int32_t int64_t long short size_t ssize_t "
+        "uint8_t uint16_t uint32_t uint64_t unsigned void auto string string_view vector span "
+        "optional expected unexpected unique_ptr shared_ptr weak_ptr variant tuple pair map "
+        "unordered_map set unordered_set array mutex atomic chrono duration time_point Task "
+        "HttpRequestPtr HttpResponsePtr HttpResponse DbClientPtr Error".split()
+    ),
+    "goose": frozenset(
+        "bool char f32 f64 i8 i16 i32 i64 str u8 u16 u32 u64 void Option Result".split()
+    ),
     "python": frozenset(
         "Any AnyStr Awaitable Callable ClassVar Coroutine Dict ExceptionGroup Final FrozenSet Generic "
         "Iterable Iterator List Literal Mapping MutableMapping MutableSequence NamedTuple "
@@ -5722,6 +5737,8 @@ DECLARATIONS_FENCE_LANGS = {
     "swift": "swift",
     "ts": "typescript", "tsx": "typescript", "typescript": "typescript", "javascript": "typescript", "js": "typescript", "jsx": "typescript",
     "c": "c", "h": "c",
+    "cpp": "cpp", "cc": "cpp", "cxx": "cpp", "hpp": "cpp", "hh": "cpp", "c++": "cpp",
+    "goose": "goose",
     "py": "python", "python": "python",
 }
 DECLARATIONS_LANG_MARKERS = {
@@ -5754,15 +5771,25 @@ DECLARATIONS_LANG_MARKERS = {
         (r"#include\s*[<\"]", 5), (r"\btypedef\b", 3), (r"\bstatic\s+(?:inline\s+)?\w+", 1),
         (r"\bstruct\s+\w+\s*\{", 1), (r"\bvoid\s+\w+\s*\(", 2),
     ],
+    "cpp": [
+        (r"\bnamespace\s+\w+", 4), (r"\bstd::\w+", 4), (r"\btemplate\s*<", 4),
+        (r"\bco_await\b|\bco_return\b", 4), (r"\bconstexpr\b|\bnoexcept\b", 3),
+        (r"#pragma\s+once\b", 4), (r"\bclass\s+[A-Z]\w*", 2),
+    ],
+    "goose": [
+        (r"\bextern\s+fn\b", 5), (r"\bu8\[>\.\.\]|\[\.\.\d+\]|\[:\]", 5),
+        (r"\breturn\s+from\b", 5), (r"\bfn\s+[a-z_]\w*\s*\(", 3),
+        (r"\b(?:struct|enum)\s+[A-Z]\w*\s*\{", 2),
+    ],
 }
 DECLARATIONS_QUOTES = {
     "rust": ('"',), "swift": ('"',), "kotlin": ('"',),
-    "typescript": ('"', "'", "`"), "c": ('"', "'"), "python": ('"', "'"),
+    "typescript": ('"', "'", "`"), "c": ('"', "'"), "cpp": ('"', "'"), "goose": ('"', "'"), "python": ('"', "'"),
 }
 DECLARATIONS_MANIFEST_SUFFIXES = (
     ".toml", ".yaml", ".yml", ".json", ".xml", ".plist", ".pbxproj", ".xcodeproj",
     ".xcconfig", ".entitlements", ".gradle", ".kts", ".properties", ".lock", ".sh",
-    ".md", ".sql", ".proto", ".graphql", ".wgsl", ".glsl", ".css", ".html",
+    ".md", ".sql", ".proto", ".graphql", ".wgsl", ".glsl", ".css", ".html", ".build",
 )
 DECLARATIONS_MANIFEST_WORDS = (
     "manifest", "gradle", "plist", "pbxproj", "xcconfig", "entitlements", "package_json",
@@ -6593,7 +6620,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             i += 1
             continue
         if triple:
-            if lang != "kotlin" and text[i] == "\\":
+            if lang not in ("kotlin", "goose") and text[i] == "\\":
                 blank(i, i + 2)
                 i += 2
                 continue
@@ -6659,7 +6686,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 blank(i, cm.end())
                 i = cm.end()
                 continue
-        if (lang in ("python", "kotlin", "swift") and text.startswith('"""', i)) or (
+        if (lang in ("python", "kotlin", "swift", "goose") and text.startswith('"""', i)) or (
             lang == "python" and text.startswith("'''", i)
         ):
             triple = text[i:i + 3]
@@ -6681,7 +6708,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                     i += 1
                 continue
             if text.startswith("/*", i):
-                if lang in ("rust", "kotlin", "swift"):
+                if lang in ("rust", "kotlin", "swift", "goose"):
                     comment_depth, end_c = 1, n
                     for delimiter in _DECL_BLOCK_DELIMITER.finditer(text, i + 2):
                         comment_depth += 1 if delimiter.group() == "/*" else -1
@@ -8974,8 +9001,17 @@ def _decl_parse(code, lang, *, file="", python=None, source=None):
         patterns.append(
             r"\b(?:pub(?:\([^)]*\))?\s+)?(?P<kind>struct|enum|trait|union|type)\s+(?P<name>[A-Z]\w*)"
         )
-    elif lang == "c":
-        patterns.append(r"\b(?P<kind>struct|enum|union)\s+(?P<name>[A-Z]\w*)")
+    elif lang in ("c", "cpp"):
+        # Export macros can sit between a C++ class key and its name. Require
+        # a following declaration so an upper-case tag still names itself.
+        visibility = (r"(?:[A-Z][A-Z0-9_]*_(?:API|PUBLIC|EXPORT)\s+"
+                      r"(?=[A-Z]\w*\s*(?:final\b|[:{;])))?" if lang == "cpp" else "")
+        patterns.append(r"\b(?P<kind>struct|class|enum(?:\s+class)?|union)\s+"
+                        + visibility + r"(?P<name>[A-Z]\w*)")
+        if lang == "cpp":
+            patterns.append(r"\busing\s+(?P<name>[A-Z]\w*)\s*=")
+    elif lang == "goose":
+        patterns.append(r"\b(?P<kind>struct|enum|type)\s+(?P<name>[A-Z]\w*)")
     elif lang == "python":
         # Retain the lexical fallback for incomplete snippets.
         patterns.append(r"\b(?P<kind>class)\s+(?P<name>" + _DECL_TYPE_NAME + ")")
@@ -12133,15 +12169,37 @@ def _decl_type_uses(code, lang, visible=(), *, allowed=(), variants=None, ts=Non
             if context == "call" and (position in method_names or skip_call(position)):
                 continue
             add(name, position, context)
-    elif lang == "c":
-        for match in re.finditer(r"\b(?:struct|enum|union)\s+([A-Za-z_]\w*)", cleaned):
+    elif lang in ("c", "cpp"):
+        for match in re.finditer(r"\b(?:struct|class|enum(?:\s+class)?|union)\s+([A-Za-z_]\w*)", cleaned):
             if _decl_type_ok(match.group(1), lang, extra=("FILE",)):
                 add(match.group(1), match.start(1), "tag")
-        for match in re.finditer(r"\b([A-Z]\w*)\s+\**\w+\s*[;=,)\[]", cleaned):
+        for match in re.finditer(r"\b([A-Z]\w*)\s+[*&]*\w+\s*[;=,)\[]", cleaned):
             add(match.group(1), match.start(1), "decl")
         for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\(", cleaned):
             if not skip_call(match.start(1)):
                 add(match.group(1), match.start(1), "call")
+    elif lang == "goose":
+        enum_ranges = []
+        for enum_match in re.finditer(r"\benum\s+[A-Z]\w*[^{;\n]*\{", cleaned):
+            _, opened, ended = _decl_brace_body(cleaned, enum_match.end() - 1)
+            if opened is not None:
+                enum_ranges.append((opened, ended))
+        for match in re.finditer(r"(?<!:):(?!:)\s*(?:const\s+)?([A-Z]\w*)", cleaned):
+            add(match.group(1), match.start(1), "type")
+        for match in re.finditer(r"->[ \t]*([A-Za-z0-9_ \t,&\[\]:.\n]+?)(?=[{;=])", cleaned):
+            for tok in re.finditer(r"\b([A-Z]\w*)\b", match.group(1)):
+                add(tok.group(1), match.start(1) + tok.start(1), "return")
+        for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\{", cleaned):
+            prefix = cleaned[max(0, match.start() - 32):match.start()]
+            if re.search(r"\b(?:enum|struct|type|fn)\s+$", prefix[-12:]):
+                continue
+            if re.search(r"[A-Z]\w*\s*\.\s*$", prefix):
+                continue
+            if any(start <= match.start(1) < end for start, end in enum_ranges):
+                continue
+            add(match.group(1), match.start(1), "struct-lit")
+        for match in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*\.\s*[A-Z]\w*", cleaned):
+            add(match.group(1), match.start(1), "enum-qual")
     elif lang == "python":
         for match in re.finditer(r"\bclass\s+\w+\s*\(([^)]*)\)", cleaned):
             for token in re.finditer(r"\b([A-Z]\w*)", match.group(1)):

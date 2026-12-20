@@ -238,6 +238,20 @@ impl Compiler {
                     ) && rel.starts_with("crates/")
                         && !rel.starts_with("crates/shared/")
                         && rel.split('/').count() >= 3
+                    || matches!(
+                        target,
+                        "cpp-backend"
+                            | "cpp-sdk"
+                            | "cpp-runtime"
+                            | "c-backend"
+                            | "c-sdk"
+                            | "c-runtime"
+                            | "goose-backend"
+                            | "goose-sdk"
+                            | "goose-runtime"
+                    ) && rel.starts_with("modules/")
+                        && !rel.starts_with("modules/shared/")
+                        && rel.split('/').count() >= 3
                 {
                     report.add(
                         "structural",

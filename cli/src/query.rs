@@ -138,8 +138,11 @@ fn marked(item: &toml_edit::Item, text: &str) -> bool {
 // Shared capability crates and presentation-only host features have separate layouts.
 fn valid_module_layers(target: &str, layers: &BTreeSet<&str>) -> bool {
     let public = match target {
-        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => "presentation",
-        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" => "api",
+        "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" | "cpp-backend"
+        | "cpp-runtime" | "c-backend" | "c-runtime" | "goose-backend" | "goose-runtime" => {
+            "presentation"
+        }
+        "kotlin-sdk" | "swift-sdk" | "typescript-sdk" | "cpp-sdk" | "c-sdk" | "goose-sdk" => "api",
         "kotlin-app" => return layers.len() == 1 && layers.contains("presentation"),
         _ => return true,
     };
@@ -404,15 +407,29 @@ pub struct ComplianceFilter<'a> {
     pub query: Option<&'a str>,
 }
 
-/// The running size of what one tool call gathers, refused once it passes
-/// `MAX_QUERY_RESPONSE_BYTES`.
+/// Cap on internal graph indexing across all active targets of a repository.
+/// Tool responses remain bounded by `MAX_QUERY_RESPONSE_BYTES` and `graph::MAX_BYTES`.
+pub(crate) const MAX_GRAPH_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The running size of what one tool call gathers, refused once it passes its limit.
 struct ResponseBudget {
     used: u64,
+    limit: u64,
 }
 
 impl ResponseBudget {
     fn new() -> Self {
-        Self { used: 0 }
+        Self {
+            used: 0,
+            limit: MAX_QUERY_RESPONSE_BYTES,
+        }
+    }
+
+    fn for_graph() -> Self {
+        Self {
+            used: 0,
+            limit: MAX_GRAPH_INDEX_BYTES,
+        }
     }
 
     /// Count `bytes` more toward the result.
@@ -420,9 +437,15 @@ impl ResponseBudget {
         self.used = self
             .used
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        if self.used > MAX_QUERY_RESPONSE_BYTES {
+        if self.used > self.limit {
+            if self.limit == MAX_GRAPH_INDEX_BYTES {
+                return Err(HachiError::InvalidArgument(format!(
+                    "the active target graph would exceed the {MAX_GRAPH_INDEX_BYTES}-byte index limit"
+                )));
+            }
             return Err(HachiError::InvalidArgument(format!(
-                "the result would exceed the {MAX_QUERY_RESPONSE_BYTES}-byte limit for one tool call; narrow the request"
+                "the result would exceed the {}-byte limit for one tool call; narrow the request",
+                self.limit
             )));
         }
         Ok(())
@@ -3506,6 +3529,21 @@ mod tests {
     }
 
     #[test]
+    fn graph_index_and_query_results_have_separate_bounded_budgets() {
+        let mut query = ResponseBudget::new();
+        let mut graph = ResponseBudget::for_graph();
+        let eight_mib = 8 * 1024 * 1024;
+        query.charge(eight_mib).unwrap();
+        assert!(query.charge(1).is_err());
+        graph.charge(eight_mib + 1).unwrap();
+        graph
+            .charge(MAX_GRAPH_INDEX_BYTES as usize - eight_mib - 1)
+            .unwrap();
+        let error = graph.charge(1).unwrap_err();
+        assert!(error.to_string().contains("index limit"), "{error}");
+    }
+
+    #[test]
     fn every_module_list_element_is_charged_its_storage() {
         let table: toml::Table =
             toml::from_str("layers = [\"\", \"\", \"ab\", 3]\n").expect("toml");
@@ -4971,6 +5009,7 @@ mod tests {
         }
         let mut spent = ResponseBudget {
             used: MAX_QUERY_RESPONSE_BYTES,
+            limit: MAX_QUERY_RESPONSE_BYTES,
         };
         let mut skipped = SkippedRules::default();
         assert!(
@@ -4988,7 +5027,8 @@ mod tests {
             Warnings::new()
                 .push(
                     &mut ResponseBudget {
-                        used: MAX_QUERY_RESPONSE_BYTES
+                        used: MAX_QUERY_RESPONSE_BYTES,
+                        limit: MAX_QUERY_RESPONSE_BYTES,
                     },
                     "error".into()
                 )

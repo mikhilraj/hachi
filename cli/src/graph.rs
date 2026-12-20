@@ -651,7 +651,7 @@ impl ArchGraph {
     }
 
     fn compile(ctx: &QueryContext, watch: &mut Watch) -> Result<Self> {
-        let mut budget = ResponseBudget::new();
+        let mut budget = ResponseBudget::for_graph();
         let mut fingerprints = BTreeMap::new();
         let mut roots = None;
         let mut manifest = None;
@@ -1021,6 +1021,10 @@ impl Builder {
                 let base = match target {
                     "rust-backend" | "rust-sdk" | "rust-runtime" | "wasm-runtime" => {
                         format!("{prefix}/crates/{}", module.name)
+                    }
+                    "cpp-backend" | "cpp-sdk" | "cpp-runtime" | "c-backend" | "c-sdk"
+                    | "c-runtime" | "goose-backend" | "goose-sdk" | "goose-runtime" => {
+                        format!("{prefix}/modules/{}", module.name)
                     }
                     "typescript-sdk" => format!("{prefix}/src/modules/{}", module.name),
                     "kotlin-app" if prefix != "android/feature" => continue,

@@ -14,7 +14,7 @@ Created and maintained by **Rusty**.
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
 [![Notice Apache 2.0 §4](https://img.shields.io/badge/NOTICE-Apache%202.0%20%C2%A74-4f46e5?style=flat-square)](NOTICE)
 [![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
-[![19 Targets](https://img.shields.io/badge/targets-19-059669?style=flat-square)](#supported-targets)
+[![28 Targets](https://img.shields.io/badge/targets-28-059669?style=flat-square)](#supported-targets)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-7c3aed?style=flat-square)](#connect-your-coding-agent-hachi-mcp)
 
 [Why `hachi`](#-why-hachi) · [How It Works](#-how-it-works) · [Quick Start](#-quick-start) · [MCP Setup](#connect-your-coding-agent-hachi-mcp) · [Targets](#supported-targets) · [Docs](#documentation--explorers) · [License](#license--attribution)
@@ -26,7 +26,7 @@ Created and maintained by **Rusty**.
 ## ◆ Why `hachi`?
 
 > [!IMPORTANT]
-> **One versioned source of truth across 19 targets.** Consumer repos pin a stack release in `.hachi/hachi.toml`, query only active targets via `hachi mcp`, enforce architecture and contract gates, and export zero-trace OSS repositories with `hachi export`.
+> **One versioned source of truth across 28 targets.** Consumer repos pin a stack release in `.hachi/hachi.toml`, query only active targets via `hachi mcp`, enforce architecture and contract gates, and export zero-trace OSS repositories with `hachi export`.
 
 - **Versioned architectural source of truth** — Consumer repositories pin a stack release in `.hachi/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
 - **Target-scoped MCP context** — Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
@@ -42,7 +42,7 @@ Created and maintained by **Rusty**.
 
 ```mermaid
 flowchart LR
-    S["hachi Release<br/>(19 Targets incl. _cross_target)"] --> C["Shared Cache<br/>(~/.cache/hachi)"]
+    S["hachi Release<br/>(28 Targets incl. _cross_target)"] --> C["Shared Cache<br/>(~/.cache/hachi)"]
     C --> P["Consumer Repo<br/>(.hachi/hachi.toml + product.toml)"]
     P --> M["hachi mcp<br/>(25 Scoped Tools)"]
     M --> A["Coding Agents<br/>(Claude · Codex · Cursor · DSH · agy)"]
@@ -311,7 +311,7 @@ The **1.x LTS** series keeps the 1.x MCP workflow contract and consumer TOML
 schemas backward compatible. Changes to `hachi.agent/v1` are additive. The 1.0.x track
 receives security, correctness and compatibility fixes.
 
-All **19 stack scopes** support queries, graph tools, workflows, artifact previews, documentation,
+All **28 stack scopes** support queries, graph tools, workflows, artifact previews, documentation,
 audit, trace and approved plan application. Scaffolding ranges from Cargo and Gradle wiring
 to source-only generation. Some targets need product templates for rendering. See the
 [capability matrix](STACK.md#target-capability-matrix) and [LTS policy](STACK.md#1x-long-term-support).
@@ -327,6 +327,15 @@ to source-only generation. Some targets need product templates for rendering. Se
 | **Native Core, C &amp; Graphics** | [`rust-sdk`](rust-sdk/) | `sdk/` | On-device Rust core library, UniFFI + C ABI + `wasm-bindgen` exports, SQLite/HTTP/crypto, `xtask` |
 | | [`c-lib`](c-lib/) | `c/` | Standalone C header (`#include`), C/C++ ABI layout verification suites, and host examples |
 | | [`graphics`](graphics/) | `graphics/`, `android/graphics/` | Heavy-graphics native runtime, shaders, and Android JNI graphics bridge |
+| **C++23** | [`cpp-backend`](cpp-backend/) | `cpp-backend/` | Drogon server with isolated web and database adapters |
+|  | [`cpp-sdk`](cpp-sdk/) | `cpp-sdk/` | Embeddable client with a public API and private adapters |
+|  | [`cpp-runtime`](cpp-runtime/) | `cpp-runtime/` | Embeddable runtime with portable domain and application layers |
+| **C17/C23** | [`c-backend`](c-backend/) | `c-backend/` | libh2o server with isolated web and database adapters |
+|  | [`c-sdk`](c-sdk/) | `c-sdk/` | Embeddable client with a public API and private adapters |
+|  | [`c-runtime`](c-runtime/) | `c-runtime/` | Embeddable runtime with portable domain and application layers |
+| **Goose** | [`goose-backend`](goose-backend/) | `goose-backend/` | Backend with native web, JSON and database adapters |
+| | [`goose-sdk`](goose-sdk/) | `goose-sdk/` | Embeddable client with a shared library entry point |
+| | [`goose-runtime`](goose-runtime/) | `goose-runtime/` | Portable core with native storage and clock adapters |
 | **Apple Platforms** | [`swift-sdk`](swift-sdk/) | `ios/swift-sdk/` | Swift package wrapping the Rust core for Apple platforms |
 | | [`swift-app`](swift-app/) | `ios/swift-app/` | SwiftUI iOS application |
 | | [`macos-app`](macos-app/) | `macos/macos-app/` | SwiftUI macOS application |

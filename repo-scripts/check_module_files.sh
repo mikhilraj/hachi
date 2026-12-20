@@ -786,6 +786,84 @@ check_ts_barrel() {
     fi
 }
 
+# C and C++ public umbrellas re-export headers. Only C++ can add namespace aliases.
+check_native_umbrella() {
+    local file=$1 out
+    out=$(MODULE_FILE="$file" LC_ALL=C awk '
+        BEGIN { file = ENVIRON["MODULE_FILE"]; cpp = (file ~ /^cpp-/); sdk = (file ~ /^c-sdk\//); gsub(/\n/, "\\n", file) }
+        function fail(msg) {
+            printf "%s:%d: %s umbrella (L-148): %s\n", file, FNR, (cpp ? "C++" : "C"), msg
+            failed = 1
+            exit
+        }
+        {
+            sub(/\r$/, "")
+            if (FNR == 1) sub(/^\357\273\277/, "")
+            text = carry $0
+            carry = ""
+            if (sub(/\\$/, "", text)) { carry = text; next }
+            code = ""
+            for (i = 1; i <= length(text); i++) {
+                pair = substr(text,i,2)
+                if (block) {
+                    if (pair == "*/") { block = 0; i++ }
+                    continue
+                }
+                if (pair == "//") break
+                if (pair == "/*") { block = 1; code = code " "; i++; continue }
+                code = code substr(text,i,1)
+            }
+            sub(/^[ \t]+/, "", code)
+            sub(/[ \t]+$/, "", code)
+            if (code == "") next
+            if (!started) {
+                started = 1
+                if (cpp && code ~ /^#[ \t]*pragma[ \t]+once$/) next
+                if ((!cpp || file ~ /^cpp-runtime\//) && code ~ /^#[ \t]*ifndef[ \t]+[A-Za-z_][A-Za-z_0-9]*$/) {
+                    guard = code
+                    sub(/^#[ \t]*ifndef[ \t]+/, "", guard)
+                    pending = 1
+                    next
+                }
+                fail("expected opening header guard")
+            }
+            if (pending) {
+                if (code !~ ("^#[ \t]*define[ \t]+" guard "$")) fail("mismatched guard")
+                pending = 0
+                next
+            }
+            if (closed) fail("content after guard")
+            # The SDK may surround its includes with matching C++ linkage guards.
+            if (sdk && code ~ /^#[ \t]*(ifdef[ \t]+__cplusplus|if[ \t]+defined[ \t]*\([ \t]*__cplusplus[ \t]*\))$/ && !linkage) {
+                linkage = 1
+                next
+            }
+            if (linkage == 1) {
+                if (in_c ? code != "}" : code !~ /^extern[ \t]+"C"[ \t]*\{$/) fail("expected C linkage guard")
+                in_c = !in_c
+                linkage = 2
+                next
+            }
+            if (linkage == 2) {
+                if (code !~ /^#[ \t]*endif$/) fail("expected end of linkage guard")
+                linkage = 0
+                next
+            }
+            if (guard != "" && code ~ /^#[ \t]*endif$/) { closed = 1; next }
+            if (code ~ /^#[ \t]*include[ \t]*("[^"]+"|<[^>]+>)$/) next
+            if (cpp && code ~ /^namespace[ \t]+[A-Za-z_][A-Za-z_0-9]*[ \t]*=[ \t]*(::)?[A-Za-z_][A-Za-z_0-9]*(::[A-Za-z_][A-Za-z_0-9]*)*[ \t]*;$/) next
+            fail(cpp ? "expected only includes or namespace aliases" : "expected only includes")
+        }
+        END {
+            if (!failed && (!started || in_c || linkage || block || carry != "" || (guard != "" && !closed)))
+                fail("empty or unterminated header")
+        }
+    ' "./$file")
+    if [[ -n "$out" ]]; then
+        report "$out"
+    fi
+}
+
 # Read the list from a file, so a git failure stops the check instead of passing an
 # empty scan.
 tracked=$(mktemp "${TMPDIR:-/tmp}/check-module-files.XXXXXX")
@@ -822,6 +900,11 @@ while IFS= read -r -d '' file; do
             ;;
         ts-sdk/src/index.ts|ts-sdk/src/*/index.ts|wasm/worker/src/index.ts|wasm/worker/src/*/index.ts)
             check_ts_barrel "$file"
+            ;;
+        cpp-sdk/include/*/sdk.hpp|cpp-runtime/include/*/runtime.hpp|c-sdk/include/*/sdk.h|c-runtime/include/*/runtime.h)
+            if [[ "$file" =~ ^(cpp|c)-(sdk|runtime)/include/[^/]+/[^/]+$ ]]; then
+                check_native_umbrella "$file"
+            fi
             ;;
         __init__.py|*/__init__.py)
             check_python "$file"

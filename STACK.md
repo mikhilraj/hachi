@@ -40,6 +40,12 @@ Workflow includes guided target sessions. Audit covers repository, target and pa
 Trace follows a contract across the repository, a target or a path. The longest declared
 root wins, including the extension inside the web workspace.
 
+Goose imports resolve from the entry point. The feature template imports
+`modules.{module}.*` and its shared twin imports `modules.shared.{module}.*`.
+Run the Goose fixtures with `GOOSE` set to the Aardappel Goose compiler (tested with
+v2026.6) to check the generated code offline. Without it the repository can still
+check layer boundaries and template mirrors.
+
 | Scope | Query | Graph | Workflow | Scaffold | Render | Docs | Audit | Trace | Apply |
 |---|---|---|---|---|---|---|---|---|---|
 | `_cross_target` | Yes | Yes | Yes | Contracts crate | — | Generic | Yes | Yes | Yes |
@@ -51,6 +57,15 @@ root wins, including the extension inside the web workspace.
 | `kotlin-sdk` | Yes | Yes | Yes | Gradle | Yes | Kotlin | Yes | Yes | Yes |
 | `kotlin-app` | Yes | Yes | Yes | Gradle | Yes | Kotlin | Yes | Yes | Yes |
 | `c-lib` | Yes | Yes | Yes | — | Overlay | C/C++ | Yes | Yes | Yes |
+| `cpp-backend` | Yes | Yes | Yes | — | Yes | C++ | Yes | Yes | Yes |
+| `cpp-sdk` | Yes | Yes | Yes | — | Yes | C++ | Yes | Yes | Yes |
+| `cpp-runtime` | Yes | Yes | Yes | — | Yes | C++ | Yes | Yes | Yes |
+| `c-backend` | Yes | Yes | Yes | — | Yes | C | Yes | Yes | Yes |
+| `c-sdk` | Yes | Yes | Yes | — | Yes | C | Yes | Yes | Yes |
+| `c-runtime` | Yes | Yes | Yes | — | Yes | C | Yes | Yes | Yes |
+| `goose-backend` | Yes | Yes | Yes | — | Yes | Goose | Yes | Yes | Yes |
+| `goose-sdk` | Yes | Yes | Yes | — | Yes | Goose | Yes | Yes | Yes |
+| `goose-runtime` | Yes | Yes | Yes | — | Yes | Goose | Yes | Yes | Yes |
 | `python-worker` | Yes | Yes | Yes | — | Overlay | Python | Yes | Yes | Yes |
 | `react-web` | Yes | Yes | Yes | — | Yes | TypeScript | Yes | Yes | Yes |
 | `graphics` | Yes | Yes | Yes | — | Overlay | Rust, Kotlin, WGSL | Yes | Yes | Yes |
@@ -95,6 +110,9 @@ One line per folder under `stack/`:
 - `kotlin-app/` — the Jetpack Compose app: rules for `android/app/`, `android/feature/`,
   `android/core/` and `android/baselineprofile/`.
 - `c-lib/` — the C header, C tests and examples for `c/`.
+- `cpp-backend/`, `cpp-sdk/` and `cpp-runtime/` — independent C++23 workspaces with CMake presets.
+- `c-backend/`, `c-sdk/` and `c-runtime/` — independent C17/C23 workspaces with CMake presets.
+- `goose-backend/`, `goose-sdk/` and `goose-runtime/` — Goose server, client library and portable runtime.
 - `python-worker/` — the backend-owned Python media worker for `workers/`.
 - `react-web/` — the web workspace for `web/`.
 - `graphics/` — the optional heavy-graphics stack for `graphics/` and `android/graphics/`.

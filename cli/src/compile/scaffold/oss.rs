@@ -58,6 +58,42 @@ fn checks(
                 "c",
                 "cmake -S . -B build\ncmake --build build --config Release\nctest --test-dir build -C Release --output-on-failure",
             ),
+            "cpp-backend" => (
+                "cpp-backend",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "cpp-sdk" => (
+                "cpp-sdk",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "cpp-runtime" => (
+                "cpp-runtime",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "c-backend" => (
+                "c-backend",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "c-sdk" => (
+                "c-sdk",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "c-runtime" => (
+                "c-runtime",
+                "cmake --preset test\ncmake --build --preset test\nctest --preset test --output-on-failure",
+            ),
+            "goose-backend" => (
+                "goose-backend",
+                "goose format --check .\ngoose check main.goose\ngoose build main.goose\ngoose run tests/all_tests.goose",
+            ),
+            "goose-sdk" => (
+                "goose-sdk",
+                "goose format --check .\ngoose check sdk.goose\ngoose build --shared --header api/generated_sdk.h sdk.goose\ngoose run tests/all_tests.goose",
+            ),
+            "goose-runtime" => (
+                "goose-runtime",
+                "goose format --check .\ngoose check main.goose\ngoose build main.goose\ngoose run tests/all_tests.goose",
+            ),
             "swift-sdk" => (
                 "ios/swift-sdk",
                 "python3 Scripts/check_boundaries.py\nswift build\nswift test",

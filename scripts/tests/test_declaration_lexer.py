@@ -104,6 +104,35 @@ def statement_regex_cases(regex_statement):
 
 
 class DeclarationLexerTests(unittest.TestCase):
+    def test_cpp_visibility_macro_precedes_the_exported_type(self):
+        code = """class SDK_PUBLIC ResourceSurface { public: ResourceSurface(); };
+struct BOOKS_API View final {};
+class SHOP_EXPORT Adapter : Base {};
+class SDK_PUBLIC {};
+class Normal {};"""
+        self.assertEqual([d.name for d in check_config._decl_parse(code, "cpp")],
+                         ["ResourceSurface", "View", "Adapter", "SDK_PUBLIC", "Normal"])
+        self.assertEqual([d.name for d in check_config._decl_parse("struct BOOKS_API value;", "c")],
+                         ["BOOKS_API"])
+
+    def test_goose_nested_comments_raw_strings_and_multiple_results(self):
+        sample = r'''/* /* inner */ struct Ghost {} */
+struct Book { x: u32 }
+type Record = Book;
+fn load(record: const Book&) -> bool, Record { return true, record; }
+fn main() {
+    let doc = """a " struct Spurious {} " b""";
+    let tail = """raw backslash \""";
+    let book = Book { x: 2 };
+}
+'''
+        self.assertEqual([d.name for d in check_config._decl_parse(sample, "goose")],
+                         ["Book", "Record"])
+        uses = check_config._decl_type_uses(sample, "goose")
+        self.assertIn(("Book", 3, "type"), uses)
+        self.assertIn(("Record", 3, "return"), uses)
+        self.assertIn(("Book", 7, "struct-lit"), uses)
+
     def test_compound_annotations_stop_before_values(self):
         for lang, code in (
             ("typescript", "type Alias = (string | FirstType) &\n [number, SecondType];\n"

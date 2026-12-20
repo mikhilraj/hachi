@@ -1638,6 +1638,7 @@ impl<'a> Comment<'a> {
             text if text.starts_with("///") => ("", "/// ", ""),
             text if text.starts_with("/**") => ("/**", " * ", " */"),
             text if text.starts_with("/*") => ("/*", "", "*/"),
+            _ if lang == "goose" && s.kind != "file" => ("", "// ", ""),
             _ if lang == "swift" => ("", "/// ", ""),
             _ if lang == "rust" && schema.is_none_or(|s| s.format != "multi_line_block") => {
                 ("", "/// ", "")
