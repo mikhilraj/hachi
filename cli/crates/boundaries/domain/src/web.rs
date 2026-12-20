@@ -60,7 +60,8 @@ pub fn forbidden_root(root: &str) -> bool {
     )
 }
 
-fn package_allowed(source: Package<'_>, dest: &str) -> bool {
+fn package_allowed(source: Package<'_>, target: Package<'_>, current: bool) -> bool {
+    let dest = target.name;
     match (source.category, source.name, dest) {
         ("apps", "staff-console" | "desktop", "charts") | ("apps", "desktop", "wasm-graphics") => {
             false
@@ -75,6 +76,19 @@ fn package_allowed(source: Package<'_>, dest: &str) -> bool {
         | ("packages", "api-client" | "i18n" | "audio", "generated-types")
         | ("packages", "charts", "ui") => true,
         ("extensions", _, _) => match context(source.rest).0 {
+            // The catalog extractor uses the root barrel. Worker contexts
+            // import only the DOM-free entry points.
+            "messages" if current => {
+                source.rest == "src/messages/uiMessages.ts"
+                    && dest == "i18n"
+                    && target.rest.is_empty()
+            }
+            "manifest" if current => {
+                dest == "i18n" && matches!(target.rest, "locale" | "extension")
+            }
+            "background" | "shared" if current && dest == "i18n" => {
+                matches!(target.rest, "locale" | "extension" | "errors")
+            }
             "popup" | "options" => matches!(dest, "ui" | "i18n" | "generated-types"),
             "injected" => matches!(dest, "ui" | "i18n"),
             "offscreen" => dest == "wasm-redactor",
@@ -99,6 +113,7 @@ pub fn package_violations(
     dest: Package<'_>,
     what: &str,
     dev: bool,
+    current: bool,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     let target = dest.name;
@@ -120,7 +135,7 @@ pub fn package_violations(
         return errors;
     }
     if dest.category == "packages" {
-        if !package_allowed(source, target) {
+        if !package_allowed(source, dest, current) {
             if source.category == "apps"
                 && matches!(
                     (src, target),

@@ -24,7 +24,7 @@ impl<'a> Source<'a> {
         })
     }
 
-    pub fn violation(&self, name: &str, workers: &BTreeSet<&str>) -> Option<String> {
+    pub fn violation(&self, name: &str, workers: &BTreeSet<&str>, current: bool) -> Option<String> {
         let (root, tail) = name.split_once('.').unwrap_or((name, ""));
         if root != self.package {
             if workers.contains(root) {
@@ -59,6 +59,10 @@ impl<'a> Source<'a> {
             (_, "main") => true,
             ("api", "infrastructure") | ("infrastructure", "api") => true,
             ("application" | "constants" | "observability", "api" | "infrastructure") => true,
+            // The logger uses its own constants and the application's
+            // error definitions. A reverse import creates a cycle at startup.
+            ("observability", "constants") => current,
+            ("application", "observability") if self.file == "application/errors.py" => current,
             ("observability", "application") => {
                 tail != "application.errors" && !tail.starts_with("application.errors.")
             }

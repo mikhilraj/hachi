@@ -118,7 +118,7 @@ pub(crate) fn check_policy<'a, 'r>(
             };
             let dest = target_for_path(&rel).unwrap_or("");
             if src == "c-lib" && dest == src {
-                if let Some(reason) = native::c_lib_problem(path, &rel) {
+                if let Some(reason) = native::c_lib_problem(path, &rel, current) {
                     report(reason);
                 }
             } else if let Some(reason) =

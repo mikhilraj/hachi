@@ -110,7 +110,7 @@ pub fn check(snapshot: &Snapshot<'_>, rules: &Registry) -> Report {
     };
     report.record(gradle::check_policy(files(), allowed, rules.module_policy));
     report.record(web::check_policy(files(), allowed, snapshot.links, current));
-    report.record(worker::check(files()));
+    report.record(worker::check_policy(files(), current));
     let artifact = artifact_mode(tracked, snapshot.sources).unwrap_or_else(|error| {
         report.violations.push(error);
         true

@@ -335,3 +335,50 @@ fn sdk_erased_type_expressions_and_dynamic_promise_calls_are_distinct() {
         );
     }
 }
+
+#[test]
+fn extension_catalogs_and_worker_contexts_have_distinct_package_edges() {
+    for (source, allowed, denied) in [
+        ("src/messages/uiMessages.ts", "i18n", "api-client"),
+        ("src/messages/uiMessage.ts", "./uiMessages", "i18n"),
+        (
+            "src/background/api/createApiClient.ts",
+            "api-client",
+            "i18n",
+        ),
+        ("src/shared/i18n/locale.ts", "i18n/locale", "i18n"),
+        ("manifest/write.ts", "i18n/extension", "i18n"),
+        ("src/background/notifications.ts", "i18n/errors", "i18n/ui"),
+        ("manifest/base.ts", "i18n/locale", "i18n/errors"),
+    ] {
+        let path = format!("web/extensions/browser-extension/{source}");
+        for package in [allowed, denied] {
+            let code = if package == "./uiMessages" {
+                "import type { uiMessages } from './uiMessages';".to_string()
+            } else {
+                format!("import '@demo/{package}';")
+            };
+            let files = [
+                ("web/packages/i18n/package.json", r#"{"name":"@demo/i18n"}"#),
+                (
+                    "web/packages/api-client/package.json",
+                    r#"{"name":"@demo/api-client"}"#,
+                ),
+                (path.as_str(), code.as_str()),
+            ];
+            assert!(inspect_with_policy(&files, false).is_empty());
+            let errors = inspect(&files);
+            assert_eq!(
+                errors.len(),
+                usize::from(package == denied),
+                "{path} -> {package}: {errors:?}"
+            );
+            if package == denied {
+                assert!(
+                    errors[0].starts_with(&format!("{path}:1:"))
+                        && errors[0].contains(package.split('/').next().unwrap())
+                );
+            }
+        }
+    }
+}

@@ -11,6 +11,13 @@ pub fn is_input(path: &str) -> bool {
 }
 
 pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'a str, Finding)> {
+    check_policy(files, false)
+}
+
+pub(crate) fn check_policy<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    current: bool,
+) -> Vec<(&'a str, Finding)> {
     let mut findings = Vec::new();
     let mut workers = BTreeSet::new();
     let mut sources = Vec::new();
@@ -29,6 +36,7 @@ pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'
         let mut imports = Imports {
             lines: text.match_indices('\n').map(|(i, _)| i).collect(),
             source,
+            current,
             workers: &workers,
             findings: Vec::new(),
         };
@@ -51,6 +59,7 @@ pub fn check<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'
 struct Imports<'a> {
     lines: Vec<usize>,
     source: Source<'a>,
+    current: bool,
     workers: &'a BTreeSet<&'a str>,
     findings: Vec<Finding>,
 }
@@ -62,7 +71,7 @@ impl Imports<'_> {
     }
 
     fn record(&mut self, at: usize, name: &str) {
-        if let Some(message) = self.source.violation(name, self.workers) {
+        if let Some(message) = self.source.violation(name, self.workers, self.current) {
             self.report(at, message);
         }
     }

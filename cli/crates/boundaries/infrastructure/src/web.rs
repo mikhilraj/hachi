@@ -542,7 +542,7 @@ impl<'a, 'b> Scan<'a, 'b> {
         } else {
             (source, dest)
         };
-        for reason in web::package_violations(source, dest, what, dev) {
+        for reason in web::package_violations(source, dest, what, dev, self.current) {
             self.report(path, line, reason);
         }
     }

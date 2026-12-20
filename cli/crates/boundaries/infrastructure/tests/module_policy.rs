@@ -189,3 +189,62 @@ fn shared_adapters_have_one_physical_owner_per_workspace() {
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert!(issues[0].contains("already owned") && issues[0].contains("sha2"));
 }
+
+#[test]
+fn c_lib_verification_respects_private_feature_headers() {
+    for (file, valid, invalid) in [
+        (
+            "c/tests/audio/test_decode.c",
+            "audio/demo_native_audio_internal.h",
+            "audio/demo_native_audio_constants.h",
+        ),
+        (
+            "c/fuzz/audio/fuzz_decode.c",
+            "audio/demo_native_audio.h",
+            "audio/demo_native_audio_internal.h",
+        ),
+        (
+            "c/fuzz/audio/fuzz_decode.c",
+            "common/demo_native_checked.h",
+            "audio/demo_native_audio_decode.c",
+        ),
+        (
+            "c/src/audio/demo_native_audio.h",
+            "common/demo_native_checked.h",
+            "audio/demo_native_audio_internal.h",
+        ),
+        (
+            "c/src/audio/demo_native_audio.h",
+            "common/demo_native_checked.h",
+            "audio/demo_native_audio_constants.h",
+        ),
+        (
+            "c/src/audio/demo_native_audio_internal.h",
+            "audio/demo_native_audio_constants.h",
+            "audio/demo_native_audio.h",
+        ),
+    ] {
+        let source = format!("#include \"{valid}\"\n#include \"{invalid}\"");
+        let files = [
+            (file, source.as_str()),
+            ("c/src/audio/demo_native_audio_decode.c", ""),
+        ];
+        assert!(inspection::inspect_with_policy(&files, false).is_empty());
+        let errors = inspect(&files);
+        assert_eq!(errors.len(), 1, "{file}: {errors:?}");
+        assert!(errors[0].starts_with(&format!("{file}:2:")) && errors[0].contains(invalid));
+    }
+    let constants = [(
+        "c/src/audio/demo_native_audio_constants.h",
+        "#include \"common/demo_native_checked.h\"",
+    )];
+    assert!(inspection::inspect_with_policy(&constants, false).is_empty());
+    assert_eq!(inspect(&constants).len(), 1);
+    let abi = [(
+        "c/tests/abi/test_decode.c",
+        "#include \"abi/demo_native_abi_internal.h\"",
+    )];
+    for current in [true, false] {
+        assert_eq!(inspection::inspect_with_policy(&abi, current).len(), 1);
+    }
+}

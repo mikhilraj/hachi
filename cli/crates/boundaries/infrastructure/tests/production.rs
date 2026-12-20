@@ -409,3 +409,33 @@ fn shared_modules_may_use_their_own_domain_but_never_wire_their_adapters() {
         }
     }
 }
+
+#[test]
+fn worker_observability_can_reach_application_errors_without_a_reverse_edge() {
+    let errors = "workers/demo/src/demo/application/errors.py";
+    let logger = "workers/demo/src/demo/observability/logging_setup.py";
+    let legal = [
+        (errors, "from demo.constants import errors as codes"),
+        (
+            logger,
+            "from ..application.errors import LogFieldRejectedError\nfrom .constants import LOG_FIELD_ALLOW_LIST",
+        ),
+    ];
+    assert!(inspect(&legal).is_empty());
+    for (file, code) in [
+        (
+            errors,
+            "from ..observability.logging_setup import log_event",
+        ),
+        (
+            logger,
+            "from demo.constants.worker_contract import WORKER_PROTOCOL_VERSION",
+        ),
+    ] {
+        let files = [(file, code)];
+        assert!(inspection::inspect_with_policy(&files, false).is_empty());
+        let findings = inspect(&files);
+        assert_eq!(findings.len(), 1, "{file}: {findings:?}");
+        assert!(findings[0].starts_with(&format!("{file}:1:")));
+    }
+}

@@ -139,3 +139,43 @@ fn historical_policy_keeps_both_reexports_and_generic_cargo_owners() {
     assert_eq!(inspect_with_policy(&bad, false), inspect(&bad));
     assert_eq!(inspect(&bad).len(), 1);
 }
+
+#[test]
+fn graphics_composition_roots_link_only_their_own_host_and_renderer() {
+    let android = "crates/android/presentation";
+    let vulkan = "crates/vulkan/infrastructure";
+    let web = "crates/webgpu/presentation";
+    let renderer = "crates/webgpu/infrastructure";
+    let app = "crates/graphics/application";
+    for (root, legal, illegal) in [
+        ("android-cdylib", android, web),
+        ("android-cdylib", vulkan, renderer),
+        ("android-cdylib", app, "xtask"),
+        ("webgpu-cdylib", web, android),
+        ("webgpu-cdylib", renderer, vulkan),
+        ("webgpu-cdylib", app, "crates/shared/testing/infrastructure"),
+        ("xtask", "crates/graphics/domain", "android-cdylib"),
+        ("xtask", app, vulkan),
+    ] {
+        let importer = format!("graphics/{root}/Cargo.toml");
+        for target in [legal, illegal] {
+            let pin = format!("[workspace.dependencies]\nengine={{path='{target}'}}");
+            let files = [
+                ("graphics/Cargo.toml", pin.as_str()),
+                (importer.as_str(), "[dependencies]\nengine.workspace=true"),
+            ];
+            assert!(inspect_with_policy(&files, false).is_empty());
+            let errors = inspect(&files);
+            assert_eq!(
+                errors.len(),
+                usize::from(target == illegal),
+                "{root} -> {target}: {errors:?}"
+            );
+            if target == illegal {
+                assert!(
+                    errors[0].starts_with(&format!("{importer}:2:")) && errors[0].contains(target)
+                );
+            }
+        }
+    }
+}

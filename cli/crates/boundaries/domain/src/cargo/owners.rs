@@ -120,6 +120,14 @@ impl Ownership {
         if dep.inherit && std::ptr::eq(dep, edge.effective) && !contract {
             return Some(format!("unresolved workspace dependency '{}'", dep.key));
         }
+        if root == "graphics"
+            && let Some(dst) = edge.destination.and_then(|p| p.strip_prefix("graphics/"))
+            && !graphics_root_allows(dir, dst)
+        {
+            return Some(format!(
+                "forbidden graphics crate edge {dir} -> graphics/{dst} (S-65)"
+            ));
+        }
         if let Some(dst) = edge.effective.destination.as_deref() {
             if Unit::path(dst).is_some() && member(dst).is_some()
                 || role(dst).is_some()
@@ -265,6 +273,30 @@ fn grant(root: &str, dir: &str, name: &str, kind: Kind, cli: bool) -> Option<boo
             dir == format!("{root}/crates/shared/{capability}/infrastructure")
         }
     })
+}
+
+// These three packages live outside crates/ and have no Unit layer.
+// Resolve inherited aliases before checking the physical renderer and host.
+fn graphics_root_allows(dir: &str, dst: &str) -> bool {
+    match dir {
+        "graphics/android-cdylib" => matches!(
+            dst,
+            "crates/android/presentation"
+                | "crates/vulkan/infrastructure"
+                | "crates/graphics/application"
+        ),
+        "graphics/webgpu-cdylib" => matches!(
+            dst,
+            "crates/webgpu/presentation"
+                | "crates/webgpu/infrastructure"
+                | "crates/graphics/application"
+        ),
+        "graphics/xtask" => matches!(
+            dst,
+            "crates/graphics/domain" | "crates/graphics/application"
+        ),
+        _ => true,
+    }
 }
 
 fn graphics(dir: &str, name: &str) -> bool {
