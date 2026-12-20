@@ -25,7 +25,7 @@ goose-sdk/
 │   └── generated_sdk.h                  # C header generated with the shared library
 ├── kernel/                              # Pure .goose SDK kernel types (SdkStatus, SdkError, ResourceId) OUTSIDE modules/shared/*/domain (D2, S-68, S-82)
 ├── sdk.goose                            # Pure composition root & sole public umbrella entry point
-├── sdk.build                            # Optional top-level link sidecar aggregating infrastructure C bridges
+├── sdk.build                            # Required link sidecar for the SDK’s native bridges
 ├── src/
 │   └── generated/                       # Drift-checked contract projections (error_codes.goose, wire_types.goose, feature_flags.goose)
 ├── modules/
@@ -54,6 +54,12 @@ goose-sdk/
 - **Workspace & artifact mode parity (`S-69`):** `goose-sdk/` passes `goose check sdk.goose`, `goose build --shared --header api/generated_sdk.h sdk.goose`, `goose run tests/all_tests.goose`, and `api/public-api.goose` drift verification standalone in both monorepo `mode = "workspace"` and polyrepo `mode = "artifact"`.
 
 ### Calling the SDK from C
+
+Preview the `goose/composition_root/composition.toml` template once for
+`goose-sdk/sdk.goose` and once for `goose-sdk/sdk.build`. The host project supplies
+the private C sources and libraries named in the sidecar. The GCC/Clang flag
+`-fvisibility=hidden` applies to those C sources, leaving the host entry points
+in the generated code visible. Verify the resulting dynamic symbols on each platform.
 
 Build the shared library and include `api/generated_sdk.h`. Call `goose_init(argc, argv)` once.
 Call exports on that thread only. Native adapters must return to Goose before the next

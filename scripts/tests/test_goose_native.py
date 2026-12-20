@@ -5,10 +5,12 @@ Link the real rendered extern declarations only against local C doubles.
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 if __package__:
@@ -35,7 +37,21 @@ class GooseNativeExamples(unittest.TestCase):
     def prepare(self, tmp, source):
         self.assertFalse(list(tmp.rglob("*.build")))
         shutil.copyfile(FIXTURES / "goose_bridges.c", source.with_name("goose_bridges.c"))
-        source.with_suffix(".build").write_text('c_sources = ["goose_bridges.c"];\n')
+        sidecar = source.with_suffix(".build")
+        sources = 'c_sources = ["goose_bridges.c"];'
+        content = sources + "\n"
+        if source.stem in ("main", "sdk"):
+            # Preserve actual compile options, replacing just the production owners.
+            name = "composition" if source.stem == "sdk" else "main"
+            template = (examples.STACK / source.parent.name / "code-structures/goose"
+                        / "composition_root" / (name + ".toml"))
+            link = tomllib.loads(template.read_text())["build_sidecar"]
+            self.assertEqual(link["filename"], sidecar.name)
+            content, count = re.subn(r"(?m)^c_sources = \[[^\]]*\];$", sources, link["content"])
+            self.assertEqual(count, 1)
+            content, count = re.subn(r"(?m)^c_libs = \[[^\]]*\];$", "", content)
+            self.assertEqual(count, 1)
+        sidecar.write_text(content)
         self.env = dict(HOME=str(tmp), TMPDIR=str(tmp), GOOSE_HOME=str(tmp / ".goose"), PATH=os.defpath)
         self.cwd = source.parent
 
@@ -105,6 +121,12 @@ class GooseNativeExamples(unittest.TestCase):
                 (sdk.parent / "api").mkdir(exist_ok=True)
                 self.run_command(self.goose, "build", "--offline", "--cc", self.cc,
                                  "--shared", "--header", "api/generated_sdk.h", sdk.name)
+                if nm := shutil.which("nm"):
+                    options = (["-gU", "libsdk.dylib"] if sys.platform == "darwin"
+                               else ["-D", "--defined-only", "libsdk.so"])
+                    symbols = self.run_command(nm, *options)
+                    self.assertIn("demo_sdk_resource_state", symbols)
+                    self.assertNotIn("demo_http_fetch_resource_state", symbols)
                 exe = sdk.with_name("client")
                 self.run_command(self.cc, "-std=c17", "-Iapi", FIXTURES / "goose_sdk_client.c",
                                  "-L.", "-lsdk", f"-Wl,-rpath,{origin}", "-o", exe)
