@@ -110,7 +110,35 @@ mobile-deps = ["coroutines_android"]
 }
 
 #[test]
-fn kotlin_platform_and_binding_imports_respect_the_physical_sdk_owner() {
+fn jvm_hosts_reject_android_libraries_but_allow_the_lint_api_and_test_dependencies() {
+    let catalog = r#"[libraries]
+dispatcher = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1"
+"#;
+    for owner in ["core/common", "wear/core/common", "wear/lint"] {
+        let path = format!("android/{owner}/build.gradle.kts");
+        for script in [
+            r#"implementation("androidx.core:core:1")"#,
+            "testImplementation(libs.dispatcher)",
+        ] {
+            violation(&[(CATALOG, catalog), (&path, script)], &[&path, "JVM"]);
+        }
+        assert!(inspect(&[(&path, r#"testImplementation("junit:junit:4.13.2")"#)]).is_empty());
+    }
+    let allowed = [
+        (
+            "android/wear/lint/build.gradle.kts",
+            r#"compileOnly("com.android.tools.lint:lint-api:31")"#,
+        ),
+        (
+            "android/baselineprofile/build.gradle.kts",
+            r#"implementation("androidx.benchmark:benchmark-macro-junit4:1")"#,
+        ),
+    ];
+    assert!(inspect(&allowed).is_empty());
+}
+
+#[test]
+fn kotlin_platform_and_binding_imports_respect_the_physical_owner() {
     let check = |project: &str, import: &str, bad| {
         let path = format!("android/{project}/src/main/kotlin/Model.kt");
         let source = format!(
@@ -130,6 +158,9 @@ fn kotlin_platform_and_binding_imports_respect_the_physical_sdk_owner() {
         "sdk/lending/application",
         "sdk/shared/common/infrastructure",
         "sdk/shared/observability/infrastructure",
+        "core/common",
+        "wear/core/common",
+        "wear/lint",
     ] {
         check(owner, "android.content.Context", true);
         check(owner, "androidx.annotation.Keep", true);
@@ -147,6 +178,16 @@ fn kotlin_platform_and_binding_imports_respect_the_physical_sdk_owner() {
     check("sdk/lending/api", "android.app.Service", true);
     check("wear/app", "okhttp3.OkHttpClient", true);
     check("app", "java.net.HttpURLConnection", true);
+    check(
+        "wear/lint",
+        "com.android.tools.lint.detector.api.Detector",
+        false,
+    );
+    check(
+        "baselineprofile",
+        "androidx.test.uiautomator.UiDevice",
+        false,
+    );
     check(
         "sdk/lending/infrastructure",
         "android.content.Context",

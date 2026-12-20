@@ -65,6 +65,12 @@ finding as `file:line`, grouped by module and by rule.
 
 ---
 
+Check the build tools separately. Only Wear Android modules consume `:wear:lint`
+through `lintChecks`. The lint project declares no project dependencies and uses
+`compileOnly` for the lint API. Check both JVM projects, `:wear:lint` and
+`:wear:core:common`, for Android or AndroidX imports, AndroidX libraries and
+Android coroutines.
+
 | Rule ID | Description | Compliance Scan Prompt |
 |---------|-------------|------------------------|
 | layer-dependencies | Dependencies point inward: feature presentation to core to SDK; the shell sees everything; the tile sees data, designsystem and common | Read every import in A, C(*), F(*), T, BL and every `build.gradle.kts` dependency block under `android/wear/`. Check the section 3.2 rows: a feature presentation may import `:wear:core:ui`, `:wear:core:designsystem` and `:wear:core:common`, `:wear:core:preferences` only the port and `WearPreferences` where a preference is read, and `:wear:core:data` only the auth or snapshot port; it never imports another feature, `:wear:app`, `:wear:tile`, `:wear:core:testing` in main or the `{Project}Sdk` object. `:wear:core:designsystem` imports no first-party module. `:wear:core:ui` imports designsystem and common, never preferences, data or a feature. `:wear:core:common` imports `:sdk:kernel` only. `:wear:core:preferences` and `:wear:core:data` import common only, and data never `:sdk:runtime`. `:wear:core:testing` imports common, preferences and data, never ui, designsystem or a feature, and never declares `:sdk:testing-android` in its main source set. `:wear:app` imports every core and phase-1 feature and the tile, never `:wear:core:testing` in main. `:wear:tile` imports data, designsystem and common and `:sdk:kernel` only. The SDK edge is exactly `:sdk:runtime` in main source sets, `:sdk:kernel` directly from common, data and tile, and `:sdk:testing-android` strictly in test configurations beside `:wear:core:testing` (wired by the `{project}.wear.feature` plugin for every feature and declared in `:wear:app`'s own build file); `:sdk:testing` is never declared. Flag any other `:sdk:*` project, a feature-to-feature import, a repository or use-case wrapper, and an `api` that leaks a library from a module other than designsystem, ui, common, data and testing. Report every violating import and dependency edge with file:line. |

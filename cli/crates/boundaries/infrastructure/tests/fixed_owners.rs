@@ -1,4 +1,4 @@
-//! Fixed Cargo owners and the phone-only SDK test re-export are policy-dependent.
+//! Fixed Cargo owners and mobile project roles are policy-dependent.
 #[path = "support/inspection.rs"]
 mod inspection;
 
@@ -177,6 +177,100 @@ fn graphics_composition_roots_link_only_their_own_host_and_renderer() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn build_tools_have_no_product_dependencies_or_runtime_consumers() {
+    let valid = [
+        (
+            "android/baselineprofile/build.gradle.kts",
+            r#"android { targetProjectPath = ":app" }"#,
+        ),
+        (
+            "android/app/build.gradle.kts",
+            r#"dependencies {
+                baselineProfile(project(":baselineprofile"))
+                releaseBaselineProfile(projects.baselineprofile)
+            }"#,
+        ),
+        (
+            "android/wear/lint/build.gradle.kts",
+            r#"dependencies { compileOnly("com.android.tools.lint:lint-api:31.8.0") }"#,
+        ),
+        (
+            "android/wear/app/build.gradle.kts",
+            r#"dependencies.add("lintChecks", project(":wear:lint"))"#,
+        ),
+        (
+            "android/wear/feature/books/build.gradle.kts",
+            "lintChecks(projects.wear.lint)",
+        ),
+        (
+            "android/wear/core/testing/build.gradle",
+            "lintChecks project(':wear:lint')",
+        ),
+        (
+            "android/wear/tile/build.gradle.kts",
+            r#"lintChecks(project(":wear:lint"))"#,
+        ),
+    ];
+    assert_eq!(inspect(&valid), Vec::<String>::new());
+
+    for (owner, cfg, dep) in [
+        (
+            "baselineprofile",
+            "implementation",
+            ":sdk:shared:ffi:infrastructure",
+        ),
+        ("baselineprofile", "implementation", ":app"),
+        ("baselineprofile", "testImplementation", ":core:common"),
+        ("wear/lint", "implementation", ":sdk:runtime"),
+        ("wear/lint", "compileOnly", ":sdk:kernel"),
+        ("wear/lint", "implementation", ":wear:core:common"),
+        ("wear/lint", "testImplementation", ":wear:tile"),
+        ("app", "implementation", ":baselineprofile"),
+        ("core/common", "baselineProfile", ":baselineprofile"),
+        ("wear/app", "implementation", ":wear:lint"),
+        ("wear/core/common", "lintChecks", ":wear:lint"),
+        ("wear/feature/books/nested", "lintChecks", ":wear:lint"),
+        ("wear/feature/books", "api", ":wear:lint"),
+        ("wear/tile", "testImplementation", ":wear:lint"),
+    ] {
+        let path = format!("android/{owner}/build.gradle.kts");
+        let script = format!(r#"dependencies {{ {cfg}(project("{dep}")) }}"#);
+        let files = [(path.as_str(), script.as_str())];
+        assert!(
+            inspect_with_policy(&files, false).is_empty(),
+            "{path}: {script}"
+        );
+        let errors = inspect(&files);
+        assert_eq!(errors.len(), 1, "{path}: {script}: {errors:?}");
+        assert!(errors[0].contains(dep), "{errors:?}");
+    }
+}
+
+#[test]
+fn kotlin_imports_cannot_connect_build_tools_and_product_code() {
+    for (owner, dep) in [
+        ("baselineprofile", "sdk.kernel"),
+        ("wear.lint", "wear.feature.books"),
+        ("wear.app", "wear.lint"),
+        ("app", "baselineprofile"),
+    ] {
+        let path = format!(
+            "android/{}/src/main/kotlin/Rule.kt",
+            owner.replace('.', "/")
+        );
+        let source = format!("package demo.{owner}\nimport demo.{dep}.Example");
+        let files = [(path.as_str(), source.as_str())];
+        assert!(inspect_with_policy(&files, false).is_empty());
+        let errors = inspect(&files);
+        assert_eq!(errors.len(), 1, "{path}: {source}: {errors:?}");
+        assert!(
+            errors[0].contains(&format!(":2: import demo.{dep}.")),
+            "{errors:?}"
+        );
     }
 }
 

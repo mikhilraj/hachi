@@ -40,6 +40,12 @@ fn android_owner(project: &str) -> Option<(bool, Android)> {
     Some((wear, role))
 }
 
+/// Only Wear's Android plugins install the lint checks. Common and the
+/// detector itself use the JVM plugin.
+pub(super) fn wear_lint_consumer(project: &str) -> bool {
+    matches!(android_owner(project), Some((true, role)) if role != Android::Common)
+}
+
 /// The Wear feature plugin wires unit and screenshot fakes. Only the shell
 /// also declares the instrumented test dependency for TestSdkModule.
 pub(super) fn wear_surface_fakes(from: &str, cfg: &str) -> bool {

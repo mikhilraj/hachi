@@ -56,6 +56,11 @@ module and by rule.
 
 ---
 
+Check the build tools separately. Only `:app` consumes `:baselineprofile` on the
+baseline profile configuration or a variant of it. The producer targets `:app`
+by package and declares no project dependencies. Check the JVM `:core:common`
+for Android or AndroidX imports, AndroidX libraries and Android coroutines.
+
 | Rule ID | Description | Compliance Scan Prompt |
 |---------|-------------|------------------------|
 | layer-dependencies | Dependencies point inward: feature presentation -> `:core:*` -> `:sdk:*`; `:app` -> everything | Read every import in `A`, `C(*)`, `F(*)`, `B`, `BL` and every `build.gradle.kts` dependency block of `android/app`, `android/core/*` and `android/feature/*`. Check the section 3.2 rows: feature presentation may import `:core:ui`, `:core:designsystem`, `:core:common` (dispatcher qualifiers, Logger) and `:core:preferences` (port and AppPreferences only, only where a preference is read); `:core:designsystem` imports nothing first-party; `:core:ui` imports `:core:designsystem` and `:core:common` but never `:core:preferences` or a feature; `:core:common` imports `:sdk:kernel` only; `:core:preferences` imports `:core:common`; `:core:testing` imports `:core:common`, `:core:preferences`, `:sdk:runtime` and `:sdk:kernel`; `:app` may import every core and phase-1 feature and never `:core:testing` in main. No feature imports another feature; no core imports a feature; only Application and SdkModule may access the `{project_package}.sdk.{Project}Sdk` object and no module imports the `sdk.bootstrap`/`sdk.wiring` packages. In build files, check `implementation` vs `api`: only `:core:designsystem` (material3, ui-tooling-preview), `:core:ui` (appcompat, activity-compose), `:core:common` (kernel) and `:core:testing` (`:sdk:testing-android`) expose `api`. List every violating import and dependency edge. |

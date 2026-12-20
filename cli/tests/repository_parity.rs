@@ -106,7 +106,7 @@ fn historical_pin_replays_the_original_owners_and_test_exceptions() {
     let check = policy_reader(false);
     matrix::layers(&check, false);
     for (cases, ids) in [
-        (read(SELF_TESTS, 745), &[98, 176, 177, 239][..]),
+        (read(SELF_TESTS, 745), &[98, 169, 176, 177, 239][..]),
         (read(REPOSITORIES, 88), &[38, 39][..]),
     ] {
         for id in ids {
@@ -183,12 +183,16 @@ fn self_test_repositories() {
             "android/core/common/build.gradle.kts:2: JVM project :core:common may not depend on Android library :core:testing",
         ),
         (
+            169,
+            "android/baselineprofile/build.gradle.kts:2: :baselineprofile may not depend on project :sdk:shared:ffi:infrastructure",
+        ),
+        (
             176,
-            "android/baselineprofile/build.gradle.kts:2: :baselineprofile may not depend on test support project :core:testing",
+            "android/baselineprofile/build.gradle.kts:2: :baselineprofile may not depend on project :core:testing",
         ),
         (
             177,
-            "android/baselineprofile/build.gradle.kts:2: :baselineprofile may not depend on test support project :sdk:testing",
+            "android/baselineprofile/build.gradle.kts:2: :baselineprofile may not depend on project :sdk:testing",
         ),
         (
             239,

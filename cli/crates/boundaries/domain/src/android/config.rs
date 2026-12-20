@@ -20,6 +20,10 @@ pub fn api(name: &str) -> bool {
     name == "api" || name.strip_suffix("Api").is_some_and(variant)
 }
 
+pub fn baseline_profile(name: &str) -> bool {
+    name == "baselineProfile" || name.strip_suffix("BaselineProfile").is_some_and(variant)
+}
+
 pub fn private(name: &str) -> bool {
     variant(name)
         && (matches!(
@@ -34,9 +38,9 @@ pub fn private(name: &str) -> bool {
                 | "lintChecks"
                 | "lintPublish"
                 | "detektPlugins"
-                | "baselineProfile"
                 | "wearApp"
-        ) || processor(name).is_some()
+        ) || baseline_profile(name)
+            || processor(name).is_some()
             || [
                 "Implementation",
                 "CompileOnly",
@@ -45,7 +49,6 @@ pub fn private(name: &str) -> bool {
                 "Kapt",
                 "Ksp",
                 "CoreLibraryDesugaring",
-                "BaselineProfile",
                 "WearApp",
             ]
             .iter()

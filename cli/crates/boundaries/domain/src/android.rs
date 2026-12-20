@@ -124,11 +124,22 @@ pub fn violations_with_policy(
     let test = config::test(cfg);
     let current = policy == ModulePolicy::DddV1;
     let extra = match to {
-        ":sdk:testing" | ":sdk:testing-android" | ":core:testing" | ":wear:core:testing"
-            if current && matches!(from, ":baselineprofile" | ":wear:lint") =>
+        ":graphics" if from != ":app" && !from.starts_with(":feature:") => Some(format!(
+            "{from} -> :graphics is forbidden (only :app and :feature:* may wire it)"
+        )),
+        _ if current && matches!(from, ":baselineprofile" | ":wear:lint") => {
+            Some(format!("{from} may not depend on project {to}"))
+        }
+        ":baselineprofile" if current && (from != ":app" || !config::baseline_profile(cfg)) => {
+            Some(format!(
+                "{to} is reserved for :app via baselineProfile, not {from} via {cfg}"
+            ))
+        }
+        ":wear:lint"
+            if current && (cfg != "lintChecks" || !crate::mobile::wear_lint_consumer(from)) =>
         {
             Some(format!(
-                "{from} may not depend on test support project {to}"
+                "{to} is reserved for Wear Android modules via lintChecks, not {from} via {cfg}"
             ))
         }
         ":core:testing" if current && test && from == ":core:common" => Some(format!(
@@ -153,9 +164,6 @@ pub fn violations_with_policy(
         ":wear:core:testing" if source == "wear-app" && !test => {
             Some(format!("{to} is declared by a non-test configuration"))
         }
-        ":graphics" if from != ":app" && !from.starts_with(":feature:") => Some(format!(
-            "{from} -> :graphics is forbidden (only :app and :feature:* may wire it)"
-        )),
         _ if to.starts_with(":sdk:") && source == "kotlin-sdk" => {
             sdk::validate(from, to, cfg, &mut errors);
             None
@@ -245,7 +253,7 @@ pub fn source_problem(
             format!(":{}", parts[..3].join(":"))
         }
         ["wear", _, ..] | ["feature" | "core", _, ..] => format!(":{}", parts[..2].join(":")),
-        ["app" | "graphics", ..] => format!(":{}", parts[0]),
+        ["app" | "graphics" | "baselineprofile", ..] => format!(":{}", parts[0]),
         _ => return None,
     };
     if project == to || to.starts_with(":sdk:") && !sdk::valid(&to) {

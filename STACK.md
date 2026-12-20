@@ -486,6 +486,14 @@ Wear app and feature tests can declare Android SDK fakes in their approved
 test configurations. Only the Wear app can use them for instrumented tests.
 Hachi checks resolved project edges. The Android build checks plugin wiring.
 
+Keep build tools out of the app's runtime dependencies. Only the phone app
+uses `baselineProfile(project(":baselineprofile"))`. The profile generator
+selects the app with `targetProjectPath`. Wear Android modules install
+`:wear:lint` through `lintChecks`. Neither tool depends on product projects.
+The lint tool and both hosts' common modules run on the JVM. Hachi flags
+Android and AndroidX imports, AndroidX dependencies and the Android
+coroutines dispatcher in these modules.
+
 In SwiftPM, iOS and macOS app tests use `CoreTesting` for SDK fakes. The watch
 uses its own helpers and has no SDK dependency. Hachi checks same-project
 SDK references in conventional host test targets and their `Tests/` imports.

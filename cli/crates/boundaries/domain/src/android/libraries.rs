@@ -2,6 +2,10 @@
 //! library and coroutines core. Native bindings have a single Gradle owner.
 use super::{config, sdk};
 
+fn jvm_host(project: &str) -> bool {
+    matches!(project, ":core:common" | ":wear:core:common" | ":wear:lint")
+}
+
 /// Maven identity after catalog or literal resolution, independent of version.
 #[derive(Clone, Copy)]
 pub struct Library<'a> {
@@ -27,16 +31,20 @@ impl Library<'_> {
         if self.network_client() {
             return Some("Android clients must use the SDK transport (L-07)");
         }
-        if !project.starts_with(":sdk:") {
-            return None;
-        }
         let id = (self.group, self.artifact);
         let jvm = sdk::jvm(project);
-        if jvm
-            && (self.group.starts_with("androidx.")
-                || id == ("org.jetbrains.kotlinx", "kotlinx-coroutines-android"))
+        if self.group.starts_with("androidx.")
+            || id == ("org.jetbrains.kotlinx", "kotlinx-coroutines-android")
         {
-            return Some("a JVM SDK project cannot use an Android library (S-68)");
+            if jvm_host(project) {
+                return Some("a JVM host project cannot use an Android library");
+            }
+            if jvm {
+                return Some("a JVM SDK project cannot use an Android library (S-68)");
+            }
+        }
+        if !project.starts_with(":sdk:") {
+            return None;
         }
         if config::test(cfg) || matches!(project, ":sdk:testing" | ":sdk:testing-android") {
             return None;
@@ -83,13 +91,15 @@ pub(super) fn import_problem(project: &str, import: &str) -> Option<&'static str
     {
         return Some("Android clients must use the SDK transport (L-07)");
     }
+    let platform = under("android") || under("androidx");
     if !project.starts_with(":sdk:") {
-        return None;
+        return (platform && jvm_host(project))
+            .then_some("a JVM host project cannot import Android classes");
     }
     if under("com.sun.jna") && !matches!(project, sdk::FFI | sdk::CORE_INFRA) {
         return Some("JNA belongs to the FFI and shared core adapters (S-68)");
     }
-    if !under("android") && !under("androidx") {
+    if !platform {
         return None;
     }
     if sdk::jvm(project) {
