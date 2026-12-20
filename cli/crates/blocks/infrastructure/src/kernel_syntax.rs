@@ -1182,11 +1182,13 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
             i = end;
             continue;
         }
-        // Skip two-char arrow/shift/comparison tokens so they do not perturb angle-bracket nesting.
+        // Skip two-char arrow/comparison tokens so they do not perturb angle-bracket nesting.
+        // Do NOT skip `<<`: qualified generic types like `Result<<u8 as Word>::Out, ...>` contain
+        // consecutive `<` angle brackets that must both be counted.
         if i + 1 < bytes.len()
             && matches!(
                 (b, bytes[i + 1]),
-                (b'-', b'>') | (b'=', b'>') | (b'<', b'=') | (b'>', b'=') | (b'<', b'<')
+                (b'-', b'>') | (b'=', b'>') | (b'<', b'=') | (b'>', b'=')
             )
         {
             i += 2;
@@ -1415,6 +1417,17 @@ mod tests {
                 );
                 assert!(
                     check_source_bounds(&deep_result_arrays)
+                        .unwrap_err()
+                        .contains("generic angle nesting depth")
+                );
+
+                let deep_qualified_angles = format!(
+                    "type T = {}u8{};",
+                    "Result<<u8 as Word>::Out, ".repeat(MAX_ANGLE_DEPTH + 1),
+                    ">".repeat(MAX_ANGLE_DEPTH + 1)
+                );
+                assert!(
+                    check_source_bounds(&deep_qualified_angles)
                         .unwrap_err()
                         .contains("generic angle nesting depth")
                 );

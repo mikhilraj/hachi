@@ -9407,3 +9407,427 @@ pub trait IdFactory: Send + Sync {{
         None,
     );
 }
+
+#[test]
+fn round6_opaque_local_override_ancestor_glob_shadow_edge_upgrade_and_qualified_angles() {
+    let tmp = TempDir::new("round6-kernel-bounds");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+    let (id_dist, id_cat) = setup_identity_fixture_catalog(tmp.path());
+
+    let valid_cargo =
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+    // 1. Positive control (a): multi-hop explicit edge overriding provisional glob (`legacy::*`
+    //    overridden by `bridge::Timestamp -> primary::Timestamp`, re-exported by root) compiles!
+    let pos_a = tmp.path().join("r6-pos-edge-upgrade");
+    init_consumer_repo(&pos_a, &["rust-backend"]);
+    write_file(
+        &pos_a.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &pos_a.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod legacy {
+    pub struct Timestamp;
+    pub struct Label;
+}
+mod bridge {
+    pub use crate::primary::Timestamp;
+}
+mod ports {
+    pub use crate::legacy::*;
+    pub use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+        fn label(&self) -> Label { Label }
+    }
+}
+pub use ports::{Clock, Timestamp};
+"#,
+    );
+    write_file(
+        &pos_a.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let (ok_a, out_a, err_a) = run_hachi(
+        &pos_a,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-backend",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_a, "r6 pos-a install failed:\n{out_a}\n{err_a}");
+    let (ok_va, out_va, err_va) = run_hachi(
+        &pos_a,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_va, "r6 pos-a verify failed:\n{out_va}\n{err_va}");
+    assert!(
+        Command::new("cargo")
+            .current_dir(pos_a.join("backend"))
+            .args(["test", "--workspace"])
+            .status()
+            .expect("cargo test pos-a")
+            .success(),
+        "r6 pos-a cargo test failed"
+    );
+
+    // 2. Positive control (b): child module importing parent private `Timestamp` via `use super::*`!
+    let pos_b = tmp.path().join("r6-pos-super-private");
+    init_consumer_repo(&pos_b, &["rust-backend"]);
+    write_file(
+        &pos_b.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &pos_b.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub const fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod holder {
+    use crate::primary::Timestamp;
+    pub mod child {
+        use super::*;
+        pub trait Clock: Send + Sync {
+            fn now(&self) -> Timestamp;
+        }
+    }
+}
+pub use holder::child::Clock;
+pub use primary::Timestamp;
+"#,
+    );
+    write_file(
+        &pos_b.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let (ok_b, out_b, err_b) = run_hachi(
+        &pos_b,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-backend",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_b, "r6 pos-b install failed:\n{out_b}\n{err_b}");
+    assert!(
+        Command::new("cargo")
+            .current_dir(pos_b.join("backend"))
+            .args(["test", "--workspace"])
+            .status()
+            .expect("cargo test pos-b")
+            .success(),
+        "r6 pos-b cargo test failed"
+    );
+
+    // 3. Verified control repo for post-install `blocks verify` mutation checks alongside fresh pre-install.
+    let control = tmp.path().join("r6-control");
+    init_consumer_repo(&control, &["rust-backend"]);
+    let valid_lib = r#"
+pub struct Timestamp(i64);
+impl Timestamp {
+    pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+    pub const fn as_unix_millis(&self) -> i64 { self.0 }
+}
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+"#;
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        valid_lib,
+    );
+    write_file(
+        &control.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    for (block_id, cat_dir, dist_dir) in [
+        ("rust-clock", &clock_cat, &clock_dist),
+        ("rust-identity", &id_cat, &id_dist),
+    ] {
+        let (ok, out, err) = run_hachi(
+            &control,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "r6 control install {block_id} failed:\n{out}\n{err}");
+    }
+    let verify_control = || {
+        run_hachi(
+            &control,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--extra-catalog",
+                &id_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--cache-dir",
+                &id_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        )
+    };
+    assert!(verify_control().0, "r6 control must verify clean");
+
+    let assert_rejected_both = |label: &str,
+                                block_id: &str,
+                                cat_dir: &Path,
+                                dist_dir: &Path,
+                                lib_src: &str| {
+        let fresh = tmp.path().join(format!("r6-fresh-{label}"));
+        init_consumer_repo(&fresh, &["rust-backend"]);
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            valid_cargo,
+        );
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            lib_src,
+        );
+        write_file(
+            &fresh.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let before = snapshot_tree_digests(&fresh);
+        let (ok_p, out_p, _) = run_hachi(
+            &fresh,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_p,
+            "Round-6 repro '{label}' MUST fail fresh pre-install for {block_id}:\n{out_p}"
+        );
+        let pj: Value = serde_json::from_str(&out_p).unwrap();
+        assert_eq!(
+            pj["conflicts"][0]["code"], "incompatible_kernel_port",
+            "Round-6 repro '{label}' code mismatch: {pj}"
+        );
+        assert_eq!(
+            snapshot_tree_digests(&fresh),
+            before,
+            "Round-6 repro '{label}' modified workspace on refusal"
+        );
+
+        write_file(
+            &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            lib_src,
+        );
+        let (ok_v, out_v, _) = verify_control();
+        assert!(
+            !ok_v,
+            "Round-6 repro '{label}' MUST fail post-install blocks verify:\n{out_v}"
+        );
+        write_file(
+            &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            valid_lib,
+        );
+        assert!(
+            verify_control().0,
+            "r6 control must restore cleanly after '{label}'"
+        );
+    };
+
+    // Repro 1a: `bridge` publicly re-exports `std::time::Instant as Timestamp`; `ports` imports
+    // `use crate::primary::*; use crate::bridge::Timestamp;` (explicit opaque overrides glob!).
+    assert_rejected_both(
+        "opaque-std-instant-override-glob",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+    pub struct Label;
+}
+mod bridge {
+    pub use std::time::Instant as Timestamp;
+}
+mod ports {
+    use crate::primary::*;
+    use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+        fn label(&self) -> Label { Label }
+    }
+}
+pub use primary::Timestamp;
+pub use ports::Clock;
+"#,
+    );
+
+    // Repro 1b: `bridge` declares `pub(crate) type Timestamp = crate::alternative::Tick;`;
+    // `ports` imports `use crate::primary::*; use crate::bridge::Timestamp;`.
+    assert_rejected_both(
+        "pub-crate-type-alias-override-glob",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+    pub struct Label;
+}
+mod alternative {
+    pub struct Tick;
+}
+mod bridge {
+    pub(crate) type Timestamp = crate::alternative::Tick;
+}
+mod ports {
+    use crate::primary::*;
+    use crate::bridge::Timestamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+        fn label(&self) -> Label { Label }
+    }
+}
+pub use primary::Timestamp;
+pub use ports::Clock;
+"#,
+    );
+
+    // Repro 2: Child module `use super::*;` inheriting ancestor private `use crate::domain::Send;`!
+    assert_rejected_both(
+        "ancestor-private-send-via-super-glob",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        r#"
+mod domain {
+    pub trait Send {}
+}
+mod services {
+    use crate::domain::Send;
+    mod ids {
+        use super::*;
+        pub trait IdFactory: Send + Sync {
+            fn new_id(&self) -> [u8; 16];
+        }
+    }
+    pub use ids::IdFactory;
+}
+pub use services::IdFactory;
+"#,
+    );
+
+    // Repro 4: 49 nested `Result<<u8 as Word>::Out, ...>` with `<<` qualified paths!
+    let deep_qualified = format!(
+        r#"
+pub trait Word {{ type Out; }}
+impl Word for u8 {{ type Out = u8; }}
+#[allow(dead_code)]
+type Deep = {}u8{};
+pub trait IdFactory: Send + Sync {{
+    fn new_id(&self) -> [u8; 16];
+}}
+"#,
+        "Result<<u8 as Word>::Out, ".repeat(49),
+        ">".repeat(49)
+    );
+    assert_rejected_both(
+        "nested-qualified-double-lt-angle-cap",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &deep_qualified,
+    );
+}
