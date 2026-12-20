@@ -700,7 +700,14 @@ fn read_bounded_utf8_file(dir: &Dir, rel: &str, max_bytes: usize) -> Result<Boun
     if len > max_bytes as u64 {
         return Ok(BoundedSourceRead::TooLarge(len));
     }
-    let mut buf = Vec::new();
+    // Pre-allocate `validated_len + 1` so `read_to_end` reads EOF into the spare slot without
+    // doubling capacity (e.g. retaining 524,289 bytes rather than 1,048,576 for a 512 KiB file),
+    // while `take(max_bytes + 1)` still detects concurrent growth beyond `max_bytes`.
+    let initial_cap = usize::try_from(len)
+        .unwrap_or(max_bytes)
+        .min(max_bytes)
+        .saturating_add(1);
+    let mut buf = Vec::with_capacity(initial_cap);
     let cap_plus_one = (max_bytes as u64).saturating_add(1);
     file.take(cap_plus_one)
         .read_to_end(&mut buf)
@@ -1124,5 +1131,49 @@ impl RawBlocksLock {
             schema_version: self.schema_version,
             blocks,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_utf8_file_preallocates_len_plus_one_without_doubling_capacity() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_path = std::env::temp_dir().join(format!(
+            "hachi-bounded-read-cap-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let exact_cap = 512 * 1024;
+        let exact_path = dir_path.join("exact.rs");
+        std::fs::write(&exact_path, vec![b'a'; exact_cap]).unwrap();
+
+        let over_path = dir_path.join("over.rs");
+        std::fs::write(&over_path, vec![b'a'; exact_cap + 1]).unwrap();
+
+        let dir = Dir::open(&dir_path).unwrap();
+        let exact = read_bounded_utf8_file(&dir, "exact.rs", exact_cap).unwrap();
+        match exact {
+            BoundedSourceRead::Ok(text) => {
+                assert_eq!(text.len(), exact_cap);
+                assert_eq!(
+                    text.capacity(),
+                    exact_cap + 1,
+                    "read_to_end must retain validated_len + 1 capacity rather than doubling to 1 MiB"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        let over = read_bounded_utf8_file(&dir, "over.rs", exact_cap).unwrap();
+        assert_eq!(over, BoundedSourceRead::TooLarge((exact_cap + 1) as u64));
+
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

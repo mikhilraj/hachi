@@ -221,6 +221,8 @@ pub struct KernelUseEdge {
 pub struct KernelModuleApi {
     pub traits: BTreeMap<String, KernelTraitApi>,
     pub structs: BTreeMap<String, KernelStructApi>,
+    /// Direct unconditional child `mod` declarations in this module (`name -> is_unrestricted_pub`).
+    pub submodules: BTreeMap<String, bool>,
     /// Public non-trait/non-struct definitions (enum, type, fn, static, const, union) or
     /// conditional/unsupported declarations occupying a name in this module.
     pub other_items: BTreeMap<String, String>,

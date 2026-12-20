@@ -8890,3 +8890,520 @@ pub trait IdFactory: Send + Sync {
         &[("src/lib.rs", valid_lib)],
     );
 }
+
+#[test]
+fn round5_alias_blanket_local_glob_shadow_lexical_rebuild_cutoff_dup_path_and_array_angles() {
+    let tmp = TempDir::new("round5-kernel-bounds");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+    let (id_dist, id_cat) = setup_identity_fixture_catalog(tmp.path());
+
+    // 1. Positive control: unrelated local blanket impl `impl<T> Marker for T` + legal
+    //    nested `Result<[u8; 1], ...>` within angle cap (depth 12) MUST pass verify + cargo test!
+    let control = tmp.path().join("r5-control");
+    init_consumer_repo(&control, &["rust-backend"]);
+    let valid_cargo =
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let nested_ok = format!(
+        "#[allow(dead_code)]\ntype BoundedNested = {}u8{};",
+        "Result<[u8; 1], ".repeat(12),
+        ">".repeat(12)
+    );
+    let valid_lib = format!(
+        r#"
+{nested_ok}
+pub trait UnrelatedMarker {{}}
+impl<T> UnrelatedMarker for T {{}}
+pub struct Timestamp(i64);
+impl Timestamp {{
+    pub const fn from_unix_millis(m: i64) -> Self {{ Self(m) }}
+    pub const fn as_unix_millis(&self) -> i64 {{ self.0 }}
+}}
+pub trait Clock: Send + Sync {{
+    fn now(&self) -> Timestamp;
+}}
+pub trait IdFactory: Send + Sync {{
+    fn new_id(&self) -> [u8; 16];
+}}
+"#
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        &valid_lib,
+    );
+    write_file(
+        &control.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    for (block_id, cat_dir, dist_dir) in [
+        ("rust-clock", &clock_cat, &clock_dist),
+        ("rust-identity", &id_cat, &id_dist),
+    ] {
+        let (ok, out, err) = run_hachi(
+            &control,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "r5-control install {block_id} failed:\n{out}\n{err}");
+    }
+
+    let verify_control = || {
+        run_hachi(
+            &control,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--extra-catalog",
+                &id_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--cache-dir",
+                &id_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        )
+    };
+    assert!(verify_control().0, "initial r5-control must verify clean");
+    let status = Command::new("cargo")
+        .current_dir(control.join("backend"))
+        .args(["test", "--workspace"])
+        .status()
+        .expect("run r5-control cargo test");
+    assert!(status.success(), "r5-control cargo test failed");
+
+    let assert_rejected_both = |label: &str,
+                                block_id: &str,
+                                cat_dir: &Path,
+                                dist_dir: &Path,
+                                files: &[(&str, &str)],
+                                must_contain: Option<&str>,
+                                must_not_contain: Option<&str>| {
+        // (a) Pre-install refusal with byte-for-byte unchanged workspace.
+        let fresh = tmp.path().join(format!("r5-fresh-{label}"));
+        init_consumer_repo(&fresh, &["rust-backend"]);
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            valid_cargo,
+        );
+        for (rel, body) in files {
+            write_file(
+                &fresh
+                    .join("contracts/crates/shared/kernel/domain")
+                    .join(rel),
+                body,
+            );
+        }
+        write_file(
+            &fresh.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let before = snapshot_tree_digests(&fresh);
+        let (ok_p, out_p, _) = run_hachi(
+            &fresh,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_p,
+            "Round-5 repro '{label}' MUST fail fresh pre-install for {block_id}:\n{out_p}"
+        );
+        let pj: Value = serde_json::from_str(&out_p).unwrap();
+        assert_eq!(
+            pj["conflicts"][0]["code"], "incompatible_kernel_port",
+            "Round-5 repro '{label}' conflict code mismatch: {pj}"
+        );
+        let msg = pj["conflicts"][0]["message"].as_str().unwrap_or("");
+        if let Some(needle) = must_contain {
+            assert!(
+                msg.contains(needle),
+                "Round-5 repro '{label}' message '{msg}' missing '{needle}'"
+            );
+        }
+        if let Some(forbidden) = must_not_contain {
+            assert!(
+                !msg.contains(forbidden),
+                "Round-5 repro '{label}' message '{msg}' should not contain '{forbidden}'"
+            );
+        }
+        assert_eq!(
+            snapshot_tree_digests(&fresh),
+            before,
+            "Round-5 repro '{label}' modified workspace on refusal"
+        );
+
+        // (b) Post-install mutation on verified control repo: `blocks verify` MUST fail!
+        let kdir = control.join("contracts/crates/shared/kernel/domain");
+        let _ = fs::remove_dir_all(kdir.join("src"));
+        for (rel, body) in files {
+            write_file(&kdir.join(rel), body);
+        }
+        let (ok_v, out_v, _) = verify_control();
+        assert!(
+            !ok_v,
+            "Round-5 repro '{label}' MUST fail post-install blocks verify:\n{out_v}"
+        );
+
+        // Restore clean control kernel and confirm green again.
+        let _ = fs::remove_dir_all(kdir.join("src"));
+        write_file(&kdir.join("src/lib.rs"), &valid_lib);
+        assert!(
+            verify_control().0,
+            "r5-control must restore cleanly after '{label}'"
+        );
+    };
+
+    // 1a. Blanket impl via module alias (`use crate::port as kernel; impl<T> kernel::IdFactory for T`).
+    assert_rejected_both(
+        "blanket-via-module-alias",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+mod port {
+    pub trait IdFactory: Send + Sync {
+        fn new_id(&self) -> [u8; 16];
+    }
+}
+pub use port::IdFactory;
+use crate::port as kernel;
+impl<T: Send + Sync> kernel::IdFactory for T {
+    fn new_id(&self) -> [u8; 16] { [0; 16] }
+}
+"#,
+        )],
+        Some("outside the supported verification subset"),
+        Some("E0119"),
+    );
+
+    // 1b. Explicit `pub use v2::IdFactory` overriding `pub use v1::*` before blanket impl.
+    assert_rejected_both(
+        "blanket-after-explicit-over-glob",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+mod v1 {
+    pub trait IdFactory {}
+}
+mod v2 {
+    pub trait IdFactory: Send + Sync {
+        fn new_id(&self) -> [u8; 16];
+    }
+}
+pub use v1::*;
+pub use v2::IdFactory;
+impl<T: Send + Sync> IdFactory for T {
+    fn new_id(&self) -> [u8; 16] { [0; 16] }
+}
+"#,
+        )],
+        Some("outside the supported verification subset"),
+        Some("E0119"),
+    );
+
+    // 1c. Fn-constrained blanket impl: conservatively refused as unsupported (no definitive conflict claim).
+    assert_rejected_both(
+        "blanket-fn-constrained",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+impl<T: Fn() + Send + Sync> IdFactory for T {
+    fn new_id(&self) -> [u8; 16] { [0; 16] }
+}
+"#,
+        )],
+        Some("outside the supported verification subset"),
+        Some("E0119"),
+    );
+
+    // 2. Local glob importing shadowed reserved name `Send` (and `fmt` module).
+    assert_rejected_both(
+        "local-glob-shadowed-send",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+mod domain {
+    pub trait Send {}
+}
+use domain::*;
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+"#,
+        )],
+        Some("shadows reserved"),
+        None,
+    );
+    assert_rejected_both(
+        "local-glob-shadowed-fmt-mod",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+mod domain {
+    pub mod fmt {
+        pub trait Debug {}
+    }
+}
+use domain::*;
+pub trait IdFactory: fmt::Debug + Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+"#,
+        )],
+        Some("shadows reserved"),
+        None,
+    );
+
+    // 3. Explicit `pub use crate::bridge::Stamp` overriding `pub use crate::primary::*` inside `service`.
+    assert_rejected_both(
+        "lexical-rebuild-explicit-over-glob",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+    pub use Timestamp as Stamp;
+}
+mod alternate {
+    pub struct Stamp(i64);
+}
+mod bridge {
+    pub use crate::alternate::Stamp;
+}
+mod service {
+    pub use crate::primary::*;
+    pub use crate::bridge::Stamp;
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Stamp;
+    }
+}
+pub use crate::primary::Timestamp;
+pub use crate::service::Clock;
+"#,
+        )],
+        Some("does not resolve to the crate-root `Timestamp`"),
+        None,
+    );
+
+    // 4a. Exact 32-module chain (`layer0..layer31`) and 33-module chain (`layer0..layer32`) must
+    //     both fail closed at the convergence cutoff (never accepting stale primary Timestamp!).
+    for depth in [31usize, 32usize] {
+        let mut chain_src = String::from(
+            r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+mod alternate {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+}
+mod layer0 { pub use crate::alternate::Timestamp; }
+"#,
+        );
+        for idx in 1..=depth {
+            chain_src.push_str(&format!(
+                "mod layer{idx} {{ pub use crate::layer{}::Timestamp; }}\n",
+                idx - 1
+            ));
+        }
+        chain_src.push_str(&format!(
+            "pub use crate::primary::*;\npub use crate::layer{depth}::Timestamp;\n"
+        ));
+        assert_rejected_both(
+            &format!("reexport-chain-cutoff-{depth}"),
+            "rust-clock",
+            &clock_cat,
+            &clock_dist,
+            &[("src/lib.rs", &chain_src)],
+            Some("did not converge"),
+            None,
+        );
+    }
+
+    // 4b. Root module alias re-export & external explicit `pub use` overriding glob must both fail closed!
+    assert_rejected_both(
+        "root-module-alias-reexport",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+mod alternate {
+    pub struct Timestamp(i64);
+}
+pub use primary::*;
+use crate::alternate as alt;
+pub use alt::Timestamp;
+"#,
+        )],
+        Some("outside the supported verification subset"),
+        None,
+    );
+    assert_rejected_both(
+        "external-explicit-pub-use-over-glob",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        &[(
+            "src/lib.rs",
+            r#"
+mod primary {
+    pub struct Timestamp(i64);
+    impl Timestamp {
+        pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+        pub fn as_unix_millis(&self) -> i64 { self.0 }
+    }
+    pub trait Clock: Send + Sync {
+        fn now(&self) -> Timestamp;
+    }
+}
+pub use primary::*;
+pub use core::time::Duration as Timestamp;
+"#,
+        )],
+        Some("outside the supported verification subset"),
+        None,
+    );
+
+    // 5. Duplicate `#[path = "time.rs"]` modules defining two distinct module identities.
+    assert_rejected_both(
+        "duplicate-path-attr-modules",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        &[
+            (
+                "src/lib.rs",
+                r#"
+#[path = "time.rs"]
+mod primary;
+#[path = "time.rs"]
+mod alternate;
+pub use crate::primary::*;
+pub use crate::alternate::Timestamp;
+"#,
+            ),
+            (
+                "src/time.rs",
+                r#"
+pub struct Timestamp(i64);
+impl Timestamp {
+    pub fn from_unix_millis(m: i64) -> Self { Self(m) }
+    pub fn as_unix_millis(&self) -> i64 { self.0 }
+}
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+"#,
+            ),
+        ],
+        Some("duplicate module source file"),
+        None,
+    );
+
+    // 6. 49 nested `Result<[u8; 1], ...>` where `;` inside `[u8; 1]` MUST NOT reset outer angle depth!
+    let deep_array_angles = format!(
+        r#"
+#[allow(dead_code)]
+type Deep = {}u8{};
+pub trait IdFactory: Send + Sync {{
+    fn new_id(&self) -> [u8; 16];
+}}
+"#,
+        "Result<[u8; 1], ".repeat(49),
+        ">".repeat(49)
+    );
+    assert_rejected_both(
+        "nested-result-array-semicolon-angle-cap",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        &[("src/lib.rs", &deep_array_angles)],
+        Some("generic angle nesting depth"),
+        None,
+    );
+}

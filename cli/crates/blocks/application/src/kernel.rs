@@ -17,13 +17,17 @@
 //!   associated types, associated consts, un-defaulted methods, async methods, or `Self`-typed args
 //!   without `where Self: Sized`).
 //! - Conservative refusal when port-defining modules shadow reserved names (`u8`, `i64`, `Send`,
-//!   `Sync`, `Debug`, `Sized`), use non-local wildcard globs, declare conflicting blanket
-//!   `impl<T> Trait for T`, have competing ambiguous glob exports, or have private names shadowing
-//!   a `pub use ...::*` glob export.
+//!   `Sync`, `Debug`, `Sized`, `core`, `std`, `fmt`, `marker` via direct items, explicit imports,
+//!   or local/public wildcard globs), use non-local wildcard globs, use local module imports or
+//!   aliases (`use crate::mod as alias;`), declare blanket impls targeting the required trait or
+//!   an unresolvable trait path, have competing ambiguous glob exports, have private names
+//!   shadowing a `pub use ...::*` glob export, reference duplicate module files via `#[path]`, or
+//!   exceed the bounded re-export convergence / slot / visit limits.
 
 use crate::ports::{
-    KernelCrateApi, KernelFnSig, KernelPath, KernelReceiver, KernelTraitApi, KernelTraitItem,
-    KernelType, KernelUseEdge, KernelUseTarget, WorkspaceStore, WorkspaceWiringSnapshot,
+    KernelCrateApi, KernelFnSig, KernelModuleApi, KernelPath, KernelReceiver, KernelTraitApi,
+    KernelTraitItem, KernelType, KernelUseEdge, KernelUseTarget, WorkspaceStore,
+    WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::BlockManifest;
 use shared_kernel_domain::error::Result;
@@ -36,9 +40,24 @@ pub const CANONICAL_KERNEL_PKG: &str = "shared-kernel-domain";
 /// Canonical Rust library crate identifier expected by generated kernel facades.
 pub const CANONICAL_KERNEL_LIB: &str = "shared_kernel_domain";
 
+/// Maximum kernel modules accepted by the semantic resolver (units: modules; shipped default: 64).
+const MAX_RESOLVED_MODULES: usize = 64;
 /// Maximum fixed-point propagation rounds for `pub use` / `use` re-export chains (units: hops;
-/// shipped default: 32 hops; safe bound preventing cyclic re-exports from looping).
+/// shipped default: 32 hops; resolver fails closed if the graph has not strictly converged).
 const MAX_REEXPORT_HOPS: usize = 32;
+/// Maximum total `(module, name)` slots retained across `pub_exports` or `lexical_scope`
+/// (units: slots; shipped default: 8_192 slots; safe bound capping peak resolver heap).
+const MAX_RESOLVED_SLOTS: usize = 8_192;
+/// Maximum total `use` edge slot evaluations across fixed-point resolution (units: visits;
+/// shipped default: 65_536 visits; safe bound capping CPU work on high fan-in glob graphs).
+const MAX_RESOLUTION_EDGE_VISITS: usize = 65_536;
+
+fn is_reserved_contract_name(name: &str) -> bool {
+    matches!(
+        name,
+        "u8" | "i64" | "Send" | "Sync" | "Debug" | "Sized" | "core" | "std" | "fmt" | "marker"
+    )
+}
 
 /// Canonical kernel port contract required by a `reuse_kernel_port = true` catalog block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -270,42 +289,75 @@ pub fn evaluate_kernel_port(
 enum DefKind {
     Trait,
     Struct,
+    Module,
     Other,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct DefId {
-    mod_path: Vec<String>,
-    name: String,
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct DefId<'a> {
+    mod_idx: usize,
+    name: &'a str,
     kind: DefKind,
 }
 
-/// Export slot tracking provenance so competing globs (`E0659`), duplicate explicit exports, and
-/// private shadowing of public globs (`E0603`) fail closed cleanly.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ExportSlot {
-    Direct(DefId),
-    ExplicitUse(DefId),
-    Glob(DefId),
-    Ambiguous(String),
-    ShadowedByPrivate(String),
+/// Compact `Copy` public export slot tracking provenance without heap allocations per slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExportSlot<'a> {
+    Direct(DefId<'a>),
+    ExplicitUse(DefId<'a>),
+    /// Explicit `pub use` targeting an external, conditional, or unresolvable item; overrides
+    /// wildcard globs fail-closed so an external/unresolved explicit export cannot be masked.
+    ExternalOpaque,
+    Glob(DefId<'a>),
+    AmbiguousGlob,
+    Ambiguous,
+    ShadowedByPrivate,
 }
 
-impl ExportSlot {
-    fn resolved_def(&self) -> Option<&DefId> {
+impl<'a> ExportSlot<'a> {
+    fn resolved_def(self) -> Option<DefId<'a>> {
         match self {
             Self::Direct(d) | Self::ExplicitUse(d) | Self::Glob(d) => Some(d),
-            Self::Ambiguous(_) | Self::ShadowedByPrivate(_) => None,
+            Self::ExternalOpaque
+            | Self::AmbiguousGlob
+            | Self::Ambiguous
+            | Self::ShadowedByPrivate => None,
+        }
+    }
+}
+
+/// Compact `Copy` lexical scope slot rebuilt strictly from converged public exports plus
+/// converged local `use` statements (never stale across glob-to-explicit overrides).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LexSlot<'a> {
+    Direct(DefId<'a>),
+    ExplicitUse(DefId<'a>),
+    /// Explicit local `use` targeting an external or unresolvable item; overrides globs fail-closed.
+    ExternalOpaque,
+    Glob(DefId<'a>),
+    AmbiguousGlob,
+    Ambiguous,
+}
+
+impl<'a> LexSlot<'a> {
+    fn resolved_def(self) -> Option<DefId<'a>> {
+        match self {
+            Self::Direct(d) | Self::ExplicitUse(d) | Self::Glob(d) => Some(d),
+            Self::ExternalOpaque | Self::AmbiguousGlob | Self::Ambiguous => None,
         }
     }
 }
 
 struct ResolvedCrate<'a> {
-    api: &'a KernelCrateApi,
-    pub_exports: BTreeMap<Vec<String>, BTreeMap<String, ExportSlot>>,
-    lexical_scope: BTreeMap<Vec<String>, BTreeMap<String, DefId>>,
-    modules_with_external_glob: BTreeSet<Vec<String>>,
-    inherent_methods: BTreeMap<DefId, Vec<(Vec<String>, KernelFnSig)>>,
+    mod_paths: Vec<&'a [String]>,
+    mod_apis: Vec<&'a KernelModuleApi>,
+    path_to_idx: BTreeMap<&'a [String], usize>,
+    pub_exports: Vec<BTreeMap<&'a str, ExportSlot<'a>>>,
+    lexical_scope: Vec<BTreeMap<&'a str, LexSlot<'a>>>,
+    modules_with_external_glob: Vec<bool>,
+    modules_with_module_alias: Vec<bool>,
+    glob_shadowed_reserved: Vec<BTreeSet<&'a str>>,
+    inherent_methods: BTreeMap<DefId<'a>, Vec<(usize, &'a KernelFnSig)>>,
 }
 
 /// Verifies a normalized [`KernelCrateApi`] against `required` within the bounded supported subset.
@@ -314,11 +366,12 @@ pub fn verify_kernel_api(
     required: RequiredKernelPort,
     block_id: &str,
 ) -> std::result::Result<(), String> {
-    let resolved = resolve_crate_symbols(api);
-    let root_exports = resolved
-        .pub_exports
-        .get(&Vec::new())
+    let resolved = resolve_crate_symbols(api)?;
+    let root_idx = *resolved
+        .path_to_idx
+        .get([].as_slice())
         .ok_or_else(|| "canonical kernel crate root exports could not be resolved".to_string())?;
+    let root_exports = &resolved.pub_exports[root_idx];
 
     match required {
         RequiredKernelPort::IdFactory => verify_id_factory(&resolved, root_exports, block_id),
@@ -326,287 +379,663 @@ pub fn verify_kernel_api(
     }
 }
 
-fn merge_export_slot(
-    existing: Option<&ExportSlot>,
-    incoming: ExportSlot,
-    name: &str,
-) -> Option<ExportSlot> {
+fn merge_export_slot<'a>(
+    existing: Option<ExportSlot<'a>>,
+    incoming: ExportSlot<'a>,
+) -> Option<ExportSlot<'a>> {
     match (existing, incoming) {
         (None, slot) => Some(slot),
-        (Some(ExportSlot::Direct(_)), ExportSlot::Glob(_)) => None,
-        (Some(ExportSlot::ExplicitUse(_)), ExportSlot::Glob(_)) => None,
-        (Some(ExportSlot::ShadowedByPrivate(_)), ExportSlot::Glob(_)) => None,
-        (Some(ExportSlot::Ambiguous(_)), _) => None,
+        (
+            Some(ExportSlot::Direct(_) | ExportSlot::ExplicitUse(_) | ExportSlot::ExternalOpaque),
+            ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob,
+        ) => None,
+        (Some(ExportSlot::ShadowedByPrivate), ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob) => {
+            None
+        }
+        (Some(ExportSlot::Ambiguous), _) => None,
+        (Some(ExportSlot::AmbiguousGlob), ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob) => None,
         (Some(ExportSlot::Glob(a)), ExportSlot::Glob(b)) => {
-            if a == &b {
+            if a == b {
                 None
             } else {
-                Some(ExportSlot::Ambiguous(format!(
-                    "competing `pub use ...::*` glob re-exports both export `{name}`"
-                )))
+                Some(ExportSlot::AmbiguousGlob)
             }
         }
-        (Some(ExportSlot::Glob(_)), ExportSlot::ExplicitUse(b)) => Some(ExportSlot::ExplicitUse(b)),
-        (Some(ExportSlot::Direct(a)), ExportSlot::ExplicitUse(b))
-        | (Some(ExportSlot::ExplicitUse(a)), ExportSlot::ExplicitUse(b)) => {
-            if a == &b {
-                None
-            } else {
-                Some(ExportSlot::Ambiguous(format!(
-                    "duplicate public definitions/re-exports for `{name}`"
-                )))
-            }
-        }
-        (Some(ExportSlot::ShadowedByPrivate(_)), ExportSlot::ExplicitUse(b)) => {
+        (Some(ExportSlot::Glob(_)), ExportSlot::AmbiguousGlob) => Some(ExportSlot::AmbiguousGlob),
+        (Some(ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob), ExportSlot::ExplicitUse(b)) => {
             Some(ExportSlot::ExplicitUse(b))
         }
-        (Some(cur), ExportSlot::ShadowedByPrivate(msg)) => {
-            if matches!(cur, ExportSlot::Glob(_)) {
-                Some(ExportSlot::ShadowedByPrivate(msg))
-            } else {
+        (Some(ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob), ExportSlot::ExternalOpaque) => {
+            Some(ExportSlot::ExternalOpaque)
+        }
+        (Some(ExportSlot::Direct(a)), ExportSlot::ExplicitUse(b))
+        | (Some(ExportSlot::ExplicitUse(a)), ExportSlot::ExplicitUse(b)) => {
+            if a == b {
                 None
+            } else {
+                Some(ExportSlot::Ambiguous)
             }
         }
-        (_, ExportSlot::Ambiguous(msg)) => Some(ExportSlot::Ambiguous(msg)),
+        (Some(ExportSlot::ExternalOpaque), ExportSlot::ExternalOpaque) => None,
+        (
+            Some(ExportSlot::Direct(_) | ExportSlot::ExplicitUse(_) | ExportSlot::ExternalOpaque),
+            ExportSlot::ExternalOpaque | ExportSlot::ExplicitUse(_),
+        ) => Some(ExportSlot::Ambiguous),
+        (Some(ExportSlot::ShadowedByPrivate), ExportSlot::ExplicitUse(b)) => {
+            Some(ExportSlot::ExplicitUse(b))
+        }
+        (Some(ExportSlot::ShadowedByPrivate), ExportSlot::ExternalOpaque) => {
+            Some(ExportSlot::ExternalOpaque)
+        }
+        (Some(cur), ExportSlot::ShadowedByPrivate) => {
+            if matches!(cur, ExportSlot::Glob(_) | ExportSlot::AmbiguousGlob) {
+                Some(ExportSlot::ShadowedByPrivate)
+            } else if matches!(cur, ExportSlot::ShadowedByPrivate) {
+                None
+            } else {
+                Some(ExportSlot::Ambiguous)
+            }
+        }
+        (_, ExportSlot::Ambiguous) => Some(ExportSlot::Ambiguous),
         (_, ExportSlot::Direct(_)) => None,
     }
 }
 
-fn resolve_crate_symbols<'a>(api: &'a KernelCrateApi) -> ResolvedCrate<'a> {
-    let mut pub_exports: BTreeMap<Vec<String>, BTreeMap<String, ExportSlot>> = BTreeMap::new();
-    let mut lexical_scope: BTreeMap<Vec<String>, BTreeMap<String, DefId>> = BTreeMap::new();
-    let mut modules_with_external_glob: BTreeSet<Vec<String>> = BTreeSet::new();
+fn merge_lex_slot<'a>(existing: Option<LexSlot<'a>>, incoming: LexSlot<'a>) -> Option<LexSlot<'a>> {
+    match (existing, incoming) {
+        (None, slot) => Some(slot),
+        (
+            Some(LexSlot::Direct(_) | LexSlot::ExplicitUse(_) | LexSlot::ExternalOpaque),
+            LexSlot::Glob(_) | LexSlot::AmbiguousGlob,
+        ) => None,
+        (Some(LexSlot::Ambiguous), _) => None,
+        (Some(LexSlot::AmbiguousGlob), LexSlot::Glob(_) | LexSlot::AmbiguousGlob) => None,
+        (Some(LexSlot::Glob(a)), LexSlot::Glob(b)) => {
+            if a == b {
+                None
+            } else {
+                Some(LexSlot::AmbiguousGlob)
+            }
+        }
+        (Some(LexSlot::Glob(_)), LexSlot::AmbiguousGlob) => Some(LexSlot::AmbiguousGlob),
+        (Some(LexSlot::Glob(_) | LexSlot::AmbiguousGlob), LexSlot::ExplicitUse(b)) => {
+            Some(LexSlot::ExplicitUse(b))
+        }
+        (Some(LexSlot::Glob(_) | LexSlot::AmbiguousGlob), LexSlot::ExternalOpaque) => {
+            Some(LexSlot::ExternalOpaque)
+        }
+        (Some(LexSlot::Direct(a)), LexSlot::ExplicitUse(b))
+        | (Some(LexSlot::ExplicitUse(a)), LexSlot::ExplicitUse(b)) => {
+            if a == b {
+                None
+            } else {
+                Some(LexSlot::Ambiguous)
+            }
+        }
+        (Some(LexSlot::ExternalOpaque), LexSlot::ExternalOpaque) => None,
+        (
+            Some(LexSlot::Direct(_) | LexSlot::ExplicitUse(_) | LexSlot::ExternalOpaque),
+            LexSlot::ExternalOpaque | LexSlot::ExplicitUse(_),
+        ) => Some(LexSlot::Ambiguous),
+        (Some(LexSlot::Direct(a)), LexSlot::Direct(b)) => {
+            if a == b {
+                None
+            } else {
+                Some(LexSlot::Ambiguous)
+            }
+        }
+        (_, LexSlot::Ambiguous) => Some(LexSlot::Ambiguous),
+        (_, LexSlot::Direct(b)) => Some(LexSlot::Direct(b)),
+    }
+}
 
-    for (mod_path, m) in &api.modules {
-        let mut pub_map = BTreeMap::new();
-        let mut lex_map = BTreeMap::new();
+fn resolve_crate_symbols<'a>(
+    api: &'a KernelCrateApi,
+) -> std::result::Result<ResolvedCrate<'a>, String> {
+    if api.modules.len() > MAX_RESOLVED_MODULES {
+        return Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' contains {} modules exceeding resolver cap ({MAX_RESOLVED_MODULES})",
+            api.modules.len()
+        ));
+    }
 
+    let n = api.modules.len();
+    let mut mod_paths: Vec<&'a [String]> = Vec::with_capacity(n);
+    let mut mod_apis: Vec<&'a KernelModuleApi> = Vec::with_capacity(n);
+    let mut path_to_idx: BTreeMap<&'a [String], usize> = BTreeMap::new();
+    for (path, m) in &api.modules {
+        let idx = mod_paths.len();
+        mod_paths.push(path.as_slice());
+        mod_apis.push(m);
+        path_to_idx.insert(path.as_slice(), idx);
+    }
+
+    let mut pub_exports: Vec<BTreeMap<&'a str, ExportSlot<'a>>> =
+        (0..n).map(|_| BTreeMap::new()).collect();
+    let mut direct_private_items: Vec<BTreeMap<&'a str, DefId<'a>>> =
+        (0..n).map(|_| BTreeMap::new()).collect();
+    let mut total_pub_slots = 0usize;
+
+    for mod_idx in 0..n {
+        let m = mod_apis[mod_idx];
         for (name, tr) in &m.traits {
             let id = DefId {
-                mod_path: mod_path.clone(),
-                name: name.clone(),
+                mod_idx,
+                name: name.as_str(),
                 kind: DefKind::Trait,
             };
-            lex_map.insert(name.clone(), id.clone());
             if tr.public {
-                pub_map.insert(name.clone(), ExportSlot::Direct(id));
+                if pub_exports[mod_idx]
+                    .insert(name.as_str(), ExportSlot::Direct(id))
+                    .is_none()
+                {
+                    total_pub_slots += 1;
+                }
+            } else {
+                direct_private_items[mod_idx].insert(name.as_str(), id);
             }
         }
         for (name, st) in &m.structs {
             let id = DefId {
-                mod_path: mod_path.clone(),
-                name: name.clone(),
+                mod_idx,
+                name: name.as_str(),
                 kind: DefKind::Struct,
             };
-            lex_map.insert(name.clone(), id.clone());
             if st.public {
-                pub_map.insert(name.clone(), ExportSlot::Direct(id));
+                if pub_exports[mod_idx]
+                    .insert(name.as_str(), ExportSlot::Direct(id))
+                    .is_none()
+                {
+                    total_pub_slots += 1;
+                }
+            } else {
+                direct_private_items[mod_idx].insert(name.as_str(), id);
             }
         }
         for name in m.other_items.keys() {
             let id = DefId {
-                mod_path: mod_path.clone(),
-                name: name.clone(),
+                mod_idx,
+                name: name.as_str(),
                 kind: DefKind::Other,
             };
-            lex_map.insert(name.clone(), id.clone());
-            pub_map.insert(name.clone(), ExportSlot::Direct(id));
+            if pub_exports[mod_idx]
+                .insert(name.as_str(), ExportSlot::Direct(id))
+                .is_none()
+            {
+                total_pub_slots += 1;
+            }
         }
-
-        pub_exports.insert(mod_path.clone(), pub_map);
-        lexical_scope.insert(mod_path.clone(), lex_map);
+        for (sub_name, &is_pub) in &m.submodules {
+            let mut sub_path = mod_paths[mod_idx].to_vec();
+            sub_path.push(sub_name.clone());
+            let sub_id = match path_to_idx.get(sub_path.as_slice()) {
+                Some(&sub_idx) => DefId {
+                    mod_idx: sub_idx,
+                    name: sub_name.as_str(),
+                    kind: DefKind::Module,
+                },
+                None => DefId {
+                    mod_idx,
+                    name: sub_name.as_str(),
+                    kind: DefKind::Other,
+                },
+            };
+            if is_pub {
+                if pub_exports[mod_idx]
+                    .insert(sub_name.as_str(), ExportSlot::Direct(sub_id))
+                    .is_none()
+                {
+                    total_pub_slots += 1;
+                }
+            } else {
+                direct_private_items[mod_idx].insert(sub_name.as_str(), sub_id);
+            }
+        }
+        if total_pub_slots > MAX_RESOLVED_SLOTS {
+            return Err(format!(
+                "canonical '{CANONICAL_KERNEL_PKG}' exceeds resolver public slot cap ({MAX_RESOLVED_SLOTS})"
+            ));
+        }
     }
 
-    // 1. Delta-based fixed-point propagation of unconditional `pub use` re-exports (no full-map cloning).
-    for _ in 0..MAX_REEXPORT_HOPS {
-        let mut deltas: Vec<(Vec<String>, String, ExportSlot)> = Vec::new();
-        for (mod_path, m) in &api.modules {
-            let current_exports = pub_exports.get(mod_path);
-            for edge in &m.pub_uses {
-                let Some(target_mod) = resolve_use_module_path(api, mod_path, edge) else {
-                    if matches!(edge.target, KernelUseTarget::Glob) {
-                        modules_with_external_glob.insert(mod_path.clone());
+    let mut modules_with_external_glob = vec![false; n];
+    let mut modules_with_module_alias = vec![false; n];
+    let mut glob_shadowed_reserved: Vec<BTreeSet<&'a str>> =
+        (0..n).map(|_| BTreeSet::new()).collect();
+    let mut edge_visits = 0usize;
+
+    // Pre-resolve target module indices once for all `pub_uses` and `local_uses`.
+    let pub_use_targets: Vec<Vec<Option<usize>>> = (0..n)
+        .map(|mod_idx| {
+            mod_apis[mod_idx]
+                .pub_uses
+                .iter()
+                .map(|edge| resolve_use_module_idx(&path_to_idx, mod_paths[mod_idx], edge))
+                .collect()
+        })
+        .collect();
+    let local_use_targets: Vec<Vec<Option<usize>>> = (0..n)
+        .map(|mod_idx| {
+            mod_apis[mod_idx]
+                .local_uses
+                .iter()
+                .map(|edge| resolve_use_module_idx(&path_to_idx, mod_paths[mod_idx], edge))
+                .collect()
+        })
+        .collect();
+
+    // Phase A: Coalesced, dirty-tracked fixed-point propagation of `pub use` re-exports.
+    // Strictly requires convergence within `MAX_REEXPORT_HOPS`; refuses non-converged graphs.
+    let mut dirty_mods = vec![true; n];
+    let mut pub_round_deltas: Vec<BTreeMap<&'a str, ExportSlot<'a>>> =
+        (0..n).map(|_| BTreeMap::new()).collect();
+    let mut pub_converged = false;
+
+    for round in 0..=MAX_REEXPORT_HOPS {
+        for delta in &mut pub_round_deltas {
+            delta.clear();
+        }
+        for mod_idx in 0..n {
+            let m = mod_apis[mod_idx];
+            for (edge_i, edge) in m.pub_uses.iter().enumerate() {
+                let Some(target_mod_idx) = pub_use_targets[mod_idx][edge_i] else {
+                    match &edge.target {
+                        KernelUseTarget::Glob => {
+                            modules_with_external_glob[mod_idx] = true;
+                        }
+                        KernelUseTarget::Named { exported_as, .. } if round == 0 => {
+                            let name = exported_as.as_str();
+                            let current = pub_round_deltas[mod_idx]
+                                .get(name)
+                                .copied()
+                                .or_else(|| pub_exports[mod_idx].get(name).copied());
+                            if let Some(next_slot) =
+                                merge_export_slot(current, ExportSlot::ExternalOpaque)
+                            {
+                                pub_round_deltas[mod_idx].insert(name, next_slot);
+                            }
+                        }
+                        KernelUseTarget::Named { .. } => {}
                     }
                     continue;
                 };
-                let Some(target_exports) = pub_exports.get(&target_mod) else {
+                if round > 0 && !dirty_mods[target_mod_idx] {
                     continue;
-                };
+                }
                 match &edge.target {
                     KernelUseTarget::Named { orig, exported_as } => {
-                        if let Some(slot) = target_exports.get(orig) {
-                            let incoming = if m.private_names.contains(exported_as) {
-                                ExportSlot::ShadowedByPrivate(format!(
-                                    "`pub use` re-export of `{exported_as}` conflicts with a private item or import in the same module (E0252)"
-                                ))
-                            } else {
-                                match slot {
-                                    ExportSlot::Ambiguous(msg) => {
-                                        ExportSlot::Ambiguous(msg.clone())
-                                    }
-                                    ExportSlot::ShadowedByPrivate(msg) => {
-                                        ExportSlot::ShadowedByPrivate(msg.clone())
-                                    }
-                                    other => match other.resolved_def() {
-                                        Some(def_id) => ExportSlot::ExplicitUse(def_id.clone()),
-                                        None => continue,
-                                    },
+                        edge_visits += 1;
+                        if edge_visits > MAX_RESOLUTION_EDGE_VISITS {
+                            return Err(format!(
+                                "canonical '{CANONICAL_KERNEL_PKG}' public re-export resolution exceeded work cap ({MAX_RESOLUTION_EDGE_VISITS} evaluations)"
+                            ));
+                        }
+                        let Some(&slot) = pub_exports[target_mod_idx].get(orig.as_str()) else {
+                            continue;
+                        };
+                        if slot
+                            .resolved_def()
+                            .is_some_and(|d| d.kind == DefKind::Module)
+                        {
+                            modules_with_module_alias[mod_idx] = true;
+                        }
+                        let incoming = if m.private_names.contains(exported_as.as_str()) {
+                            ExportSlot::ShadowedByPrivate
+                        } else {
+                            match slot {
+                                ExportSlot::Ambiguous | ExportSlot::AmbiguousGlob => {
+                                    ExportSlot::Ambiguous
                                 }
-                            };
-                            let existing = current_exports.and_then(|c| c.get(exported_as));
-                            if let Some(next_slot) =
-                                merge_export_slot(existing, incoming, exported_as)
-                            {
-                                deltas.push((mod_path.clone(), exported_as.clone(), next_slot));
+                                ExportSlot::ExternalOpaque => ExportSlot::ExternalOpaque,
+                                ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
+                                other => match other.resolved_def() {
+                                    Some(def_id) => ExportSlot::ExplicitUse(def_id),
+                                    None => continue,
+                                },
                             }
+                        };
+                        let name = exported_as.as_str();
+                        let current = pub_round_deltas[mod_idx]
+                            .get(name)
+                            .copied()
+                            .or_else(|| pub_exports[mod_idx].get(name).copied());
+                        if let Some(next_slot) = merge_export_slot(current, incoming) {
+                            pub_round_deltas[mod_idx].insert(name, next_slot);
                         }
                     }
                     KernelUseTarget::Glob => {
-                        for (name, slot) in target_exports {
+                        for (&name, &slot) in &pub_exports[target_mod_idx] {
+                            edge_visits += 1;
+                            if edge_visits > MAX_RESOLUTION_EDGE_VISITS {
+                                return Err(format!(
+                                    "canonical '{CANONICAL_KERNEL_PKG}' public glob resolution exceeded work cap ({MAX_RESOLUTION_EDGE_VISITS} evaluations)"
+                                ));
+                            }
+                            if is_reserved_contract_name(name) {
+                                glob_shadowed_reserved[mod_idx].insert(name);
+                            }
                             let incoming = if m.private_names.contains(name) {
-                                ExportSlot::ShadowedByPrivate(format!(
-                                    "`pub use ...::*` re-export of `{name}` is shadowed by a private item or import in the same module (E0603)"
-                                ))
+                                ExportSlot::ShadowedByPrivate
                             } else {
                                 match slot {
-                                    ExportSlot::Ambiguous(msg) => {
-                                        ExportSlot::Ambiguous(msg.clone())
-                                    }
-                                    ExportSlot::ShadowedByPrivate(msg) => {
-                                        ExportSlot::ShadowedByPrivate(msg.clone())
-                                    }
+                                    ExportSlot::Ambiguous => ExportSlot::Ambiguous,
+                                    ExportSlot::AmbiguousGlob => ExportSlot::AmbiguousGlob,
+                                    ExportSlot::ExternalOpaque => ExportSlot::ExternalOpaque,
+                                    ExportSlot::ShadowedByPrivate => ExportSlot::ShadowedByPrivate,
                                     other => match other.resolved_def() {
-                                        Some(def_id) => ExportSlot::Glob(def_id.clone()),
+                                        Some(def_id) => ExportSlot::Glob(def_id),
                                         None => continue,
                                     },
                                 }
                             };
-                            let existing = current_exports.and_then(|c| c.get(name));
-                            if let Some(next_slot) = merge_export_slot(existing, incoming, name) {
-                                deltas.push((mod_path.clone(), name.clone(), next_slot));
+                            let current = pub_round_deltas[mod_idx]
+                                .get(name)
+                                .copied()
+                                .or_else(|| pub_exports[mod_idx].get(name).copied());
+                            if let Some(next_slot) = merge_export_slot(current, incoming) {
+                                pub_round_deltas[mod_idx].insert(name, next_slot);
                             }
                         }
                     }
                 }
             }
         }
-        if deltas.is_empty() {
-            break;
-        }
-        for (mod_path, name, next_slot) in deltas {
-            let dest = pub_exports.entry(mod_path.clone()).or_default();
-            // Re-merge in case multiple edges in the same round touched the same key (e.g. two competing globs!).
-            let merged = merge_export_slot(dest.get(&name), next_slot, &name);
-            if let Some(final_slot) = merged {
-                if let Some(def_id) = final_slot.resolved_def() {
-                    lexical_scope
-                        .entry(mod_path)
-                        .or_default()
-                        .entry(name.clone())
-                        .or_insert_with(|| def_id.clone());
-                }
-                dest.insert(name, final_slot);
-            }
-        }
-    }
 
-    // 2. Delta-based fixed-point propagation of non-public `use` imports into lexical scope.
-    for _ in 0..MAX_REEXPORT_HOPS {
-        let mut lex_deltas: Vec<(Vec<String>, String, DefId)> = Vec::new();
-        for (mod_path, m) in &api.modules {
-            let current_lex = lexical_scope.get(mod_path);
-            for edge in &m.local_uses {
-                let Some(target_mod) = resolve_use_module_path(api, mod_path, edge) else {
-                    if matches!(edge.target, KernelUseTarget::Glob) {
-                        modules_with_external_glob.insert(mod_path.clone());
-                    }
-                    continue;
-                };
-                match &edge.target {
-                    KernelUseTarget::Named { orig, exported_as } => {
-                        let def_id = pub_exports
-                            .get(&target_mod)
-                            .and_then(|e| e.get(orig))
-                            .and_then(ExportSlot::resolved_def)
-                            .or_else(|| lexical_scope.get(&target_mod).and_then(|s| s.get(orig)));
-                        if let Some(def_id) = def_id
-                            && current_lex.and_then(|c| c.get(exported_as)) != Some(def_id)
-                        {
-                            lex_deltas.push((
-                                mod_path.clone(),
-                                exported_as.clone(),
-                                def_id.clone(),
+        let mut next_dirty = vec![false; n];
+        let mut any_changed = false;
+        for mod_idx in 0..n {
+            for (name, next_slot) in std::mem::take(&mut pub_round_deltas[mod_idx]) {
+                let prev = pub_exports[mod_idx].get(name).copied();
+                if prev != Some(next_slot) {
+                    if prev.is_none() {
+                        total_pub_slots += 1;
+                        if total_pub_slots > MAX_RESOLVED_SLOTS {
+                            return Err(format!(
+                                "canonical '{CANONICAL_KERNEL_PKG}' exceeded resolver public slot cap ({MAX_RESOLVED_SLOTS})"
                             ));
                         }
                     }
+                    pub_exports[mod_idx].insert(name, next_slot);
+                    next_dirty[mod_idx] = true;
+                    any_changed = true;
+                }
+            }
+        }
+        if !any_changed {
+            pub_converged = true;
+            break;
+        }
+        dirty_mods = next_dirty;
+    }
+
+    if !pub_converged {
+        return Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' public re-export graph did not converge within {MAX_REEXPORT_HOPS} hops (outside the supported verification subset)"
+        ));
+    }
+
+    // Any remaining explicit `pub use local_mod::Item` that still did not resolve to a public item
+    // (e.g. re-exporting a private/missing/conditional item) overrides globs fail-closed as opaque.
+    for mod_idx in 0..n {
+        let m = mod_apis[mod_idx];
+        for (edge_i, edge) in m.pub_uses.iter().enumerate() {
+            if let Some(target_mod_idx) = pub_use_targets[mod_idx][edge_i]
+                && let KernelUseTarget::Named { orig, exported_as } = &edge.target
+                && !pub_exports[target_mod_idx].contains_key(orig.as_str())
+            {
+                let name = exported_as.as_str();
+                let current = pub_exports[mod_idx].get(name).copied();
+                if let Some(next_slot) = merge_export_slot(current, ExportSlot::ExternalOpaque) {
+                    pub_exports[mod_idx].insert(name, next_slot);
+                }
+            }
+        }
+    }
+
+    // Phase B: Rebuild `lexical_scope` cleanly from scratch AFTER `pub_exports` has converged,
+    // then run a bounded, coalesced, strict-convergence fixed-point loop for `local_uses`.
+    let mut lexical_scope: Vec<BTreeMap<&'a str, LexSlot<'a>>> =
+        (0..n).map(|_| BTreeMap::new()).collect();
+    let mut total_lex_slots = 0usize;
+
+    for mod_idx in 0..n {
+        for (&name, &def_id) in &direct_private_items[mod_idx] {
+            if lexical_scope[mod_idx]
+                .insert(name, LexSlot::Direct(def_id))
+                .is_none()
+            {
+                total_lex_slots += 1;
+            }
+        }
+        for (&name, &slot) in &pub_exports[mod_idx] {
+            let incoming = match slot {
+                ExportSlot::Direct(d) => LexSlot::Direct(d),
+                ExportSlot::ExplicitUse(d) => LexSlot::ExplicitUse(d),
+                ExportSlot::ExternalOpaque => LexSlot::ExternalOpaque,
+                ExportSlot::Glob(d) => LexSlot::Glob(d),
+                ExportSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
+                ExportSlot::Ambiguous => LexSlot::Ambiguous,
+                ExportSlot::ShadowedByPrivate => {
+                    // Private item/use shadows the public glob; local_uses or direct_private_items
+                    // supplies the true lexical binding in this module.
+                    continue;
+                }
+            };
+            let current = lexical_scope[mod_idx].get(name).copied();
+            if let Some(next_slot) = merge_lex_slot(current, incoming) {
+                if current.is_none() {
+                    total_lex_slots += 1;
+                }
+                lexical_scope[mod_idx].insert(name, next_slot);
+            }
+        }
+        if total_lex_slots > MAX_RESOLVED_SLOTS {
+            return Err(format!(
+                "canonical '{CANONICAL_KERNEL_PKG}' exceeded resolver lexical slot cap ({MAX_RESOLVED_SLOTS})"
+            ));
+        }
+    }
+
+    let mut lex_dirty = vec![true; n];
+    let mut lex_round_deltas: Vec<BTreeMap<&'a str, LexSlot<'a>>> =
+        (0..n).map(|_| BTreeMap::new()).collect();
+    let mut lex_converged = false;
+
+    for round in 0..=MAX_REEXPORT_HOPS {
+        for delta in &mut lex_round_deltas {
+            delta.clear();
+        }
+        for mod_idx in 0..n {
+            let m = mod_apis[mod_idx];
+            for (edge_i, edge) in m.local_uses.iter().enumerate() {
+                let Some(target_mod_idx) = local_use_targets[mod_idx][edge_i] else {
+                    match &edge.target {
+                        KernelUseTarget::Glob => {
+                            modules_with_external_glob[mod_idx] = true;
+                        }
+                        KernelUseTarget::Named { exported_as, .. } if round == 0 => {
+                            let name = exported_as.as_str();
+                            let current = lex_round_deltas[mod_idx]
+                                .get(name)
+                                .copied()
+                                .or_else(|| lexical_scope[mod_idx].get(name).copied());
+                            if let Some(next_slot) =
+                                merge_lex_slot(current, LexSlot::ExternalOpaque)
+                            {
+                                lex_round_deltas[mod_idx].insert(name, next_slot);
+                            }
+                        }
+                        KernelUseTarget::Named { .. } => {}
+                    }
+                    continue;
+                };
+                if round > 0 && !lex_dirty[target_mod_idx] {
+                    continue;
+                }
+                match &edge.target {
+                    KernelUseTarget::Named { orig, exported_as } => {
+                        edge_visits += 1;
+                        if edge_visits > MAX_RESOLUTION_EDGE_VISITS {
+                            return Err(format!(
+                                "canonical '{CANONICAL_KERNEL_PKG}' local import resolution exceeded work cap ({MAX_RESOLUTION_EDGE_VISITS} evaluations)"
+                            ));
+                        }
+                        let resolved_target = pub_exports[target_mod_idx]
+                            .get(orig.as_str())
+                            .copied()
+                            .and_then(ExportSlot::resolved_def)
+                            .or_else(|| {
+                                lexical_scope[target_mod_idx]
+                                    .get(orig.as_str())
+                                    .copied()
+                                    .and_then(LexSlot::resolved_def)
+                            });
+                        let Some(def_id) = resolved_target else {
+                            continue;
+                        };
+                        if def_id.kind == DefKind::Module {
+                            modules_with_module_alias[mod_idx] = true;
+                        }
+                        let name = exported_as.as_str();
+                        let current = lex_round_deltas[mod_idx]
+                            .get(name)
+                            .copied()
+                            .or_else(|| lexical_scope[mod_idx].get(name).copied());
+                        if let Some(next_slot) =
+                            merge_lex_slot(current, LexSlot::ExplicitUse(def_id))
+                        {
+                            lex_round_deltas[mod_idx].insert(name, next_slot);
+                        }
+                    }
                     KernelUseTarget::Glob => {
-                        if let Some(target_pub) = pub_exports.get(&target_mod) {
-                            for (name, slot) in target_pub {
-                                if let Some(def_id) = slot.resolved_def()
-                                    && !current_lex.is_some_and(|c| c.contains_key(name))
-                                {
-                                    lex_deltas.push((
-                                        mod_path.clone(),
-                                        name.clone(),
-                                        def_id.clone(),
-                                    ));
-                                }
+                        if round > 0 {
+                            continue;
+                        }
+                        for (&name, &slot) in &pub_exports[target_mod_idx] {
+                            edge_visits += 1;
+                            if edge_visits > MAX_RESOLUTION_EDGE_VISITS {
+                                return Err(format!(
+                                    "canonical '{CANONICAL_KERNEL_PKG}' local glob resolution exceeded work cap ({MAX_RESOLUTION_EDGE_VISITS} evaluations)"
+                                ));
+                            }
+                            if is_reserved_contract_name(name) {
+                                glob_shadowed_reserved[mod_idx].insert(name);
+                            }
+                            let incoming = match slot {
+                                ExportSlot::Ambiguous => LexSlot::Ambiguous,
+                                ExportSlot::AmbiguousGlob => LexSlot::AmbiguousGlob,
+                                ExportSlot::ExternalOpaque => LexSlot::ExternalOpaque,
+                                ExportSlot::ShadowedByPrivate => continue,
+                                other => match other.resolved_def() {
+                                    Some(def_id) => LexSlot::Glob(def_id),
+                                    None => continue,
+                                },
+                            };
+                            let current = lex_round_deltas[mod_idx]
+                                .get(name)
+                                .copied()
+                                .or_else(|| lexical_scope[mod_idx].get(name).copied());
+                            if let Some(next_slot) = merge_lex_slot(current, incoming) {
+                                lex_round_deltas[mod_idx].insert(name, next_slot);
                             }
                         }
                     }
                 }
             }
         }
-        if lex_deltas.is_empty() {
+
+        let mut next_dirty = vec![false; n];
+        let mut any_changed = false;
+        for mod_idx in 0..n {
+            for (name, next_slot) in std::mem::take(&mut lex_round_deltas[mod_idx]) {
+                let prev = lexical_scope[mod_idx].get(name).copied();
+                if prev != Some(next_slot) {
+                    if prev.is_none() {
+                        total_lex_slots += 1;
+                        if total_lex_slots > MAX_RESOLVED_SLOTS {
+                            return Err(format!(
+                                "canonical '{CANONICAL_KERNEL_PKG}' exceeded resolver lexical slot cap ({MAX_RESOLVED_SLOTS})"
+                            ));
+                        }
+                    }
+                    lexical_scope[mod_idx].insert(name, next_slot);
+                    next_dirty[mod_idx] = true;
+                    any_changed = true;
+                }
+            }
+        }
+        if !any_changed {
+            lex_converged = true;
             break;
         }
-        for (mod_path, name, def_id) in lex_deltas {
-            lexical_scope
-                .entry(mod_path)
-                .or_default()
-                .insert(name, def_id);
-        }
+        lex_dirty = next_dirty;
     }
 
-    // 3. Attach inherent `impl Target { ... }` methods STRICTLY to their exact resolved `DefId`.
-    let mut inherent_methods: BTreeMap<DefId, Vec<(Vec<String>, KernelFnSig)>> = BTreeMap::new();
-    for (mod_path, m) in &api.modules {
+    if !lex_converged {
+        return Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' local import graph did not converge within {MAX_REEXPORT_HOPS} hops (outside the supported verification subset)"
+        ));
+    }
+
+    // Conservatively refuse crates using local module imports or aliases (e.g. `use crate::m as a;`)
+    // anywhere in the crate, as module-alias re-exports fall outside the supported subset.
+    if let Some(alias_idx) = modules_with_module_alias
+        .iter()
+        .position(|&has_alias| has_alias)
+    {
+        let label = if mod_paths[alias_idx].is_empty() {
+            "crate root".to_string()
+        } else {
+            mod_paths[alias_idx].join("::")
+        };
+        return Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' module '{label}' imports or aliases a local module, outside the supported verification subset"
+        ));
+    }
+
+    // Phase C: Attach inherent `impl Target { ... }` methods STRICTLY to their exact resolved `DefId`.
+    let mut inherent_methods: BTreeMap<DefId<'a>, Vec<(usize, &'a KernelFnSig)>> = BTreeMap::new();
+    for (mod_idx, m) in mod_apis.iter().enumerate() {
         for imp in &m.inherent_impls {
             if imp.is_unsafe || imp.has_generics || imp.unsupported_attr.is_some() {
                 continue;
             }
-            if let Some(target_def) = resolve_type_path(
-                api,
+            if let Some(target_def) = resolve_type_path_indexed(
+                &mod_paths,
+                &path_to_idx,
                 &pub_exports,
                 &lexical_scope,
-                mod_path,
+                mod_idx,
                 &imp.target_path,
             ) {
                 let entry = inherent_methods.entry(target_def).or_default();
                 for method in &imp.methods {
-                    entry.push((mod_path.clone(), method.clone()));
+                    entry.push((mod_idx, method));
                 }
             }
         }
     }
 
-    ResolvedCrate {
-        api,
+    Ok(ResolvedCrate {
+        mod_paths,
+        mod_apis,
+        path_to_idx,
         pub_exports,
         lexical_scope,
         modules_with_external_glob,
+        modules_with_module_alias,
+        glob_shadowed_reserved,
         inherent_methods,
-    }
+    })
 }
 
-fn resolve_use_module_path(
-    api: &KernelCrateApi,
+fn resolve_use_module_idx(
+    path_to_idx: &BTreeMap<&[String], usize>,
     current_mod: &[String],
     edge: &KernelUseEdge,
-) -> Option<Vec<String>> {
+) -> Option<usize> {
     if edge.leading_colon || edge.leading_crate {
-        let candidate = edge.path_segments.clone();
-        return api.modules.contains_key(&candidate).then_some(candidate);
+        return path_to_idx.get(edge.path_segments.as_slice()).copied();
     }
     if edge.super_count > 0 {
         if edge.super_count > current_mod.len() {
@@ -614,105 +1043,114 @@ fn resolve_use_module_path(
         }
         let mut candidate = current_mod[..current_mod.len() - edge.super_count].to_vec();
         candidate.extend(edge.path_segments.iter().cloned());
-        return api.modules.contains_key(&candidate).then_some(candidate);
+        return path_to_idx.get(candidate.as_slice()).copied();
     }
     if edge.leading_self {
         let mut candidate = current_mod.to_vec();
         candidate.extend(edge.path_segments.iter().cloned());
-        return api.modules.contains_key(&candidate).then_some(candidate);
+        return path_to_idx.get(candidate.as_slice()).copied();
     }
     let mut rel = current_mod.to_vec();
     rel.extend(edge.path_segments.iter().cloned());
-    if api.modules.contains_key(&rel) {
-        return Some(rel);
+    if let Some(&idx) = path_to_idx.get(rel.as_slice()) {
+        return Some(idx);
     }
-    let root_rel = edge.path_segments.clone();
-    api.modules.contains_key(&root_rel).then_some(root_rel)
+    path_to_idx.get(edge.path_segments.as_slice()).copied()
 }
 
-fn resolve_type_path(
-    api: &KernelCrateApi,
-    pub_exports: &BTreeMap<Vec<String>, BTreeMap<String, ExportSlot>>,
-    lexical_scope: &BTreeMap<Vec<String>, BTreeMap<String, DefId>>,
-    current_mod: &[String],
+fn is_same_or_ancestor(ancestor: &[String], descendant: &[String]) -> bool {
+    ancestor.len() <= descendant.len() && descendant[..ancestor.len()] == *ancestor
+}
+
+fn resolve_type_path_indexed<'a>(
+    mod_paths: &[&'a [String]],
+    path_to_idx: &BTreeMap<&'a [String], usize>,
+    pub_exports: &[BTreeMap<&'a str, ExportSlot<'a>>],
+    lexical_scope: &[BTreeMap<&'a str, LexSlot<'a>>],
+    current_mod_idx: usize,
     path: &KernelPath,
-) -> Option<DefId> {
+) -> Option<DefId<'a>> {
     if path.segments.is_empty() {
         return None;
     }
     if !path.leading_colon && path.segments.len() == 1 {
-        let ident = &path.segments[0];
-        return lexical_scope
-            .get(current_mod)
-            .and_then(|s| s.get(ident))
-            .cloned();
+        let ident = path.segments[0].as_str();
+        return lexical_scope[current_mod_idx]
+            .get(ident)
+            .copied()
+            .and_then(LexSlot::resolved_def);
     }
+    let current_mod = mod_paths[current_mod_idx];
     let (item_name, mod_segs) = path.segments.split_last()?;
-    let mut idx = 0usize;
-    let mut base: Vec<String> = if path.leading_colon {
-        Vec::new()
+    let target_mod_idx = if path.leading_colon {
+        *path_to_idx.get(mod_segs)?
     } else if mod_segs.first().map(String::as_str) == Some("crate") {
-        idx = 1;
-        Vec::new()
+        *path_to_idx.get(&mod_segs[1..])?
     } else if mod_segs.first().map(String::as_str) == Some("self") {
-        idx = 1;
-        current_mod.to_vec()
+        let mut candidate = current_mod.to_vec();
+        candidate.extend(mod_segs[1..].iter().cloned());
+        *path_to_idx.get(candidate.as_slice())?
     } else if mod_segs.first().map(String::as_str) == Some("super") {
         let mut supers = 0usize;
-        while mod_segs.get(idx).map(String::as_str) == Some("super") {
+        while mod_segs.get(supers).map(String::as_str) == Some("super") {
             supers += 1;
-            idx += 1;
         }
         if supers > current_mod.len() {
             return None;
         }
-        current_mod[..current_mod.len() - supers].to_vec()
+        let mut candidate = current_mod[..current_mod.len() - supers].to_vec();
+        candidate.extend(mod_segs[supers..].iter().cloned());
+        *path_to_idx.get(candidate.as_slice())?
     } else {
-        let mut candidate = current_mod.to_vec();
-        candidate.extend(mod_segs.iter().cloned());
-        if api.modules.contains_key(&candidate) {
-            return pub_exports
-                .get(&candidate)
-                .and_then(|e| e.get(item_name))
-                .and_then(ExportSlot::resolved_def)
-                .or_else(|| lexical_scope.get(&candidate).and_then(|s| s.get(item_name)))
-                .cloned();
+        let mut rel = current_mod.to_vec();
+        rel.extend(mod_segs.iter().cloned());
+        if let Some(&idx) = path_to_idx.get(rel.as_slice()) {
+            idx
+        } else {
+            *path_to_idx.get(mod_segs)?
         }
-        Vec::new()
     };
-    base.extend(mod_segs[idx..].iter().cloned());
-    if !api.modules.contains_key(&base) {
-        return None;
+
+    if let Some(slot) = pub_exports[target_mod_idx].get(item_name.as_str()).copied() {
+        return slot.resolved_def();
     }
-    pub_exports
-        .get(&base)
-        .and_then(|e| e.get(item_name))
-        .and_then(ExportSlot::resolved_def)
-        .or_else(|| lexical_scope.get(&base).and_then(|s| s.get(item_name)))
-        .cloned()
+    if is_same_or_ancestor(mod_paths[target_mod_idx], current_mod) {
+        return lexical_scope[target_mod_idx]
+            .get(item_name.as_str())
+            .copied()
+            .and_then(LexSlot::resolved_def);
+    }
+    None
 }
 
 fn check_module_unshadowed(
     resolved: &ResolvedCrate<'_>,
-    mod_path: &[String],
+    mod_idx: usize,
     item_label: &str,
     block_id: &str,
 ) -> std::result::Result<(), String> {
-    if let Some(m) = resolved.api.modules.get(mod_path)
-        && !m.shadowed_reserved_names.is_empty()
+    let m = resolved.mod_apis[mod_idx];
+    if !m.shadowed_reserved_names.is_empty() || !resolved.glob_shadowed_reserved[mod_idx].is_empty()
     {
-        let names: Vec<&str> = m
+        let mut names: BTreeSet<&str> = m
             .shadowed_reserved_names
             .iter()
             .map(String::as_str)
             .collect();
+        names.extend(resolved.glob_shadowed_reserved[mod_idx].iter().copied());
+        let names_vec: Vec<&str> = names.into_iter().collect();
         return Err(format!(
-            "canonical '{CANONICAL_KERNEL_PKG}' module defining `{item_label}` shadows reserved primitive/prelude name(s) {names:?}, outside the supported verification subset for '{block_id}'"
+            "canonical '{CANONICAL_KERNEL_PKG}' module defining `{item_label}` shadows reserved primitive/prelude name(s) {names_vec:?}, outside the supported verification subset for '{block_id}'"
         ));
     }
-    if resolved.modules_with_external_glob.contains(mod_path) {
+    if resolved.modules_with_external_glob[mod_idx] {
         return Err(format!(
             "canonical '{CANONICAL_KERNEL_PKG}' module defining `{item_label}` contains a non-local wildcard `use ...::*` import that may shadow prelude/primitive types, outside the supported subset for '{block_id}'"
+        ));
+    }
+    if resolved.modules_with_module_alias[mod_idx] {
+        return Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' module defining `{item_label}` imports or aliases a local module, outside the supported verification subset for '{block_id}'"
         ));
     }
     Ok(())
@@ -720,23 +1158,40 @@ fn check_module_unshadowed(
 
 fn check_no_blanket_trait_impl(
     resolved: &ResolvedCrate<'_>,
-    trait_def_id: &DefId,
+    trait_def_id: DefId<'_>,
     trait_name: &str,
     block_id: &str,
 ) -> std::result::Result<(), String> {
-    for (mod_path, m) in &resolved.api.modules {
+    for (mod_idx, m) in resolved.mod_apis.iter().enumerate() {
         for blanket_path in &m.blanket_trait_impls {
-            let resolved_trait = resolve_type_path(
-                resolved.api,
+            if resolved.modules_with_module_alias[mod_idx] {
+                return Err(format!(
+                    "canonical '{CANONICAL_KERNEL_PKG}' declares a blanket trait impl in a module with local module aliases/imports, outside the supported verification subset for '{block_id}'"
+                ));
+            }
+            let resolved_trait = resolve_type_path_indexed(
+                &resolved.mod_paths,
+                &resolved.path_to_idx,
                 &resolved.pub_exports,
                 &resolved.lexical_scope,
-                mod_path,
+                mod_idx,
                 blanket_path,
             );
-            if resolved_trait.as_ref() == Some(trait_def_id) {
-                return Err(format!(
-                    "canonical '{CANONICAL_KERNEL_PKG}' declares a blanket `impl<T> {trait_name} for T` which conflicts with generated adapters (E0119) for '{block_id}'"
-                ));
+            match resolved_trait {
+                Some(def_id) if def_id == trait_def_id => {
+                    return Err(format!(
+                        "canonical '{CANONICAL_KERNEL_PKG}' declares a blanket `impl<...> {trait_name} for T` which is outside the supported verification subset for '{block_id}' (may conflict with generated adapters)"
+                    ));
+                }
+                Some(_) => {
+                    // Unambiguously resolved to a different crate-local trait.
+                }
+                None => {
+                    let display = blanket_path.segments.join("::");
+                    return Err(format!(
+                        "canonical '{CANONICAL_KERNEL_PKG}' declares a blanket impl for unresolved or ambiguous trait path `{display}` which is outside the supported verification subset for '{block_id}'"
+                    ));
+                }
             }
         }
     }
@@ -744,20 +1199,26 @@ fn check_no_blanket_trait_impl(
 }
 
 fn resolve_root_export<'a>(
-    root_exports: &'a BTreeMap<String, ExportSlot>,
+    root_exports: &BTreeMap<&'a str, ExportSlot<'a>>,
     name: &str,
     missing_help: &str,
-) -> std::result::Result<&'a DefId, String> {
-    let Some(slot) = root_exports.get(name) else {
+) -> std::result::Result<DefId<'a>, String> {
+    let Some(&slot) = root_exports.get(name) else {
         return Err(missing_help.to_string());
     };
     match slot {
         ExportSlot::Direct(d) | ExportSlot::ExplicitUse(d) | ExportSlot::Glob(d) => Ok(d),
-        ExportSlot::Ambiguous(msg) => Err(format!(
-            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is ambiguous: {msg}"
+        ExportSlot::ExternalOpaque => Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` refers to an external, conditional, or unresolvable item outside the supported verification subset"
         )),
-        ExportSlot::ShadowedByPrivate(msg) => Err(format!(
-            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is shadowed: {msg}"
+        ExportSlot::AmbiguousGlob => Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is ambiguous across competing `pub use ...::*` glob re-exports (E0659)"
+        )),
+        ExportSlot::Ambiguous => Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is ambiguous across duplicate public definitions or re-exports"
+        )),
+        ExportSlot::ShadowedByPrivate => Err(format!(
+            "canonical '{CANONICAL_KERNEL_PKG}' export `{name}` is shadowed by a private item or import in the same module (E0603/E0252)"
         )),
     }
 }
@@ -893,9 +1354,9 @@ fn validate_required_sync_trait_method_base(
     Ok(())
 }
 
-fn verify_id_factory(
-    resolved: &ResolvedCrate<'_>,
-    root_exports: &BTreeMap<String, ExportSlot>,
+fn verify_id_factory<'a>(
+    resolved: &ResolvedCrate<'a>,
+    root_exports: &BTreeMap<&'a str, ExportSlot<'a>>,
     block_id: &str,
 ) -> std::result::Result<(), String> {
     let missing_help = format!(
@@ -907,15 +1368,10 @@ fn verify_id_factory(
             "canonical '{CANONICAL_KERNEL_PKG}' exports `IdFactory` as a non-trait item; '{block_id}' requires `pub trait IdFactory: Send + Sync {{ fn new_id(&self) -> [u8; 16]; }}`"
         ));
     }
-    check_module_unshadowed(resolved, &def_id.mod_path, "IdFactory", block_id)?;
+    check_module_unshadowed(resolved, def_id.mod_idx, "IdFactory", block_id)?;
     check_no_blanket_trait_impl(resolved, def_id, "IdFactory", block_id)?;
 
-    let Some(tr) = resolved
-        .api
-        .modules
-        .get(&def_id.mod_path)
-        .and_then(|m| m.traits.get(&def_id.name))
-    else {
+    let Some(tr) = resolved.mod_apis[def_id.mod_idx].traits.get(def_id.name) else {
         return Err("internal error resolving IdFactory trait definition".to_string());
     };
     validate_trait_header("IdFactory", tr, block_id)?;
@@ -949,9 +1405,9 @@ fn verify_id_factory(
     Ok(())
 }
 
-fn verify_clock(
-    resolved: &ResolvedCrate<'_>,
-    root_exports: &BTreeMap<String, ExportSlot>,
+fn verify_clock<'a>(
+    resolved: &ResolvedCrate<'a>,
+    root_exports: &BTreeMap<&'a str, ExportSlot<'a>>,
     block_id: &str,
 ) -> std::result::Result<(), String> {
     let missing_ts = format!(
@@ -963,14 +1419,9 @@ fn verify_clock(
             "canonical '{CANONICAL_KERNEL_PKG}' exports `Timestamp` as a non-struct item; '{block_id}' requires `pub struct Timestamp`"
         ));
     }
-    check_module_unshadowed(resolved, &ts_id.mod_path, "Timestamp", block_id)?;
+    check_module_unshadowed(resolved, ts_id.mod_idx, "Timestamp", block_id)?;
 
-    let Some(ts_struct) = resolved
-        .api
-        .modules
-        .get(&ts_id.mod_path)
-        .and_then(|m| m.structs.get(&ts_id.name))
-    else {
+    let Some(ts_struct) = resolved.mod_apis[ts_id.mod_idx].structs.get(ts_id.name) else {
         return Err("internal error resolving Timestamp struct definition".to_string());
     };
     if !ts_struct.public || ts_struct.has_generics {
@@ -993,14 +1444,12 @@ fn verify_clock(
             "canonical '{CANONICAL_KERNEL_PKG}' exports `Clock` as a non-trait item; '{block_id}' requires `pub trait Clock`"
         ));
     }
-    check_module_unshadowed(resolved, &clock_id.mod_path, "Clock", block_id)?;
+    check_module_unshadowed(resolved, clock_id.mod_idx, "Clock", block_id)?;
     check_no_blanket_trait_impl(resolved, clock_id, "Clock", block_id)?;
 
-    let Some(clock_tr) = resolved
-        .api
-        .modules
-        .get(&clock_id.mod_path)
-        .and_then(|m| m.traits.get(&clock_id.name))
+    let Some(clock_tr) = resolved.mod_apis[clock_id.mod_idx]
+        .traits
+        .get(clock_id.name)
     else {
         return Err("internal error resolving Clock trait definition".to_string());
     };
@@ -1019,15 +1468,14 @@ fn verify_clock(
             )?;
             let ret_matches = match &f.return_type {
                 KernelType::NamedPath(path) => {
-                    resolve_type_path(
-                        resolved.api,
+                    resolve_type_path_indexed(
+                        &resolved.mod_paths,
+                        &resolved.path_to_idx,
                         &resolved.pub_exports,
                         &resolved.lexical_scope,
-                        &clock_id.mod_path,
+                        clock_id.mod_idx,
                         path,
-                    )
-                    .as_ref()
-                        == Some(ts_id)
+                    ) == Some(ts_id)
                 }
                 _ => false,
             };
@@ -1050,13 +1498,13 @@ fn verify_clock(
     // Verify inherent methods attached STRICTLY to `ts_id` inside unshadowed modules.
     let methods = resolved
         .inherent_methods
-        .get(ts_id)
+        .get(&ts_id)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
     let mut has_from = false;
     let mut has_as = false;
-    for (impl_mod, m) in methods {
+    for &(impl_mod_idx, m) in methods {
         if !m.public
             || m.is_async
             || m.is_unsafe
@@ -1074,20 +1522,24 @@ fn verify_clock(
             && match &m.return_type {
                 KernelType::SelfType => true,
                 KernelType::NamedPath(path) => {
-                    resolve_type_path(
-                        resolved.api,
+                    resolve_type_path_indexed(
+                        &resolved.mod_paths,
+                        &resolved.path_to_idx,
                         &resolved.pub_exports,
                         &resolved.lexical_scope,
-                        impl_mod,
+                        impl_mod_idx,
                         path,
-                    )
-                    .as_ref()
-                        == Some(ts_id)
+                    ) == Some(ts_id)
                 }
                 _ => false,
             }
         {
-            check_module_unshadowed(resolved, impl_mod, "Timestamp::from_unix_millis", block_id)?;
+            check_module_unshadowed(
+                resolved,
+                impl_mod_idx,
+                "Timestamp::from_unix_millis",
+                block_id,
+            )?;
             has_from = true;
         }
         if m.name == "as_unix_millis"
@@ -1098,7 +1550,12 @@ fn verify_clock(
             && m.param_types.is_empty()
             && m.return_type == KernelType::I64
         {
-            check_module_unshadowed(resolved, impl_mod, "Timestamp::as_unix_millis", block_id)?;
+            check_module_unshadowed(
+                resolved,
+                impl_mod_idx,
+                "Timestamp::as_unix_millis",
+                block_id,
+            )?;
             has_as = true;
         }
     }
@@ -1134,6 +1591,92 @@ mod tests {
         assert_eq!(
             relative_path_to_canonical_kernel("."),
             "contracts/crates/shared/kernel/domain"
+        );
+    }
+
+    #[test]
+    fn coalesced_resolver_bounds_overlapping_glob_fan_in_and_caps_work() {
+        let mut api = KernelCrateApi::default();
+        let mut root = KernelModuleApi::default();
+        let mut src = KernelModuleApi::default();
+        src.traits.insert(
+            "IdFactory".into(),
+            KernelTraitApi {
+                public: true,
+                is_unsafe: false,
+                is_auto: false,
+                has_generics: false,
+                supertraits: vec!["Send".into(), "Sync".into()],
+                has_unsupported_supertrait: None,
+                items: vec![KernelTraitItem::Fn(KernelFnSig {
+                    name: "new_id".into(),
+                    public: true,
+                    is_async: false,
+                    is_unsafe: false,
+                    is_const: false,
+                    has_abi: false,
+                    is_variadic: false,
+                    has_generics: false,
+                    has_type_or_const_generics: false,
+                    has_where_self_sized: false,
+                    mentions_self_type: false,
+                    receiver: KernelReceiver::RefSelf,
+                    param_types: Vec::new(),
+                    return_type: KernelType::ByteArray16,
+                    has_body: false,
+                    unsupported_attr: None,
+                })],
+                unsupported_attr: None,
+            },
+        );
+        for i in 0..250 {
+            src.other_items.insert(format!("Item{i}"), "struct".into());
+        }
+        api.modules.insert(vec!["src_core".into()], src);
+
+        // 12 intermediate modules all re-exporting the exact same 251 items via glob,
+        // then all 12 glob-imported into root (coalescing duplicates in-place).
+        for k in 0..12 {
+            let name = format!("re{k}");
+            let mut m = KernelModuleApi::default();
+            m.pub_uses.push(KernelUseEdge {
+                leading_colon: false,
+                leading_crate: true,
+                super_count: 0,
+                leading_self: false,
+                path_segments: vec!["src_core".into()],
+                target: KernelUseTarget::Glob,
+            });
+            api.modules.insert(vec![name.clone()], m);
+            root.pub_uses.push(KernelUseEdge {
+                leading_colon: false,
+                leading_crate: true,
+                super_count: 0,
+                leading_self: false,
+                path_segments: vec![name],
+                target: KernelUseTarget::Glob,
+            });
+        }
+        api.modules.insert(Vec::new(), root);
+
+        assert!(
+            verify_kernel_api(&api, RequiredKernelPort::IdFactory, "rust-identity").is_ok(),
+            "coalesced 12-way overlapping glob fan-in within slot cap must succeed cleanly"
+        );
+
+        // Exceeding MAX_RESOLVED_SLOTS must fail closed cleanly rather than growing unboundedly.
+        let mut huge = KernelCrateApi::default();
+        let mut huge_root = KernelModuleApi::default();
+        for i in 0..=MAX_RESOLVED_SLOTS {
+            huge_root
+                .other_items
+                .insert(format!("S{i}"), "struct".into());
+        }
+        huge.modules.insert(Vec::new(), huge_root);
+        assert!(
+            verify_kernel_api(&huge, RequiredKernelPort::IdFactory, "rust-identity")
+                .unwrap_err()
+                .contains("public slot cap")
         );
     }
 }

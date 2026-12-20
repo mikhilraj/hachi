@@ -153,6 +153,13 @@ where
 
         discovered_modules = discovered_modules.saturating_add(summary.new_modules_discovered);
         for (mod_path, mod_api) in summary.modules {
+            if modules.contains_key(&mod_path) {
+                return Ok(Err(format!(
+                    "{}: duplicate module path '{}'",
+                    pending.file_path,
+                    mod_path.join("::")
+                )));
+            }
             modules.insert(mod_path, mod_api);
         }
 
@@ -161,6 +168,7 @@ where
             let per_file_limit = MAX_KERNEL_FILE_BYTES.min(remaining_budget);
             match load_child_module_file(
                 &mut read_bounded,
+                &visited_files,
                 &ext.current_child_dir,
                 &ext.child_name,
                 ext.explicit_path.as_deref(),
@@ -173,14 +181,18 @@ where
                             "kernel crate source exceeds cumulative inspection limit of {MAX_KERNEL_TOTAL_BYTES} bytes"
                         )));
                     }
-                    if visited_files.insert(loaded.file_path.clone()) {
-                        queue.push_back(PendingFile {
-                            mod_path: ext.child_mod_path,
-                            file_path: loaded.file_path,
-                            child_dir: loaded.next_child_dir,
-                            src: loaded.src,
-                        });
+                    if !visited_files.insert(loaded.file_path.clone()) {
+                        return Ok(Err(format!(
+                            "{}: duplicate module source file '{}' referenced by multiple modules (outside the supported verification subset)",
+                            ext.origin_file, loaded.file_path
+                        )));
                     }
+                    queue.push_back(PendingFile {
+                        mod_path: ext.child_mod_path,
+                        file_path: loaded.file_path,
+                        child_dir: loaded.next_child_dir,
+                        src: loaded.src,
+                    });
                 }
                 Ok(None) => {}
                 Err(err) => return Ok(Err(format!("{}: {err}", ext.origin_file))),
@@ -247,14 +259,24 @@ fn parse_and_normalize_file(
             match item {
                 Item::Mod(m) => {
                     let child_name = m.ident.unraw().to_string();
+                    let is_pub = is_unrestricted_pub(&m.vis);
                     if is_reserved_contract_name(&child_name) {
                         mod_api.shadowed_reserved_names.insert(child_name.clone());
                     }
-                    if !is_unrestricted_pub(&m.vis) {
+                    if !is_pub {
                         mod_api.private_names.insert(child_name.clone());
                     }
                     if find_unsupported_attr(&m.attrs, false, true).is_some() {
                         continue;
+                    }
+                    if mod_api
+                        .submodules
+                        .insert(child_name.clone(), is_pub)
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "{file_path}: duplicate module declaration '{child_name}'"
+                        ));
                     }
                     let explicit_path = extract_literal_path_attr(&m.attrs)
                         .map_err(|err| format!("{file_path}: {err}"))?;
@@ -939,7 +961,18 @@ fn flatten_use_tree(
         }
         UseTree::Name(n) => {
             let name = n.ident.unraw().to_string();
-            if name != "self" {
+            if name == "self" {
+                if let Some((last, parent)) = prefix.split_last() {
+                    out.push(build_use_edge(
+                        leading_colon,
+                        parent,
+                        KernelUseTarget::Named {
+                            orig: last.clone(),
+                            exported_as: last.clone(),
+                        },
+                    ));
+                }
+            } else {
                 out.push(build_use_edge(
                     leading_colon,
                     prefix,
@@ -1023,6 +1056,7 @@ struct LoadedChildModule {
 
 fn load_child_module_file<F>(
     read_bounded: &mut F,
+    visited_files: &BTreeSet<String>,
     current_child_dir: &str,
     child_name: &str,
     explicit_path: Option<&str>,
@@ -1053,6 +1087,13 @@ where
     }
 
     for (candidate, next_dir) in candidates {
+        // Refuse duplicate module file references (e.g. two `#[path = "time.rs"]` modules)
+        // BEFORE reading the same source file twice!
+        if visited_files.contains(&candidate) {
+            return Ok(Err(format!(
+                "duplicate module source file '{candidate}' referenced by multiple modules (outside the supported verification subset)"
+            )));
+        }
         match read_bounded(&candidate, max_bytes)? {
             BoundedSourceRead::Missing => continue,
             BoundedSourceRead::TooLarge(len) => {
@@ -1087,7 +1128,9 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
-    let mut angle_depth = 0usize;
+    let mut delim_kinds = [0u8; MAX_DELIMITER_DEPTH];
+    let mut angle_at_depth = [0usize; MAX_DELIMITER_DEPTH + 1];
+    let mut total_angle_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -1152,35 +1195,43 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
 
         match b {
             b'(' | b'[' | b'{' => {
-                if b == b'{' {
-                    angle_depth = 0;
-                }
-                depth += 1;
-                if depth > MAX_DELIMITER_DEPTH {
+                if depth >= MAX_DELIMITER_DEPTH {
                     return Err(format!(
                         "Rust source exceeds maximum delimiter nesting depth ({MAX_DELIMITER_DEPTH})"
                     ));
                 }
+                delim_kinds[depth] = b;
+                depth += 1;
+                angle_at_depth[depth] = 0;
             }
             b')' | b']' | b'}' => {
-                if b == b'}' {
-                    angle_depth = 0;
+                if depth > 0 {
+                    total_angle_depth = total_angle_depth.saturating_sub(angle_at_depth[depth]);
+                    angle_at_depth[depth] = 0;
+                    depth -= 1;
                 }
-                depth = depth.saturating_sub(1);
             }
             b';' => {
-                angle_depth = 0;
+                // Only statement terminators at top level or directly inside `{ ... }` reset the
+                // current frame's angle counter; `;` inside `[u8; 1]` or `(...)` MUST preserve
+                // outer generic angle nesting!
+                if depth == 0 || delim_kinds[depth - 1] == b'{' {
+                    total_angle_depth = total_angle_depth.saturating_sub(angle_at_depth[depth]);
+                    angle_at_depth[depth] = 0;
+                }
             }
             b'<' => {
-                angle_depth += 1;
-                if angle_depth > MAX_ANGLE_DEPTH {
+                angle_at_depth[depth] += 1;
+                total_angle_depth += 1;
+                if total_angle_depth > MAX_ANGLE_DEPTH {
                     return Err(format!(
                         "Rust source exceeds maximum generic angle nesting depth ({MAX_ANGLE_DEPTH})"
                     ));
                 }
             }
-            b'>' => {
-                angle_depth = angle_depth.saturating_sub(1);
+            b'>' if angle_at_depth[depth] > 0 => {
+                angle_at_depth[depth] -= 1;
+                total_angle_depth = total_angle_depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -1345,7 +1396,8 @@ mod tests {
                     "5th 500 KiB child must be rejected by pre-read budget check before retaining bytes"
                 );
 
-                // Deep generic angle nesting (> MAX_ANGLE_DEPTH) rejected BEFORE syn::parse_file.
+                // Deep generic angle nesting (> MAX_ANGLE_DEPTH) rejected BEFORE syn::parse_file,
+                // INCLUDING when `[u8; 1]` contains `;` inside nested brackets!
                 let deep_angles = format!(
                     "type T = {}u8{};",
                     "Option<".repeat(MAX_ANGLE_DEPTH + 1),
@@ -1355,6 +1407,47 @@ mod tests {
                     check_source_bounds(&deep_angles)
                         .unwrap_err()
                         .contains("generic angle nesting depth")
+                );
+                let deep_result_arrays = format!(
+                    "type T = {}u8{};",
+                    "Result<[u8; 1], ".repeat(MAX_ANGLE_DEPTH + 1),
+                    ">".repeat(MAX_ANGLE_DEPTH + 1)
+                );
+                assert!(
+                    check_source_bounds(&deep_result_arrays)
+                        .unwrap_err()
+                        .contains("generic angle nesting depth")
+                );
+
+                // Duplicate `#[path = "time.rs"]` modules rejected BEFORE reading the file twice!
+                let mut dup_reads = 0usize;
+                let dup_res = extract_canonical_kernel_api(
+                    |p, _| {
+                        dup_reads += 1;
+                        Ok(match p {
+                            "contracts/crates/shared/kernel/domain/src/lib.rs" => {
+                                BoundedSourceRead::Ok(
+                                    "#[path = \"time.rs\"] mod primary;\n#[path = \"time.rs\"] mod alternate;\n"
+                                        .to_string(),
+                                )
+                            }
+                            "contracts/crates/shared/kernel/domain/src/time.rs" => {
+                                BoundedSourceRead::Ok("pub struct Timestamp(i64);".to_string())
+                            }
+                            _ => BoundedSourceRead::Missing,
+                        })
+                    },
+                    "contracts/crates/shared/kernel/domain/src/lib.rs",
+                )
+                .unwrap();
+                assert!(
+                    dup_res
+                        .unwrap_err()
+                        .contains("duplicate module source file")
+                );
+                assert_eq!(
+                    dup_reads, 2,
+                    "duplicate #[path] must fail BEFORE reading time.rs a second time"
                 );
 
                 // 2. Successful full `syn` parsing (including exact MAX_DELIMITER_DEPTH nested
