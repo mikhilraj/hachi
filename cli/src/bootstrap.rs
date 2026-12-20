@@ -2,7 +2,7 @@
 use hachi::error::{HachiError, Result};
 use hachi::{cache, commands, mcp};
 use shared_cli_presentation::{Cli, Command, ContractsAction, print_line};
-use shared_serialization_infrastructure::serde_json;
+use shared_serialization_infrastructure::{serde, serde_json};
 
 pub fn dispatch(cli: Cli) -> Result<i32> {
     let offline = cache::is_offline(cli.offline);

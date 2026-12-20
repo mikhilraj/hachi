@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use serde::Serialize;
+use shared_serialization_infrastructure::serde::Serialize;
 
 use crate::python::{PythonRunner, discover_python_cancellable};
 use gates_application::dispatch::{self, Interpreter, Invocation, Runtime};
@@ -102,6 +102,7 @@ fn isolate_gate_env(cmd: &mut Command) {
 
 /// Structured result of executing a mechanical stack gate.
 #[derive(Debug, Clone, Serialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 pub struct GateOutput {
     pub gate: String,
     pub passed: bool,
@@ -363,7 +364,7 @@ impl Runtime for PinnedScripts<'_> {
     }
 }
 
-/// Execute the pinned `scripts/check_config.py` against the resolved stack.
+/// Run configuration checks with the engine selected by the resolved stack.
 pub fn run_check_config(
     resolved: &ResolvedStack,
     todo: bool,
@@ -381,7 +382,7 @@ pub fn run_check_config(
     Ok(GateOutput::from_outcome(resolved, outcome))
 }
 
-/// Execute a pinned repository script with `HACHI_STACK_ROOT` set.
+/// Resolve a repository gate by its established name and run the pinned engine.
 pub fn run_repo_script(
     resolved: &ResolvedStack,
     gate_name: &str,
@@ -419,15 +420,10 @@ pub fn run_named_gate_with(
     Ok(GateOutput::from_outcome(resolved, outcome))
 }
 
-/// Refuse a shell gate unless git identifies the project root as its work tree's top level, and
-/// return that top level as git printed it.
-///
-/// The `repo-scripts/*.sh` gates change to `git rev-parse --show-toplevel` and inspect every
-/// tracked file there. A project configured in a subdirectory of a larger repository would thus be
-/// checked (or, for `rename`, rewritten) together with its sibling projects, and a project outside
-/// any work tree has no tracked files to check at all, so the gate runs only when
-/// `git rev-parse --show-toplevel` succeeds and names the project root itself. The gate's own
-/// discovery is then kept below the directory holding it (see [`confine_git_discovery`]).
+/// Require the selected repository to own the Git index. A nested project
+/// would otherwise include sibling projects in the listing. Native gates use
+/// the supervised listing. Historical scripts perform their own Git discovery,
+/// confined to this worktree (see [`confine_git_discovery`]).
 fn ensure_work_tree_is_the_project(resolved: &ResolvedStack, gate_name: &str) -> Result<PathBuf> {
     let mut cmd = Command::new("git");
     cmd.args(["rev-parse", "--show-toplevel"])

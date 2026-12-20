@@ -6,7 +6,7 @@ use mcp_presentation::{
     protocol::TOOL_VALIDATION_IS_ERROR_VERSION,
     tools::{allowed_keys_for_tool, graph_fields},
 };
-use serde::Serialize;
+use shared_serialization_infrastructure::serde::Serialize;
 use shared_serialization_infrastructure::serde_json;
 use std::sync::atomic::Ordering;
 
@@ -239,6 +239,7 @@ fn empty_tool_args() -> &'static Map<String, Value> {
 mod tests {
     use super::*;
     #[derive(Serialize)]
+    #[serde(crate = "shared_serialization_infrastructure::serde")]
     struct Text {
         text: String,
     }

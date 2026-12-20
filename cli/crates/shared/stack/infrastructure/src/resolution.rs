@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use shared_kernel_domain::error::Result;
 use shared_platform_infrastructure::dir::Dir;
+use shared_serialization_infrastructure::serde::{Deserialize, Serialize};
 use shared_stack_application::resolution::{self, CacheAccess, Resolution, Sources};
 use shared_stack_domain::pin::{MANIFEST_FILE_NAME, PinSpec};
 
@@ -15,6 +15,7 @@ use crate::pin::{self, HachiPin, stack_version_in_dir};
 
 /// How a consumer repository resolves its stack tree.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 #[serde(rename_all = "kebab-case")]
 pub enum ResolutionMode {
     LocalOverride,

@@ -13,8 +13,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use shared_digest_infrastructure::{Digest, Sha256};
+use shared_serialization_infrastructure::serde::{Deserialize, Serialize};
 
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{self, Dir, EntryKind};
@@ -59,6 +59,7 @@ const MAX_OPEN_ATTEMPTS: usize = 3;
 
 /// Metadata persisted beside each cached stack tree at `<cache>/.meta/<entry_key>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 pub struct CacheMeta {
     pub repo: String,
     pub version: String,

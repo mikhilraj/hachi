@@ -1,8 +1,8 @@
 //! Tracked inputs and mutations of a disposable Git worktree.
 //! Fixtures are inert data. No command, path to an executable or environment
 //! variable is accepted from a case.
-use serde::Deserialize;
 use shared_platform_infrastructure::{proc::clear_git_repo_env, publication::temp_name};
+use shared_serialization_infrastructure::serde::Deserialize;
 use shared_serialization_infrastructure::{serde_json, toml};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +18,7 @@ pub fn stack() -> &'static Path {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 #[serde(default, deny_unknown_fields)]
 pub struct Case {
     pub id: usize,

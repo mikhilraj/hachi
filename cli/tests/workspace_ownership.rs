@@ -2,8 +2,8 @@
 //! Cargo expands workspace inheritance and reports the real package name even
 //! for renamed, optional and target-specific declarations. Inspect every row,
 //! including build and dev dependencies, without resolving a host feature set.
-use serde::Deserialize;
 use shared_architecture_domain::layers::Layer;
+use shared_serialization_infrastructure::serde::Deserialize;
 use shared_serialization_infrastructure::serde_json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,6 +12,7 @@ use std::{
 };
 
 #[derive(Deserialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 struct Workspace {
     workspace_root: PathBuf,
     workspace_members: BTreeSet<String>,
@@ -19,6 +20,7 @@ struct Workspace {
 }
 
 #[derive(Deserialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 struct Package {
     id: String,
     name: String,
@@ -27,6 +29,7 @@ struct Package {
 }
 
 #[derive(Deserialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 struct Dependency {
     name: String,
     rename: Option<String>,
@@ -40,7 +43,8 @@ struct Dependency {
 
 #[derive(Debug, PartialEq)]
 enum Role {
-    Composition,
+    Cli,
+    Devtools,
     Crate {
         owner: String,
         shared: bool,
@@ -54,8 +58,8 @@ fn role(name: &str, manifest: &Path) -> Option<Role> {
         .map(|part| part.to_str())
         .collect::<Option<Vec<_>>>()?;
     let (owner, shared, layer) = match parts.as_slice() {
-        ["Cargo.toml"] if name == "hachi" => return Some(Role::Composition),
-        ["xtask", "Cargo.toml"] if name == "hachi-devtools" => return Some(Role::Composition),
+        ["Cargo.toml"] if name == "hachi" => return Some(Role::Cli),
+        ["xtask", "Cargo.toml"] if name == "hachi-devtools" => return Some(Role::Devtools),
         ["crates", owner, layer, "Cargo.toml"]
             if *owner != "shared" && !owner.starts_with("shared-") =>
         {
@@ -81,7 +85,8 @@ fn role(name: &str, manifest: &Path) -> Option<Role> {
     })
 }
 
-fn local(from: &Role, to: &Role) -> bool {
+fn local(from: &Role, to: &Role, kind: Option<&str>) -> bool {
+    use Layer::*;
     let Role::Crate {
         owner,
         shared,
@@ -91,7 +96,45 @@ fn local(from: &Role, to: &Role) -> bool {
         return false;
     };
     match from {
-        Role::Composition => true,
+        // Consumer binaries and contributor tooling have separate composition
+        // roots. Neither may acquire the other's implementation by aliasing it.
+        Role::Devtools => {
+            !shared
+                && owner == "structures"
+                && matches!(layer, Domain | Application | Infrastructure)
+        }
+        Role::Cli if *shared => {
+            matches!(
+                (owner.as_str(), *layer),
+                ("architecture" | "kernel" | "stack", Domain)
+                    | (
+                        "digest" | "platform" | "repository" | "serialization" | "stack",
+                        Infrastructure
+                    )
+                    | ("cli", Presentation)
+            ) || (kind == Some("dev")
+                && matches!(
+                    (owner.as_str(), *layer),
+                    ("archive" | "syntax" | "text", Infrastructure)
+                ))
+        }
+        Role::Cli => matches!(
+            (owner.as_str(), *layer),
+            ("workflow", Domain | Application)
+                | ("release" | "configuration", Application | Infrastructure)
+                | ("configuration" | "catalog" | "mcp", Presentation)
+                | (
+                    "boundaries"
+                        | "catalog"
+                        | "contracts"
+                        | "declarations"
+                        | "gates"
+                        | "mcp"
+                        | "module-files"
+                        | "rename",
+                    Infrastructure
+                )
+        ),
         Role::Crate {
             owner: source,
             shared: is_shared,
@@ -118,17 +161,8 @@ fn external(from: &str, dep: &Dependency) -> bool {
         "toml" | "toml_edit" | "serde_json" => "shared-serialization-infrastructure",
         "clap" => "shared-cli-presentation",
         "petgraph" => "shared-graph-infrastructure",
-        // Serde's generated impls refer directly to the serde crate. Restrict
-        // this exception to current derive sites, never arbitrary layers.
-        "serde" => {
-            return matches!(
-                from,
-                "hachi"
-                    | "shared-platform-infrastructure"
-                    | "shared-stack-infrastructure"
-                    | "shared-serialization-infrastructure"
-                    | "gates-infrastructure"
-            ) && dep.features.iter().any(|f| f == "derive");
+        "serde" if dep.features.iter().any(|f| f == "derive") => {
+            "shared-serialization-infrastructure"
         }
         _ => return false,
     };
@@ -140,7 +174,8 @@ type Members = BTreeMap<String, (PathBuf, Role)>;
 fn allowed(members: &Members, from: &str, dep: &Dependency) -> bool {
     match (&dep.path, &dep.source) {
         (Some(path), None) => members.get(&dep.name).is_some_and(|(dir, to)| {
-            path.canonicalize().as_ref().ok() == Some(dir) && local(&members[from].1, to)
+            path.canonicalize().as_ref().ok() == Some(dir)
+                && local(&members[from].1, to, dep.kind.as_deref())
         }),
         (None, Some(_)) => !members.contains_key(&dep.name) && external(from, dep),
         _ => false,
@@ -225,7 +260,7 @@ fn workspace_edges_have_canonical_owners() {
 fn names_cannot_grant_ownership_to_another_path() {
     assert_eq!(
         role("hachi-devtools", Path::new("xtask/Cargo.toml")),
-        Some(Role::Composition)
+        Some(Role::Devtools)
     );
     for (name, path) in [
         ("hachi", "xtask/Cargo.toml"),
@@ -264,13 +299,40 @@ fn layers_cannot_reach_roots_peer_features_or_outer_owners() {
         Path::new("crates/shared/x/domain/Cargo.toml"),
     )
     .unwrap();
-    assert!(local(&app, &domain) && local(&domain, &shared));
-    assert!(!local(&domain, &infra));
-    assert!(!local(&app, &infra));
-    assert!(!local(&shared, &domain));
-    assert!(!local(&domain, &app));
-    assert!(!local(&app, &peer));
-    assert!(!local(&app, &Role::Composition));
+    assert!(local(&app, &domain, None) && local(&domain, &shared, None));
+    assert!(!local(&domain, &infra, None));
+    assert!(!local(&app, &infra, None));
+    assert!(!local(&shared, &domain, None));
+    assert!(!local(&domain, &app, None));
+    assert!(!local(&app, &peer, None));
+    assert!(!local(&app, &Role::Cli, None));
+}
+
+#[test]
+fn composition_roots_only_wire_their_respective_owners() {
+    let owner = |name: &str, path: &str| role(name, Path::new(path)).unwrap();
+    let tool = owner(
+        "structures-application",
+        "crates/structures/application/Cargo.toml",
+    );
+    let cli = owner(
+        "gates-infrastructure",
+        "crates/gates/infrastructure/Cargo.toml",
+    );
+    let policy = owner("gates-domain", "crates/gates/domain/Cargo.toml");
+    let syntax = owner(
+        "shared-syntax-infrastructure",
+        "crates/shared/syntax/infrastructure/Cargo.toml",
+    );
+    assert!(local(&Role::Devtools, &tool, None));
+    assert!(local(&Role::Cli, &cli, None));
+    for kind in [None, Some("dev"), Some("build")] {
+        assert!(!local(&Role::Cli, &tool, kind));
+        assert!(!local(&Role::Cli, &policy, kind));
+        assert!(!local(&Role::Devtools, &cli, kind));
+        assert!(!local(&Role::Devtools, &syntax, kind));
+        assert_eq!(local(&Role::Cli, &syntax, kind), kind == Some("dev"));
+    }
 }
 
 #[test]
@@ -286,7 +348,7 @@ fn alias_and_dependency_kind_do_not_mask_a_forbidden_edge() {
                  "optional":false, "kind":"dev", "target":"cfg(unix)"},
                 {"name":"gates-domain", "path":root.join("crates/gates/application"),
                  "features":[], "optional":false},
-                {"name":"serde", "source":"registry", "features":[], "optional":false},
+                {"name":"serde", "source":"registry", "features":["derive"], "optional":false},
                 {"name":"unknown", "source":"registry", "features":[], "optional":false}
              ]},
             {"id":"domain", "name":"gates-domain", "manifest_path":root.join("crates/gates/domain/Cargo.toml"),

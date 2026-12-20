@@ -7,12 +7,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::{self, Dir, EntryKind};
 use shared_platform_infrastructure::publication::{
     Publication, STAGED_NAME, create_new_in, publish_in,
 };
+use shared_serialization_infrastructure::serde::{self, Deserialize, Serialize};
 use shared_stack_domain::pin::{
     CONFIG_DIR_NAME, ENV_LOCAL_PATH, LEGACY_CONFIG_DIR_NAME, MANIFEST_FILE_NAME, PinSpec,
     stack_version_in_md,
@@ -40,6 +40,7 @@ const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Parsed `hachi.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 pub struct HachiManifest {
     #[serde(deserialize_with = "deserialize_pin_table")]
     pub hachi: HachiPin,
@@ -74,6 +75,7 @@ where
 
 /// `[hachi]` table inside `hachi.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 pub struct HachiPin {
     pub repo: String,
     pub version: String,

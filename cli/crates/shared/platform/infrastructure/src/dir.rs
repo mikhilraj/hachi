@@ -29,6 +29,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use shared_kernel_domain::error::{HachiError, Result};
+use shared_serialization_infrastructure::serde;
 
 /// What a directory entry is, observed without following a symlink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub enum EntryKind {
 /// serial and file index. A platform that cannot report either reports `(0, 0)` for a file and
 /// a hash of the canonical path for a directory, matching [`Dir::is_same_dir`]'s fallback there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(crate = "shared_serialization_infrastructure::serde")]
 #[serde(deny_unknown_fields)]
 pub struct EntryIdentity {
     volume: u64,
