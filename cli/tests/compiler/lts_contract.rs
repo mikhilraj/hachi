@@ -109,6 +109,10 @@ fn tools_prompts_and_workflow_envelope() {
         "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
     write_file(
+        &repo.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "pub struct Timestamp(i64);\nimpl Timestamp {\n    pub const fn from_unix_millis(millis: i64) -> Self { Self(millis) }\n    pub const fn as_unix_millis(&self) -> i64 { self.0 }\n}\npub trait Clock: Send + Sync {\n    fn now(&self) -> Timestamp;\n}\n",
+    );
+    write_file(
         &repo.join("backend/Cargo.toml"),
         "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n",
     );

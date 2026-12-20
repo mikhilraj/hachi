@@ -6,6 +6,10 @@
 //! authoritative catalog manifest.
 
 use crate::install::verify_block_integrity;
+use crate::kernel::{
+    CANONICAL_KERNEL_DIR, CANONICAL_KERNEL_PKG, KernelPortDecision, evaluate_kernel_port_for_block,
+    normalize_joined_rel_path,
+};
 use crate::ports::{
     CatalogStore, CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, DigestPort,
     WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
@@ -108,7 +112,7 @@ pub fn verify_workspace_with_options(
                 match verify_block_integrity(catalog, digest, &manifest, require_dist) {
                     Ok(()) => {
                         let identity_mismatches =
-                            verify_lock_identity_against_manifest(locked, &manifest, workspace)?;
+                            verify_lock_identity_against_manifest(locked, &manifest)?;
                         if identity_mismatches.is_empty() {
                             (true, None, Some(manifest))
                         } else {
@@ -340,7 +344,6 @@ fn check_locked_file_on_disk(
 fn verify_lock_identity_against_manifest(
     locked: &LockedBlock,
     manifest: &BlockManifest,
-    workspace: &impl WorkspaceStore,
 ) -> Result<Vec<String>> {
     let mut errs = Vec::new();
     if locked.id != manifest.id {
@@ -448,22 +451,11 @@ fn verify_lock_identity_against_manifest(
             manifest.id
         ));
     }
-    if locked.used_kernel_port {
-        if !manifest.reuse_kernel_port {
-            errs.push(format!(
-                "lock claims used_kernel_port=true but catalog block '{}' has reuse_kernel_port=false",
-                manifest.id
-            ));
-        }
-        if workspace
-            .read_file("contracts/crates/shared/kernel/domain/Cargo.toml")?
-            .is_none()
-        {
-            errs.push(format!(
-                "lock claims used_kernel_port=true for '{}' but contracts/crates/shared/kernel/domain/Cargo.toml is absent",
-                manifest.id
-            ));
-        }
+    if locked.used_kernel_port && !manifest.reuse_kernel_port {
+        errs.push(format!(
+            "lock claims used_kernel_port=true but catalog block '{}' has reuse_kernel_port=false",
+            manifest.id
+        ));
     }
 
     let expected_owner_key = format!("{expected_slot}-{}", manifest.layer);
@@ -762,22 +754,6 @@ fn expected_rendered_mapping_sha(
     }
 }
 
-/// Normalize a workspace-relative path (e.g. `backend` + `../contracts/crates/shared/kernel/domain`)
-/// into a clean repo-relative slash-separated path without touching the filesystem.
-fn normalize_joined_rel_path(base: &str, rel: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in base.split('/').chain(rel.split('/')) {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    Some(parts.join("/"))
-}
-
 fn verify_live_workspace_wiring(
     locked: &LockedBlock,
     manifest_opt: Option<&BlockManifest>,
@@ -902,20 +878,41 @@ fn verify_live_workspace_wiring(
                 locked.id
             ));
         }
-        match wiring.workspace_dep_keys.get("shared-kernel-domain") {
-            None => {
-                wiring_issues.push(format!(
-                    "{ws_root}/Cargo.toml [workspace.dependencies] is missing reused 'shared-kernel-domain'"
-                ));
+        if !wiring.workspace_dep_keys.contains_key(CANONICAL_KERNEL_PKG) {
+            wiring_issues.push(format!(
+                "{ws_root}/Cargo.toml [workspace.dependencies] is missing reused '{CANONICAL_KERNEL_PKG}'"
+            ));
+        }
+        if let Some(manifest) = manifest_opt {
+            match evaluate_kernel_port_for_block(workspace, ws_root, wiring, manifest)? {
+                KernelPortDecision::Compatible => {}
+                KernelPortDecision::Absent => {
+                    wiring_issues.push(format!(
+                        "reused canonical '{CANONICAL_KERNEL_DIR}/Cargo.toml' is missing for '{}'",
+                        locked.id
+                    ));
+                }
+                KernelPortDecision::NotApplicable => {
+                    wiring_issues.push(format!(
+                        "lock claims used_kernel_port=true but catalog block '{}' does not support kernel reuse",
+                        locked.id
+                    ));
+                }
+                KernelPortDecision::InvalidConfig { message, .. }
+                | KernelPortDecision::IncompatiblePort { message, .. } => {
+                    wiring_issues.push(message);
+                }
             }
-            Some(obs) => {
+        } else {
+            // Manifest unavailable: still enforce canonical path, package name, and zero build-deps.
+            if let Some(obs) = wiring.workspace_dep_keys.get(CANONICAL_KERNEL_PKG) {
                 let resolved = obs
                     .path
                     .as_deref()
                     .and_then(|p| normalize_joined_rel_path(ws_root, p));
-                if resolved.as_deref() != Some("contracts/crates/shared/kernel/domain") {
+                if resolved.as_deref() != Some(CANONICAL_KERNEL_DIR) {
                     wiring_issues.push(format!(
-                        "{ws_root}/Cargo.toml [workspace.dependencies].shared-kernel-domain path '{:?}' does not resolve to 'contracts/crates/shared/kernel/domain'",
+                        "{ws_root}/Cargo.toml [workspace.dependencies].{CANONICAL_KERNEL_PKG} path '{:?}' does not resolve to '{CANONICAL_KERNEL_DIR}'",
                         obs.path
                     ));
                 }
@@ -926,38 +923,32 @@ fn verify_live_workspace_wiring(
                     || !obs.features.is_empty()
                 {
                     wiring_issues.push(format!(
-                        "{ws_root}/Cargo.toml [workspace.dependencies].shared-kernel-domain has unexpected source/alias/feature override ({obs:?})"
+                        "{ws_root}/Cargo.toml [workspace.dependencies].{CANONICAL_KERNEL_PKG} has unexpected source/alias/feature override ({obs:?})"
                     ));
                 }
             }
-        }
-        if workspace
-            .read_file("contracts/crates/shared/kernel/domain/Cargo.toml")?
-            .is_none()
-        {
-            wiring_issues.push(
-                "reused contracts/crates/shared/kernel/domain/Cargo.toml is missing".to_string(),
-            );
-        } else if let Some(kernel_crate) = wiring
-            .path_dep_crates
-            .get("contracts/crates/shared/kernel/domain")
-        {
-            if kernel_crate.package.name.as_deref() != Some("shared-kernel-domain") {
-                wiring_issues.push(format!(
-                    "contracts/crates/shared/kernel/domain/Cargo.toml [package].name '{:?}' != expected 'shared-kernel-domain'",
-                    kernel_crate.package.name
-                ));
-            }
-            let kernel_build_edges: Vec<String> = kernel_crate
-                .edges
-                .iter()
-                .filter(|e| e.kind == CrateDepKind::Build)
-                .map(format_dep_edge)
-                .collect();
-            if !kernel_build_edges.is_empty() {
-                wiring_issues.push(format!(
-                    "contracts/crates/shared/kernel/domain/Cargo.toml pure kernel domain crate has forbidden build-dependencies: {kernel_build_edges:?}"
-                ));
+            match workspace.inspect_canonical_kernel_manifest()? {
+                None => wiring_issues.push(format!(
+                    "reused '{CANONICAL_KERNEL_DIR}/Cargo.toml' is missing"
+                )),
+                Some(km) => {
+                    if let Some(err) = km.parse_error {
+                        wiring_issues.push(format!(
+                            "malformed canonical kernel manifest '{CANONICAL_KERNEL_DIR}/Cargo.toml': {err}"
+                        ));
+                    } else if km.package_name.as_deref() != Some(CANONICAL_KERNEL_PKG) {
+                        wiring_issues.push(format!(
+                            "'{CANONICAL_KERNEL_DIR}/Cargo.toml' [package].name '{:?}' != expected '{CANONICAL_KERNEL_PKG}'",
+                            km.package_name
+                        ));
+                    }
+                    if km.has_build_deps {
+                        wiring_issues.push(format!(
+                            "'{CANONICAL_KERNEL_DIR}/Cargo.toml' pure kernel domain crate has forbidden build-dependencies: {:?}",
+                            km.build_dep_labels
+                        ));
+                    }
+                }
             }
         }
     } else if has_generated_domain {

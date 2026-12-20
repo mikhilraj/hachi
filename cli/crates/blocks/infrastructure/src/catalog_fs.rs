@@ -258,6 +258,7 @@ impl<'a> LeasedCatalogStore<'a> {
             format!("hachi-{}-{}", block.capability, block.version),
             format!("hachi-{}", block.capability),
         ];
+        let mut fallback_direct: Option<PathBuf> = None;
         for cache_root in &self.distribution_cache_dirs {
             match fs::symlink_metadata(cache_root) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -282,13 +283,25 @@ impl<'a> LeasedCatalogStore<'a> {
                     return Ok(Some(cache_root.join(name)));
                 }
             }
-            if let Some(first) = block.distribution_files.first()
-                && read_dir_bytes_optional(&opened, &first.path)?.is_some()
-            {
-                return Ok(Some(cache_root.clone()));
+            if !block.distribution_files.is_empty() {
+                let mut all_paths_present = true;
+                let mut any_path_present = false;
+                for file in &block.distribution_files {
+                    if read_dir_bytes_optional(&opened, &file.path)?.is_some() {
+                        any_path_present = true;
+                    } else {
+                        all_paths_present = false;
+                    }
+                }
+                if all_paths_present {
+                    return Ok(Some(cache_root.clone()));
+                }
+                if any_path_present && fallback_direct.is_none() {
+                    fallback_direct = Some(cache_root.clone());
+                }
             }
         }
-        Ok(None)
+        Ok(fallback_direct)
     }
 
     fn resolve_distribution_root(&self, block: &BlockManifest) -> Result<PathBuf> {

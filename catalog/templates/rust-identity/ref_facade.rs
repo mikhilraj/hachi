@@ -47,11 +47,11 @@ Integration Approach:
 
 Performance Considerations:
 Connection pooling: None - lightweight synchronized in-memory v7 context with no open handles.
-Timeout: Bounded by local OS CSPRNG and clock read (sub-microsecond latency).
+Timeout: Bounded by the host OS CSPRNG and wall-clock calls performed synchronously in-process.
 Throughput: Allocation-free monotonic RFC 9562 UUIDv7 generation across concurrent threads.
 
 Error Handling:
-- Infallible contract matching IdFactory; pre-epoch clocks clamp safely to epoch zero.
+- IdFactory::new_id returns [u8; 16] directly; supported UTC wall-clock interval is [1..=2^48 - 1] milliseconds (pre-epoch, epoch-zero, >= 2^48 ms, adjusted-timestamp overflow, and OS CSPRNG failure in uuid/getrandom panic fail-closed), monotonicity holds strictly in one instance's mutex serialization order, uniqueness across independent instances is probabilistic, and uuid::ContextV7 reseeding may invoke OS CSPRNG under the mutex while trailing random bits run outside it.
 
 Fields:
 - inner: private hachi_identity::UuidIdFactory monotonic UUIDv7 generator instance.
@@ -194,10 +194,10 @@ impl IdFactory for UuidIdFactory {
     Reads host UTC wall time, advances monotonic sub-ms state, and consumes OS CSPRNG entropy.
 
     Technical Errors:
-    - Infallible contract; pre-epoch clocks clamp safely to epoch zero.
+    - Trait signature returns [u8; 16] directly; pre-epoch clocks clamp to epoch zero, and OS CSPRNG failure in uuid/getrandom panics fail-closed.
 
     Domain Errors:
-    None - infallible IdFactory::new_id returns [u8; 16] directly.
+    None - IdFactory::new_id returns [u8; 16] directly without a domain Result wrapper.
 
     Retry Handling:
     None - infallible local minting requires no retries.
@@ -264,11 +264,11 @@ Integration Approach:
 
 Performance Considerations:
 Connection pooling: None - zero-sized stateless facade with zero open handles.
-Timeout: Bounded by local OS CSPRNG read (sub-microsecond latency).
+Timeout: Bounded by the host OS CSPRNG call performed synchronously in-process.
 Throughput: Lock-free and allocation-free across concurrent threads.
 
 Error Handling:
-- Infallible contract matching IdFactory.
+- IdFactory::new_id returns [u8; 16] directly; uniqueness across independent generators is probabilistic, and OS CSPRNG failure in uuid/getrandom panics fail-closed.
 
 Fields:
 - inner: private zero-sized hachi_identity::UuidV4IdFactory generator handle.
@@ -408,10 +408,10 @@ impl IdFactory for UuidV4IdFactory {
     Draws host OS CSPRNG entropy via pinned hachi-identity.
 
     Technical Errors:
-    - Infallible contract matching IdFactory.
+    - Trait signature returns [u8; 16] directly; OS CSPRNG failure in uuid/getrandom panics fail-closed.
 
     Domain Errors:
-    None - infallible IdFactory::new_id returns [u8; 16] directly.
+    None - IdFactory::new_id returns [u8; 16] directly without a domain Result wrapper.
 
     Retry Handling:
     None - infallible local minting requires no retries.
@@ -478,11 +478,11 @@ Integration Approach:
 
 Performance Considerations:
 Connection pooling: None - lightweight in-memory mutex state with zero heap allocations.
-Timeout: Nanosecond mutex critical section plus OS CSPRNG read on millisecond advance.
-Throughput: Supports millions of strictly monotonic ULIDs per second per factory instance.
+Timeout: Synchronous mutex critical section plus OS CSPRNG read on first call or millisecond advance.
+Throughput: Single-lock monotonic increment path with 80-bit CSPRNG sampling outside the mutex on millisecond advances.
 
 Error Handling:
-- Infallible contract matching IdFactory; recovers cleanly from poisoned locks.
+- IdFactory::new_id returns [u8; 16] directly; monotonicity holds strictly within one instance's lock serialization order, uniqueness across independent instances is probabilistic, logical carry into (last_ms + 1, 0) on 80-bit suffix overflow is an explicit monotonic extension to the reference ULID algorithm, poisoned mutexes recover cleanly, and OS CSPRNG failure or 128-bit exhaustion at (MAX_TIMESTAMP_MS, 2^80 - 1) panics fail-closed rather than repeating or descending.
 
 Fields:
 - inner: private hachi_identity::UlidIdFactory monotonic ULID generator instance.
@@ -622,17 +622,17 @@ impl IdFactory for UlidIdFactory {
     Advances the synchronized monotonic ULID cursor and reads host clock/entropy as needed.
 
     Technical Errors:
-    - Infallible contract matching IdFactory.
+    - Trait signature returns [u8; 16] directly; OS CSPRNG failure in uuid/getrandom or 128-bit monotonic ULID exhaustion at MAX_TIMESTAMP_MS panics fail-closed rather than returning a repeated or descending ID.
 
     Domain Errors:
-    None - infallible IdFactory::new_id returns [u8; 16] directly.
+    None - IdFactory::new_id returns [u8; 16] directly without a domain Result wrapper.
 
     Retry Handling:
-    None - infallible local minting requires no retries.
+    None - local minting requires no retries.
 
     Pre/Post Conditions:
     - Pre: Receiver holds an initialized UlidIdFactory instance.
-    - Post: Returned 16-byte array strictly exceeds all prior values from this instance.
+    - Post: Returned 16-byte array strictly exceeds all prior values from this instance in lock serialization order unless 128-bit space is exhausted.
 
     Performance:
     O(1) inline forwarding with zero heap allocations.

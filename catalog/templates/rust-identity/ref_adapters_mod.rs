@@ -43,7 +43,7 @@ Performance Considerations:
 - Zero heap allocations on construction and every 16-byte identifier mint call.
 
 Error Handling:
-- Infallible IdFactory::new_id contract returning [u8; 16] directly without panicking.
+- IdFactory::new_id returns [u8; 16] directly without Result; live OS-entropy adapters may panic if host CSPRNG fails in uuid/getrandom or if a monotonic UlidIdFactory exhausts the full 128-bit space.
 
 Dependencies:
 - hachi-identity (single-owner pinned external workspace dependency).

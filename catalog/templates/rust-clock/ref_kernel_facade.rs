@@ -45,7 +45,7 @@ Integration Approach:
 
 Performance Considerations:
 Connection pooling: None - zero-sized stateless facade with no open handles or pools.
-Timeout: Bounded by the host OS clock_gettime / vDSO syscall (sub-microsecond latency).
+Timeout: Delegates directly to the host OS wall-clock read via hachi-clock without background polling.
 Throughput: Lock-free, zero-allocation, and identical in codegen to direct primitive reads.
 
 Error Handling:
@@ -272,7 +272,7 @@ Integration Approach:
 
 Performance Considerations:
 Connection pooling: None - single inline AtomicI64 counter with zero heap allocation.
-Timeout: None - atomic loads and CAS increments complete in nanoseconds.
+Timeout: None - lock-free atomic loads and compare-and-exchange updates with no blocking locks; concurrent advance_millis calls may retry under write contention.
 Throughput: Zero-overhead #[inline] forwarding over lock-free atomic operations.
 
 Error Handling:

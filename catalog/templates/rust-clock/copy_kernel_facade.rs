@@ -45,7 +45,7 @@ Integration Approach:
 
 Performance Considerations:
 Connection pooling: None - zero-sized stateless adapter with no open handles or pools.
-Timeout: Bounded by the host OS clock_gettime / vDSO syscall (sub-microsecond latency).
+Timeout: Delegates directly to the host OS wall-clock read via StdWallClock without background polling.
 Throughput: Lock-free and zero-allocation per observation.
 
 Error Handling:
@@ -272,8 +272,8 @@ Integration Approach:
 
 Performance Considerations:
 Connection pooling: None - single inline AtomicI64 counter with zero heap allocation.
-Timeout: None - atomic loads and CAS increments complete in nanoseconds.
-Throughput: Lock-free concurrent reads and bounded CAS retries across test threads.
+Timeout: None - lock-free atomic loads and compare-and-exchange updates with no blocking locks.
+Throughput: Lock-free concurrent reads; concurrent advance_millis calls may retry their CAS loop under write contention.
 
 Error Handling:
 - Saturating arithmetic in FixedSignedWallClock clamps advances cleanly at i64::MAX without panicking.

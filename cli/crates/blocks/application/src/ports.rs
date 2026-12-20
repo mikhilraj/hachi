@@ -87,6 +87,16 @@ pub struct LocalCrateObserved {
     pub edges: Vec<CrateDepObserved>,
 }
 
+/// Observed manifest metadata for canonical `contracts/crates/shared/kernel/domain/Cargo.toml`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelManifestObserved {
+    pub package_name: Option<String>,
+    pub lib_path: Option<String>,
+    pub has_build_deps: bool,
+    pub build_dep_labels: Vec<String>,
+    pub parse_error: Option<String>,
+}
+
 /// Observed live Cargo & owner wiring for one installed block (used by `verify` and install).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
@@ -173,6 +183,7 @@ pub trait WorkspaceStore {
         entries: &[OwnerEntrySpec],
     ) -> Result<String>;
     fn inspect_workspace_wiring(&self, workspace_root: &str) -> Result<WorkspaceWiringSnapshot>;
+    fn inspect_canonical_kernel_manifest(&self) -> Result<Option<KernelManifestObserved>>;
 }
 
 /// Cryptographic SHA-256 hashing port.

@@ -6493,9 +6493,12 @@ or deterministic test doubles without altering business logic across backend, SD
 runtime workspaces.
 
 Contract Guarantees:
-- Implementations must be thread-safe (Send + Sync) and infallible in production use.
-- Every call returns a fresh 128-bit [u8; 16] payload suitable for wrapping in domain IDs.
-- Production implementations draw entropy from OS CSPRNG without exposing third-party types.
+- Implementations must be thread-safe (Send + Sync) and return a 16-byte [u8; 16] payload.
+- Uniqueness across independent live generator instances is probabilistic (backed by OS CSPRNG entropy).
+- Monotonicity, when provided (UUIDv7 or ULID), is local to a single factory instance's synchronization order.
+- Because the canonical trait signature returns [u8; 16] directly without Result, OS CSPRNG failure
+  in uuid/getrandom or total 128-bit monotonic ULID exhaustion fails closed by panicking rather than
+  emitting weak, repeated, or descending identifiers.
 
 Implementation Responsibilities:
 - Live adapters must mint globally unique 128-bit payloads (UUIDv7, UUIDv4, or ULID).
@@ -6555,7 +6558,7 @@ pub trait IdFactory: Send + Sync {
     identifier newtype via from_bytes without heap allocation or third-party uuid types.
 
     Errors:
-    None - infallible contract returning [u8; 16] directly without a domain Result wrapper.
+    None - the trait signature returns [u8; 16] directly without Result; live OS-entropy adapters may panic if host CSPRNG fails or if a monotonic ULID instance exhausts 128-bit space.
 
     Persistence Errors:
     No storage or database persistence errors can occur during IdFactory::new_id because
@@ -6585,8 +6588,8 @@ pub trait IdFactory: Send + Sync {
 
     Post-conditions:
     - Returns a freshly generated 16-byte identifier payload honoring the concrete factory's
-      uniqueness, RFC 9562, monotonic ULID, or deterministic test sequence invariants without
-      mutating domain state, panicking, or performing persistent storage writes.
+      probabilistic uniqueness, RFC 9562, per-instance monotonic ULID, or deterministic test
+      sequence guarantees without mutating domain state or performing persistent storage writes.
 
     Side Effects:
     Draws host CSPRNG entropy and/or current wall time in live adapters, or advances an
@@ -6990,4 +6993,907 @@ dest = "src/interfaces/id_factory.rs"
         "{err_cf_apply}"
     );
     assert!(!conflict_repo.join("runtime/crates/shared/id").exists());
+}
+
+fn snapshot_tree_digests(root: &Path) -> BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        paths.sort();
+        for p in paths {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.is_file() {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = fs::read(&p).unwrap();
+                out.insert(rel, sha256_hex(&bytes));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn setup_identity_fixture_catalog(root: &Path) -> (PathBuf, PathBuf) {
+    let dist_repo = root.join("hachi-identity-dist");
+    fs::create_dir_all(&dist_repo).unwrap();
+    run_git(&dist_repo, &["init", "-q"]);
+    run_git(&dist_repo, &["config", "user.name", "Rusty"]);
+    run_git(
+        &dist_repo,
+        &["config", "user.email", "rusty@example.invalid"],
+    );
+
+    let domain_lib = "pub mod interfaces;\npub use interfaces::IdFactory;\n";
+    let domain_interfaces_mod = "pub mod id_factory;\npub use id_factory::IdFactory;\n";
+    let domain_id_factory = "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }\n";
+
+    let dist_files: Vec<(&str, &str)> = vec![
+        ("NOTICE", "hachi-identity\nCopyright 2026 Rusty\n"),
+        (
+            "runtime/Cargo.toml",
+            "[package]\nname = \"hachi-identity\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n\n[features]\ndefault = []\n\n[dependencies]\n",
+        ),
+        (
+            "runtime/src/lib.rs",
+            "use std::sync::atomic::{AtomicU64, Ordering};\n#[derive(Debug, Default)] pub struct UuidIdFactory;\nimpl UuidIdFactory { pub const fn new() -> Self { Self } pub fn mint_v7(&self) -> [u8; 16] { [0,0,0,0,0,0,0x70,0,0x80,0,0,0,0,0,0,1] } }\n#[derive(Clone, Copy, Debug, Default)] pub struct UuidV4IdFactory;\nimpl UuidV4IdFactory { pub const fn new() -> Self { Self } pub fn mint_v4(&self) -> [u8; 16] { [0,0,0,0,0,0,0x40,0,0x80,0,0,0,0,0,0,2] } }\n#[derive(Debug, Default)] pub struct UlidIdFactory(AtomicU64);\nimpl UlidIdFactory { pub const fn new() -> Self { Self(AtomicU64::new(1)) } pub fn mint_ulid(&self) -> [u8; 16] { let n = self.0.fetch_add(1, Ordering::SeqCst); let mut b = [0u8; 16]; b[8..].copy_from_slice(&n.to_be_bytes()); b } }\n#[derive(Debug)] pub struct SequenceIdFactory { prefix: u64, next: AtomicU64 }\nimpl Default for SequenceIdFactory { fn default() -> Self { Self::new(0, 1) } }\nimpl SequenceIdFactory { pub const fn new(prefix: u64, start: u64) -> Self { Self { prefix, next: AtomicU64::new(start) } } pub fn next_bytes(&self) -> [u8; 16] { let n = self.next.fetch_add(1, Ordering::SeqCst); let mut b = [0u8; 16]; b[..8].copy_from_slice(&self.prefix.to_be_bytes()); b[8..].copy_from_slice(&n.to_be_bytes()); b } }\n",
+        ),
+        ("runtime/crates/identity/domain/src/lib.rs", domain_lib),
+        (
+            "runtime/crates/identity/domain/src/interfaces/mod.rs",
+            domain_interfaces_mod,
+        ),
+        (
+            "runtime/crates/identity/domain/src/interfaces/id_factory.rs",
+            domain_id_factory,
+        ),
+    ];
+
+    let mut dist_digests = Vec::new();
+    for (rel, content) in &dist_files {
+        write_file(&dist_repo.join(rel), content);
+        dist_digests.push(((*rel).to_string(), sha256_hex(content.as_bytes())));
+    }
+    dist_digests.sort_by(|a, b| a.0.cmp(&b.0));
+    let dist_tree = canonical_manifest_sha(&dist_digests);
+    run_git(&dist_repo, &["add", "."]);
+    run_git(&dist_repo, &["commit", "-q", "-m", "feat: clean export"]);
+    let rev = run_git(&dist_repo, &["rev-parse", "HEAD"]);
+
+    let ext_cat = root.join("ext-cat-identity");
+    let tpl_src = stack_root().join("catalog/templates/rust-identity");
+    let tpl_dest = ext_cat.join("templates/rust-identity");
+    fs::create_dir_all(&tpl_dest).unwrap();
+    let mut tpl_digests = Vec::new();
+    let mut tpl_names: Vec<String> = fs::read_dir(&tpl_src)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    tpl_names.sort();
+    for name in tpl_names {
+        let bytes = fs::read(tpl_src.join(&name)).unwrap();
+        fs::write(tpl_dest.join(&name), &bytes).unwrap();
+        tpl_digests.push((name, sha256_hex(&bytes)));
+    }
+    let tpl_tree = canonical_manifest_sha(&tpl_digests);
+
+    let mut manifest = format!(
+        r#"schema_version = 1
+id = "rust-identity"
+version = "0.1.0"
+title = "Hexagonal Identifier Factory (UUIDv7, UUIDv4, ULID)"
+summary = "Pure zero-dep IdFactory port and single-owner UUIDv7/UUIDv4/ULID/sequence facade."
+category = "identity"
+capability = "id"
+language = "rust"
+layer = "infrastructure"
+role = "adapter"
+provider = "uuid"
+targets = ["rust-backend", "rust-sdk", "rust-runtime"]
+msrv = "1.89"
+license = "Apache-2.0"
+availability = "installable"
+features = ["uuid-v7", "uuid-v4", "ulid", "deterministic-sequence", "kernel-reuse"]
+tags = ["id", "identity", "uuid", "ulid"]
+requires_blocks = []
+wraps_external = ["uuid"]
+incompatible_external_owners = ["uuid"]
+supported_modes = ["reference"]
+default_mode = "reference"
+reuse_kernel_port = true
+
+[target_slots]
+rust-backend = "id"
+rust-runtime = "id"
+rust-sdk = "id"
+
+[provenance]
+repo = "file://{repo}"
+subdir = "."
+tag = "v0.1.0"
+rev = "{rev}"
+distribution_tree_sha256 = "{dist_tree}"
+templates_dir = "templates/rust-identity"
+templates_tree_sha256 = "{tpl_tree}"
+notice_path = "NOTICE"
+update_policy = "pinned"
+
+[reference]
+package_name = "hachi-identity"
+package_version = "0.1.0"
+default_features = false
+optional_features = []
+
+[reference.target_gated_features]
+
+[[reference.facade_files]]
+source = "ref_lib.rs"
+dest = "src/lib.rs"
+
+[[reference.facade_files]]
+source = "ref_adapters_mod.rs"
+dest = "src/adapters/mod.rs"
+
+[[reference.facade_files]]
+source = "ref_facade.rs"
+dest = "src/adapters/facade.rs"
+
+[[reference.kernel_facade_files]]
+source = "ref_lib.rs"
+dest = "src/lib.rs"
+
+[[reference.kernel_facade_files]]
+source = "ref_adapters_mod.rs"
+dest = "src/adapters/mod.rs"
+
+[[reference.kernel_facade_files]]
+source = "ref_facade.rs"
+dest = "src/adapters/facade.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/identity/domain/src/lib.rs"
+dest = "src/lib.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/identity/domain/src/interfaces/mod.rs"
+dest = "src/interfaces/mod.rs"
+
+[[port_copy_files]]
+source = "runtime/crates/identity/domain/src/interfaces/id_factory.rs"
+dest = "src/interfaces/id_factory.rs"
+"#,
+        repo = dist_repo.display()
+    );
+    for (p, h) in &tpl_digests {
+        manifest.push_str(&format!(
+            "\n[[template_files]]\npath = \"{p}\"\nsha256 = \"{h}\"\n"
+        ));
+    }
+    for (p, h) in &dist_digests {
+        manifest.push_str(&format!(
+            "\n[[distribution_files]]\npath = \"{p}\"\nsha256 = \"{h}\"\n"
+        ));
+    }
+    write_file(&ext_cat.join("blocks/rust-identity.toml"), &manifest);
+    (dist_repo, ext_cat)
+}
+
+#[test]
+fn installer_refuses_kernel_port_drift_in_both_directions_for_clock_and_identity() {
+    let tmp = TempDir::new("kernel-port-drift-guard");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+    let (id_dist, id_cat) = setup_identity_fixture_catalog(tmp.path());
+
+    let canonical_kernel_cargo =
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let canonical_kernel_lib = r#"
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Timestamp(i64);
+impl Timestamp {
+    pub const fn from_unix_millis(millis: i64) -> Self { Self(millis) }
+    pub const fn as_unix_millis(&self) -> i64 { self.0 }
+}
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+"#;
+
+    let cases: [(&str, &Path, &Path); 2] = [
+        ("rust-clock", &clock_cat, &clock_dist),
+        ("rust-identity", &id_cat, &id_dist),
+    ];
+
+    for (block_id, cat_dir, dist_dir) in cases {
+        // Direction 1: Standalone (`used_kernel_port = false`) -> canonical kernel appears later.
+        let dir1 = tmp.path().join(format!("{block_id}-standalone-to-kernel"));
+        init_consumer_repo(&dir1, &["rust-backend"]);
+        write_file(
+            &dir1.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+
+        let (ok_in, out_in, err_in) = run_hachi(
+            &dir1,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_in,
+            "{block_id} standalone install failed:\n{out_in}\n{err_in}"
+        );
+
+        // Now add a valid canonical shared-kernel-domain after standalone install.
+        write_file(
+            &dir1.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            canonical_kernel_cargo,
+        );
+        write_file(
+            &dir1.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            canonical_kernel_lib,
+        );
+        let before = snapshot_tree_digests(&dir1);
+
+        let (ok_prev, out_prev, _) = run_hachi(
+            &dir1,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_prev,
+            "{block_id} preview standalone->kernel MUST fail closed:\n{out_prev}"
+        );
+        let prev_json: Value = serde_json::from_str(&out_prev).unwrap();
+        assert_eq!(
+            prev_json["conflicts"][0]["code"], "kernel_port_mismatch",
+            "{prev_json}"
+        );
+        assert_eq!(prev_json["summary"]["create"], 0, "{prev_json}");
+        assert_eq!(prev_json["summary"]["update"], 0, "{prev_json}");
+
+        let (ok_app, _, err_app) = run_hachi(
+            &dir1,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_app,
+            "{block_id} approve standalone->kernel MUST refuse writes"
+        );
+        assert!(
+            err_app.contains("used_kernel_port=false") || err_app.contains("kernel_port_mismatch"),
+            "{err_app}"
+        );
+        assert_eq!(
+            snapshot_tree_digests(&dir1),
+            before,
+            "{block_id} standalone->kernel refusal MUST leave every file byte-for-byte unchanged"
+        );
+
+        // Direction 2: Kernel reuse (`used_kernel_port = true`) -> kernel disappears later.
+        let dir2 = tmp.path().join(format!("{block_id}-kernel-to-absent"));
+        init_consumer_repo(&dir2, &["rust-backend"]);
+        write_file(
+            &dir2.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            canonical_kernel_cargo,
+        );
+        write_file(
+            &dir2.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            canonical_kernel_lib,
+        );
+        write_file(
+            &dir2.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n",
+        );
+
+        let (ok_k, out_k, err_k) = run_hachi(
+            &dir2,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_k, "{block_id} kernel install failed:\n{out_k}\n{err_k}");
+
+        // Remove the canonical kernel crate and its workspace dependency entry.
+        fs::remove_dir_all(dir2.join("contracts")).unwrap();
+        let ws_toml = fs::read_to_string(dir2.join("backend/Cargo.toml")).unwrap();
+        let stripped: String = ws_toml
+            .lines()
+            .filter(|l| !l.contains("shared-kernel-domain"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        write_file(&dir2.join("backend/Cargo.toml"), &stripped);
+        let before2 = snapshot_tree_digests(&dir2);
+
+        let (ok_prev2, out_prev2, _) = run_hachi(
+            &dir2,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_prev2,
+            "{block_id} preview kernel->absent MUST fail closed:\n{out_prev2}"
+        );
+        let prev2_json: Value = serde_json::from_str(&out_prev2).unwrap();
+        assert_eq!(
+            prev2_json["conflicts"][0]["code"], "kernel_port_mismatch",
+            "{prev2_json}"
+        );
+        assert_eq!(prev2_json["summary"]["create"], 0, "{prev2_json}");
+        assert_eq!(prev2_json["summary"]["update"], 0, "{prev2_json}");
+
+        let (ok_app2, _, err_app2) = run_hachi(
+            &dir2,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_app2,
+            "{block_id} approve kernel->absent MUST refuse writes"
+        );
+        assert!(
+            err_app2.contains("used_kernel_port=true") || err_app2.contains("kernel_port_mismatch"),
+            "{err_app2}"
+        );
+        assert_eq!(
+            snapshot_tree_digests(&dir2),
+            before2,
+            "{block_id} kernel->absent refusal MUST leave every file byte-for-byte unchanged"
+        );
+    }
+}
+
+#[test]
+fn kernel_port_contract_verification_rejects_missing_incompatible_wrong_path_and_accepts_reexports()
+{
+    let tmp = TempDir::new("kernel-port-contract-checks");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+    let (id_dist, id_cat) = setup_identity_fixture_catalog(tmp.path());
+
+    // 1. Clock-only canonical kernel MUST reject `rust-identity` before writes!
+    let clock_only = tmp.path().join("clock-only-kernel");
+    init_consumer_repo(&clock_only, &["rust-backend"]);
+    write_file(
+        &clock_only.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &clock_only.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }\n",
+    );
+    write_file(
+        &clock_only.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n",
+    );
+    let before_co = snapshot_tree_digests(&clock_only);
+    let (ok_co, out_co, _) = run_hachi(
+        &clock_only,
+        &[
+            "blocks",
+            "install",
+            "rust-identity",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &id_cat.display().to_string(),
+            "--cache-dir",
+            &id_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_co,
+        "Clock-only kernel must reject rust-identity:\n{out_co}"
+    );
+    let co_json: Value = serde_json::from_str(&out_co).unwrap();
+    assert_eq!(
+        co_json["conflicts"][0]["code"], "incompatible_kernel_port",
+        "{co_json}"
+    );
+    assert!(
+        co_json["conflicts"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("IdFactory"),
+        "{co_json}"
+    );
+    let (ok_co_app, _, _) = run_hachi(
+        &clock_only,
+        &[
+            "blocks",
+            "install",
+            "rust-identity",
+            "--target",
+            "rust-backend",
+            "--approve",
+            "--extra-catalog",
+            &id_cat.display().to_string(),
+            "--cache-dir",
+            &id_dist.display().to_string(),
+        ],
+    );
+    assert!(!ok_co_app, "Clock-only kernel must block --approve writes");
+    assert_eq!(snapshot_tree_digests(&clock_only), before_co);
+
+    // 2. IdFactory-only kernel MUST reject `rust-clock` before writes!
+    let id_only = tmp.path().join("id-only-kernel");
+    init_consumer_repo(&id_only, &["rust-backend"]);
+    write_file(
+        &id_only.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &id_only.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }\n",
+    );
+    write_file(
+        &id_only.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let before_io = snapshot_tree_digests(&id_only);
+    let (ok_io, out_io, _) = run_hachi(
+        &id_only,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_io,
+        "IdFactory-only kernel must reject rust-clock:\n{out_io}"
+    );
+    let io_json: Value = serde_json::from_str(&out_io).unwrap();
+    assert_eq!(
+        io_json["conflicts"][0]["code"], "incompatible_kernel_port",
+        "{io_json}"
+    );
+    assert_eq!(snapshot_tree_digests(&id_only), before_io);
+
+    // 3. Incompatible signatures (wrong return type, extra required method, unsigned Timestamp,
+    //    private/pub(crate) trait) MUST all fail helpfully before writes!
+    let bad_sigs = [
+        (
+            "rust-identity",
+            &id_cat,
+            &id_dist,
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> String; }",
+        ),
+        (
+            "rust-identity",
+            &id_cat,
+            &id_dist,
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; fn extra(&self); }",
+        ),
+        (
+            "rust-identity",
+            &id_cat,
+            &id_dist,
+            "pub(crate) trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }",
+        ),
+        (
+            "rust-clock",
+            &clock_cat,
+            &clock_dist,
+            "pub struct Timestamp(u64);\nimpl Timestamp { pub fn from_unix_millis(m: u64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> u64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }",
+        ),
+        (
+            "rust-clock",
+            &clock_cat,
+            &clock_dist,
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Result<Timestamp, ()>; }",
+        ),
+    ];
+    for (idx, (block_id, cat_dir, dist_dir, lib_src)) in bad_sigs.iter().enumerate() {
+        let dir = tmp.path().join(format!("bad-sig-{idx}"));
+        init_consumer_repo(&dir, &["rust-backend"]);
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            lib_src,
+        );
+        write_file(
+            &dir.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let before = snapshot_tree_digests(&dir);
+        let (ok, out, _) = run_hachi(
+            &dir,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(!ok, "bad signature #{idx} must fail before writes:\n{out}");
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["conflicts"][0]["code"], "incompatible_kernel_port", "{j}");
+        assert_eq!(snapshot_tree_digests(&dir), before);
+    }
+
+    // 4. Wrong kernel path in `[workspace.dependencies]` AND wrong `[package].name` MUST fail
+    //    helpfully BEFORE writes (never installing then failing verify)!
+    let wrong_path = tmp.path().join("wrong-kernel-path");
+    init_consumer_repo(&wrong_path, &["rust-backend"]);
+    write_file(
+        &wrong_path.join("alt-kernel/Cargo.toml"),
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &wrong_path.join("alt-kernel/src/lib.rs"),
+        "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }\n",
+    );
+    write_file(
+        &wrong_path.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../alt-kernel\" }\n",
+    );
+    let before_wp = snapshot_tree_digests(&wrong_path);
+    let (ok_wp, out_wp, _) = run_hachi(
+        &wrong_path,
+        &[
+            "blocks",
+            "install",
+            "rust-identity",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &id_cat.display().to_string(),
+            "--cache-dir",
+            &id_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_wp,
+        "wrong kernel path must fail before writes:\n{out_wp}"
+    );
+    let wp_json: Value = serde_json::from_str(&out_wp).unwrap();
+    assert_eq!(
+        wp_json["conflicts"][0]["code"], "invalid_kernel_domain",
+        "{wp_json}"
+    );
+    assert_eq!(snapshot_tree_digests(&wrong_path), before_wp);
+
+    let wrong_pkg = tmp.path().join("wrong-kernel-pkg");
+    init_consumer_repo(&wrong_pkg, &["rust-backend"]);
+    write_file(
+        &wrong_pkg.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        "[package]\nname = \"spoofed-kernel\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &wrong_pkg.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }\n",
+    );
+    write_file(
+        &wrong_pkg.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let before_pkg = snapshot_tree_digests(&wrong_pkg);
+    let (ok_pkg, out_pkg, _) = run_hachi(
+        &wrong_pkg,
+        &[
+            "blocks",
+            "install",
+            "rust-identity",
+            "--target",
+            "rust-backend",
+            "--extra-catalog",
+            &id_cat.display().to_string(),
+            "--cache-dir",
+            &id_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_pkg,
+        "wrong kernel package name must fail before writes:\n{out_pkg}"
+    );
+    let pkg_json: Value = serde_json::from_str(&out_pkg).unwrap();
+    assert_eq!(
+        pkg_json["conflicts"][0]["code"], "invalid_kernel_domain",
+        "{pkg_json}"
+    );
+    assert_eq!(snapshot_tree_digests(&wrong_pkg), before_pkg);
+
+    // 5. Canonical reuse with nested `mod` + `pub use` + alias + glob re-exports AND a real
+    //    consumer crate compiling & exercising BOTH `&dyn Clock` and `&dyn IdFactory`, plus
+    //    verifying post-install port removal is caught immediately by `blocks verify`!
+    let reexport_ws = tmp.path().join("canonical-reexport-consumer");
+    init_consumer_repo(&reexport_ws, &["rust-backend"]);
+    write_file(
+        &reexport_ws.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &reexport_ws.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "mod internal_time;\nmod ports;\npub use crate::internal_time::{Clock, UtcMillis as Timestamp};\npub use self::ports::IdFactory;\n",
+    );
+    write_file(
+        &reexport_ws.join("contracts/crates/shared/kernel/domain/src/internal_time.rs"),
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct UtcMillis(i64);\nimpl UtcMillis {\n    pub const fn from_unix_millis(millis: i64) -> Self { Self(millis) }\n    pub const fn as_unix_millis(&self) -> i64 { self.0 }\n}\npub trait Clock: Send + Sync {\n    fn now(&self) -> UtcMillis;\n}\n",
+    );
+    write_file(
+        &reexport_ws.join("contracts/crates/shared/kernel/domain/src/ports/mod.rs"),
+        "mod identity;\npub use identity::*;\n",
+    );
+    write_file(
+        &reexport_ws.join("contracts/crates/shared/kernel/domain/src/ports/identity.rs"),
+        "pub trait IdFactory: Send + Sync {\n    fn new_id(&self) -> [u8; 16];\n}\n",
+    );
+    write_file(
+        &reexport_ws.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app_smoke\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &reexport_ws.join("backend/crates/app_smoke/Cargo.toml"),
+        "[package]\nname = \"app-smoke\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nshared-kernel-domain.workspace = true\nshared-time-infrastructure.workspace = true\nshared-id-infrastructure.workspace = true\n",
+    );
+    write_file(
+        &reexport_ws.join("backend/crates/app_smoke/src/lib.rs"),
+        r#"
+use shared_kernel_domain::{Clock, IdFactory};
+
+pub fn stamp_and_mint(clock: &dyn Clock, ids: &dyn IdFactory) -> (i64, [u8; 16]) {
+    (clock.now().as_unix_millis(), ids.new_id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_id_infrastructure::{SequenceIdFactory, UlidIdFactory, UuidIdFactory, UuidV4IdFactory};
+    use shared_kernel_domain::Timestamp;
+    use shared_time_infrastructure::{FixedClock, SystemClock};
+
+    #[test]
+    fn real_consumer_exercises_both_reexported_kernel_ports() {
+        let fixed = FixedClock::new(Timestamp::from_unix_millis(-500));
+        let live = SystemClock::new();
+        let seq = SequenceIdFactory::new(7, 1);
+        let v7 = UuidIdFactory::new();
+        let v4 = UuidV4IdFactory::new();
+        let ulid = UlidIdFactory::new();
+
+        let (t0, id0) = stamp_and_mint(&fixed, &seq);
+        assert_eq!(t0, -500);
+        assert_eq!(&id0[..8], &7u64.to_be_bytes());
+        assert_eq!(&id0[8..], &1u64.to_be_bytes());
+        assert!(stamp_and_mint(&live, &v7).0 > 1_577_836_800_000);
+        assert_ne!(stamp_and_mint(&fixed, &v4).1, [0u8; 16]);
+        assert_ne!(stamp_and_mint(&fixed, &ulid).1, [0u8; 16]);
+    }
+}
+"#,
+    );
+
+    // Install BOTH rust-clock AND rust-identity reusing the canonical re-exported kernel!
+    for (block_id, cat_dir, dist_dir) in [
+        ("rust-clock", &clock_cat, &clock_dist),
+        ("rust-identity", &id_cat, &id_dist),
+    ] {
+        let (ok, out, err) = run_hachi(
+            &reexport_ws,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok,
+            "reexport kernel install {block_id} failed:\n{out}\n{err}"
+        );
+    }
+
+    let (ok_v, out_v, err_v) = run_hachi(
+        &reexport_ws,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--extra-catalog",
+            &id_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--cache-dir",
+            &id_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(ok_v, "reexport verify failed:\n{out_v}\n{err_v}");
+    let v_json: Value = serde_json::from_str(&out_v).unwrap();
+    assert_eq!(v_json["ok"], true, "{v_json}");
+    assert_eq!(v_json["installed_blocks"], 2, "{v_json}");
+    assert!(
+        v_json["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["used_kernel_port"] == true),
+        "{v_json}"
+    );
+
+    // Compile and run the real Cargo workspace consumer tests!
+    let status = Command::new("cargo")
+        .current_dir(reexport_ws.join("backend"))
+        .args(["test", "--workspace"])
+        .status()
+        .expect("run consumer cargo test");
+    assert!(status.success(), "real reexport consumer cargo test failed");
+
+    // Now break the kernel crate's IdFactory export after install -> `blocks verify` MUST fail!
+    write_file(
+        &reexport_ws.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        "mod internal_time;\npub use crate::internal_time::{Clock, UtcMillis as Timestamp};\n",
+    );
+    let (ok_v_broken, out_v_broken, _) = run_hachi(
+        &reexport_ws,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &clock_cat.display().to_string(),
+            "--extra-catalog",
+            &id_cat.display().to_string(),
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--cache-dir",
+            &id_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_broken,
+        "blocks verify MUST fail when IdFactory is removed from reused kernel:\n{out_v_broken}"
+    );
+    let vb: Value = serde_json::from_str(&out_v_broken).unwrap();
+    assert_eq!(vb["ok"], false, "{vb}");
+    assert!(vb["wiring_drift_count"].as_u64().unwrap() >= 1, "{vb}");
 }

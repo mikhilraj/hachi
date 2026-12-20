@@ -1,5 +1,8 @@
 //! Preview-only building-block install planner emitting operations for `hachi_apply_plan`.
 
+use crate::kernel::{
+    KernelPortDecision, evaluate_kernel_port_for_block, relative_path_to_canonical_kernel,
+};
 use crate::ports::{
     CatalogStore, CrateDepEdgeSpec, DigestPort, OwnerEntrySpec, WorkspaceDepSpec, WorkspaceStore,
 };
@@ -129,9 +132,11 @@ pub fn plan_install(
 
         // Fail closed on in-place mode changes (`reference <-> copy`) so stale external deps /
         // workspace edges / owns_external entries are never orphaned silently.
+        let mut preflight_blocked = false;
         if let Some(prev) = existing_lock.blocks.get(&lock_key)
             && prev.mode != mode
         {
+            preflight_blocked = true;
             conflicts.push(InstallConflict {
                 path: LOCK_REL_PATH.into(),
                 code: "mode_mismatch".into(),
@@ -145,8 +150,67 @@ pub fn plan_install(
             });
         }
 
-        // Reuse existing `shared-kernel-domain` when present & supported so we NEVER duplicate Timestamp/Clock!
-        let use_kernel_port = block.reuse_kernel_port && local_view.has_shared_kernel_domain;
+        // Reuse existing `shared-kernel-domain` ONLY after exact canonical package, path, and
+        // exported required-port checks pass; fail helpfully before writes on misconfigured or
+        // incompatible kernel crates instead of installing broken Cargo wiring.
+        let kernel_decision =
+            evaluate_kernel_port_for_block(workspace, &ws_root, &existing_wiring, block)?;
+        let use_kernel_port = match &kernel_decision {
+            KernelPortDecision::Compatible => true,
+            KernelPortDecision::Absent | KernelPortDecision::NotApplicable => false,
+            KernelPortDecision::InvalidConfig { path, message } => {
+                preflight_blocked = true;
+                conflicts.push(InstallConflict {
+                    path: path.clone(),
+                    code: "invalid_kernel_domain".into(),
+                    message: message.clone(),
+                });
+                existing_lock
+                    .blocks
+                    .get(&lock_key)
+                    .map(|prev| prev.used_kernel_port)
+                    .unwrap_or(false)
+            }
+            KernelPortDecision::IncompatiblePort { path, message } => {
+                preflight_blocked = true;
+                conflicts.push(InstallConflict {
+                    path: path.clone(),
+                    code: "incompatible_kernel_port".into(),
+                    message: message.clone(),
+                });
+                existing_lock
+                    .blocks
+                    .get(&lock_key)
+                    .map(|prev| prev.used_kernel_port)
+                    .unwrap_or(false)
+            }
+        };
+
+        // Fail closed on in-place `used_kernel_port` drift in BOTH directions (standalone ->
+        // kernel appears, or kernel -> kernel disappears) before writing any files so obsolete
+        // local domain crates or kernel dependencies are never orphaned silently.
+        if let Some(prev) = existing_lock.blocks.get(&lock_key)
+            && prev.used_kernel_port != use_kernel_port
+        {
+            preflight_blocked = true;
+            let transition = if use_kernel_port {
+                "standalone local domain crate -> shared-kernel-domain reuse"
+            } else {
+                "shared-kernel-domain reuse -> standalone local domain crate"
+            };
+            conflicts.push(InstallConflict {
+                path: LOCK_REL_PATH.into(),
+                code: "kernel_port_mismatch".into(),
+                message: format!(
+                    "block '{}' is already installed on '{}' with used_kernel_port={}; refusing silent switch ({transition}) without explicit removal/migration because obsolete crates or workspace dependencies would be orphaned",
+                    block.id, request.target, prev.used_kernel_port
+                ),
+            });
+        }
+
+        if preflight_blocked {
+            continue;
+        }
 
         let needs_distribution = (!use_kernel_port && !block.port_copy_files.is_empty())
             || match mode {
@@ -229,7 +293,7 @@ pub fn plan_install(
             {
                 new_ws_deps.push(WorkspaceDepSpec::LocalPath {
                     name: "shared-kernel-domain".to_string(),
-                    rel_path: "../contracts/crates/shared/kernel/domain".to_string(),
+                    rel_path: relative_path_to_canonical_kernel(&ws_root),
                 });
             }
             "shared-kernel-domain".to_string()
@@ -607,55 +671,57 @@ pub fn plan_install(
         .map(|p| p.block_id.clone())
         .collect();
 
-    // Non-destructive patch of <ws_root>/Cargo.toml
-    let ws_cargo_path = format!("{ws_root}/Cargo.toml");
-    let old_ws_cargo = workspace.read_file(&ws_cargo_path)?.ok_or_else(|| {
-        HachiError::InvalidManifest(format!(
-            "consumer workspace manifest '{ws_cargo_path}' not found"
-        ))
-    })?;
-    let new_ws_cargo = workspace.patch_cargo_workspace_non_destructive(
-        &old_ws_cargo,
-        &new_members,
-        &new_ws_deps,
-    )?;
-    push_file_op(
-        &mut operations,
-        digest,
-        ws_cargo_path,
-        &request.target,
-        Some(&old_ws_cargo),
-        new_ws_cargo,
-        &resolved_ids,
-    );
+    if !resolved_packages.is_empty() {
+        // Non-destructive patch of <ws_root>/Cargo.toml
+        let ws_cargo_path = format!("{ws_root}/Cargo.toml");
+        let old_ws_cargo = workspace.read_file(&ws_cargo_path)?.ok_or_else(|| {
+            HachiError::InvalidManifest(format!(
+                "consumer workspace manifest '{ws_cargo_path}' not found"
+            ))
+        })?;
+        let new_ws_cargo = workspace.patch_cargo_workspace_non_destructive(
+            &old_ws_cargo,
+            &new_members,
+            &new_ws_deps,
+        )?;
+        push_file_op(
+            &mut operations,
+            digest,
+            ws_cargo_path,
+            &request.target,
+            Some(&old_ws_cargo),
+            new_ws_cargo,
+            &resolved_ids,
+        );
 
-    // Non-destructive patch of <ws_root>/dependency-owners.toml
-    let owners_path = format!("{ws_root}/dependency-owners.toml");
-    let old_owners = workspace.read_file(&owners_path)?;
-    let new_owners_text =
-        workspace.patch_dependency_owners_non_destructive(old_owners.as_deref(), &new_owners)?;
-    push_file_op(
-        &mut operations,
-        digest,
-        owners_path,
-        &request.target,
-        old_owners.as_deref(),
-        new_owners_text,
-        &resolved_ids,
-    );
+        // Non-destructive patch of <ws_root>/dependency-owners.toml
+        let owners_path = format!("{ws_root}/dependency-owners.toml");
+        let old_owners = workspace.read_file(&owners_path)?;
+        let new_owners_text = workspace
+            .patch_dependency_owners_non_destructive(old_owners.as_deref(), &new_owners)?;
+        push_file_op(
+            &mut operations,
+            digest,
+            owners_path,
+            &request.target,
+            old_owners.as_deref(),
+            new_owners_text,
+            &resolved_ids,
+        );
 
-    // Update .hachi/blocks.lock.toml
-    let old_lock_text = workspace.read_file(LOCK_REL_PATH)?;
-    let new_lock_text = workspace.render_lock(&updated_lock)?;
-    push_file_op(
-        &mut operations,
-        digest,
-        LOCK_REL_PATH.into(),
-        "_cross_target",
-        old_lock_text.as_deref(),
-        new_lock_text,
-        &resolved_ids,
-    );
+        // Update .hachi/blocks.lock.toml
+        let old_lock_text = workspace.read_file(LOCK_REL_PATH)?;
+        let new_lock_text = workspace.render_lock(&updated_lock)?;
+        push_file_op(
+            &mut operations,
+            digest,
+            LOCK_REL_PATH.into(),
+            "_cross_target",
+            old_lock_text.as_deref(),
+            new_lock_text,
+            &resolved_ids,
+        );
+    }
 
     let mut plan = BlockInstallPlan {
         target: request.target.clone(),

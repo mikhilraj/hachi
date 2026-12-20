@@ -3,8 +3,8 @@
 use crate::catalog_fs::read_dir_string_optional;
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
-    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, LocalCrateObserved,
-    OwnerEntryObserved, OwnerEntrySpec, WorkspaceDepObserved, WorkspaceDepSpec,
+    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, KernelManifestObserved,
+    LocalCrateObserved, OwnerEntryObserved, OwnerEntrySpec, WorkspaceDepObserved, WorkspaceDepSpec,
     WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
@@ -74,11 +74,11 @@ impl WorkspaceStore for FsWorkspaceStore {
     fn scan_local_owners(&self, target: Option<&str>) -> Result<WorkspaceLocalView> {
         let mut view = WorkspaceLocalView::default();
 
-        // Check cross-workspace contracts kernel crate first.
-        let contracts_kernel = self
-            .repo_root
-            .join("contracts/crates/shared/kernel/domain/Cargo.toml");
-        if contracts_kernel.is_file() {
+        // Check canonical cross-workspace contracts kernel crate with exact package name check.
+        if let Some(kernel_manifest) = self.inspect_canonical_kernel_manifest()?
+            && kernel_manifest.parse_error.is_none()
+            && kernel_manifest.package_name.as_deref() == Some("shared-kernel-domain")
+        {
             view.has_shared_kernel_domain = true;
             view.owners.push(LocalOwner {
                 target: "_cross_target".into(),
@@ -98,7 +98,7 @@ impl WorkspaceStore for FsWorkspaceStore {
             if !ws_dir.is_dir() {
                 continue;
             }
-            // Also detect `shared-kernel-domain` in `<ws>/Cargo.toml [workspace.dependencies]`.
+            // Read workspace dependency aliases without blindly trusting a `shared-kernel-domain` key.
             let ws_cargo_path = ws_dir.join("Cargo.toml");
             let mut ws_aliases: BTreeMap<String, String> = BTreeMap::new();
             if let Ok(raw) = fs::read_to_string(&ws_cargo_path)
@@ -108,9 +108,6 @@ impl WorkspaceStore for FsWorkspaceStore {
                     .and_then(|w| w.get("dependencies"))
                     .and_then(|d| d.as_table())
             {
-                if deps.contains_key("shared-kernel-domain") {
-                    view.has_shared_kernel_domain = true;
-                }
                 for (key, item) in deps.iter() {
                     if let Some(pkg) = item
                         .as_table_like()
@@ -621,6 +618,43 @@ impl WorkspaceStore for FsWorkspaceStore {
         }
 
         Ok(snap)
+    }
+
+    fn inspect_canonical_kernel_manifest(&self) -> Result<Option<KernelManifestObserved>> {
+        let rel = "contracts/crates/shared/kernel/domain/Cargo.toml";
+        let Some(raw) = self.read_file(rel)? else {
+            return Ok(None);
+        };
+        match raw.parse::<toml::Table>() {
+            Ok(table) => {
+                let (pkg, edges) = parse_crate_package_and_edges(&table);
+                let lib_path = table
+                    .get("lib")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|lib| lib.get("path"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string);
+                let build_dep_labels: Vec<String> = edges
+                    .iter()
+                    .filter(|e| e.kind == CrateDepKind::Build)
+                    .map(|e| match &e.target_cfg {
+                        Some(cfg) => format!("target.'{cfg}'.{}:{}", e.kind.as_str(), e.key),
+                        None => format!("{}:{}", e.kind.as_str(), e.key),
+                    })
+                    .collect();
+                Ok(Some(KernelManifestObserved {
+                    package_name: pkg.name,
+                    lib_path,
+                    has_build_deps: !build_dep_labels.is_empty(),
+                    build_dep_labels,
+                    parse_error: None,
+                }))
+            }
+            Err(err) => Ok(Some(KernelManifestObserved {
+                parse_error: Some(err.to_string()),
+                ..Default::default()
+            })),
+        }
     }
 }
 
