@@ -8,7 +8,14 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
+
+if __package__:
+    from . import test_goose_runtime as runtime, test_goose_sdk_backend as examples
+else:
+    import test_goose_runtime as runtime
+    import test_goose_sdk_backend as examples
 
 
 STACK = Path(__file__).resolve().parents[2]
@@ -199,6 +206,95 @@ extern "lib" { fn native_call(); }
 ''',
             "goose-runtime/modules/shared/time/presentation/clock.build": "",
         }, [f"{path}:{line}:" for line in (1, 2, 3, 5)] + ["presentation/clock.build:1:"])
+
+    def test_rendered_owners_and_root_links(self):
+        for tree in ("modules", "shared"):
+            with self.subTest(tree=tree), tempfile.TemporaryDirectory() as d:
+                tmp = Path(d)
+                runtime.materialize(tmp, tree, native=True, entry=True)
+                for target in ("goose-sdk", "goose-backend"):
+                    examples.materialize(tmp, target, tree)
+                files = {p.relative_to(tmp).as_posix(): p.read_text() for p in tmp.rglob("*.goose")}
+                for target in ("goose-sdk", "goose-backend", "goose-runtime"):
+                    for path in (STACK / target / "code-structures/goose/composition_root").glob("*.toml"):
+                        if sidecar := tomllib.loads(path.read_text()).get("build_sidecar"):
+                            files[target + "/" + sidecar["filename"]] = sidecar["content"]
+                self.check(files)
+
+    def test_known_bindings_follow_the_c_symbol(self):
+        sdk = "goose-sdk/modules/books/infrastructure/client.goose"
+        web = "goose-backend/modules/shared/web/infrastructure/server.goose"
+        storage = "goose-runtime/modules/shared/storage/infrastructure/store.goose"
+        self.check({
+            "goose-sdk/sdk.goose": 'import modules.books.infrastructure.client;\n'
+                                   'extern fn version() -> i32 = "curl_version_num";\n',
+            sdk: r'''extern /* split */ fn fetch(
+    id: const u8[:],
+) -> i32 = "demo_http_fetch_resource_state";
+extern "libsqlite3.so.0" { fn sqlite3_open(); fn sqlite3_close(); }
+extern "custom" { fn decode() = "yyjson_read"; }
+extern fn curl_alias() = "project_local";
+extern fn metrics_record();
+fn example() { let s = "curl_easy_init"; }
+/* extern fn sqlite3_open_v2(); */
+extern fn transfer() = "\x63url_multi_init";
+extern fn encoded() = """
+    yyjson_write
+    """;
+''',
+            "goose-backend/main.goose": 'import modules.shared.web.infrastructure.server;\n'
+                                        'extern fn PQconnectdb();\nfn main() {}\n',
+            web: 'extern fn serve() = "gs_h2o_next_archive";\nextern fn yyjson_write();\n',
+            "goose-runtime/main.goose": 'import modules.shared.storage.infrastructure.store;\n'
+                                        'extern fn persist() = "gs_host_store_open";\nfn main() {}\n',
+            storage: 'extern "uv_run" fn run_loop();\nextern fn read() = """gs_host_uv_next""";\n'
+                     'extern fn sqlite3_libversion_number() -> i32;\n',
+        }, [
+            "goose-sdk/sdk.goose:2: Goose curl binding belongs in modules/shared/transport/infrastructure",
+            f"{sdk}:1: Goose curl binding",
+            f"{sdk}:4: Goose sqlite3 binding",
+            f"{sdk}:5: Goose yyjson binding",
+            f"{sdk}:10: Goose curl binding",
+            f"{sdk}:11: Goose yyjson binding",
+            "goose-backend/main.goose:2: Goose pq binding",
+            f"{web}:1: Goose h2o binding belongs in modules/shared/web/presentation",
+            f"{web}:2: Goose yyjson binding",
+            "goose-runtime/main.goose:2: Goose sqlite3 binding",
+            f"{storage}:1: Goose uv binding",
+            f"{storage}:2: Goose uv binding",
+        ])
+
+    def test_sidecar_links_and_private_libraries(self):
+        self.check({
+            "goose-sdk/modules/shared/storage/infrastructure/driver.build":
+                'c_libs = ["sqlite3", "private"]; // "curl"\nc_libs_linux = ["curl"];\n',
+            "goose-backend/modules/books/presentation/endpoint.build":
+                'c_sources = ["pq.c"];\ndylibs_macos = ["db=libpq.dylib"];\n',
+            "goose-runtime/modules/books/infrastructure/store.build":
+                'c_libs = [\n "sqlite3", "uv"\n];\n',
+            "goose-runtime/modules/shared/gateway/infrastructure/wire.build":
+                'c_libs = ["uv", "yyjson"];\n',
+        }, ["driver.build:2: Goose curl binding", "endpoint.build:2: Goose pq binding",
+            "store.build:2: Goose sqlite3 binding", "store.build:2: Goose uv binding"])
+
+    def test_modules_cannot_import_composition(self):
+        self.check({
+            "goose-sdk/sdk.goose": "import modules.books.api.surface;\nfn main() {}\n",
+            "goose-sdk/modules/books/api/surface.goose": "import .sdk;\nimport sdk;\n",
+            "goose-sdk/modules/books/api/sdk.goose": "// Local helper.\n",
+            "goose-backend/main.goose": "import modules.books.application.run;\nfn main() {}\n",
+            "goose-backend/modules/books/application/run.goose": "import src.bootstrap.wiring;\n",
+            "goose-backend/src/bootstrap/wiring.goose": "// Composition.\n",
+            "goose-runtime/main.goose": "import modules.shared.books.domain.model;\nfn main() {}\n",
+            "goose-runtime/modules/shared/books/domain/model.goose":
+                "import main;\nimport src.wiring.wiring;\nimport src.runtime;\n",
+            "goose-runtime/src/wiring/wiring.goose": "// Wiring.\n",
+            "goose-runtime/src/runtime.goose": "// Umbrella.\n",
+        }, [f"{location}: forbidden Goose import of composition root {entry}" for location, entry in (
+            ("surface.goose:2", "sdk"), ("run.goose:1", "src.bootstrap.wiring"),
+            ("model.goose:1", "main"), ("model.goose:2", "src.wiring.wiring"),
+            ("model.goose:3", "src.runtime"),
+        )])
 
 
 if __name__ == "__main__":

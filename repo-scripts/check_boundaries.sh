@@ -12074,11 +12074,50 @@ LC_ALL=C awk '
     if (parts[1] != "modules") return ""
     return parts[2] == "shared" ? "shared/" parts[3] : parts[2]
   }
+  # Match the linked symbol, not a local alias. Ordinary first-party
+  # helpers have no inferred third-party owner.
+  function binding(name) {
+    if (name ~ /^(gs_)?h2o_/) return "h2o"
+    if (name ~ /^(PQ[a-z]|(gs_)?libpq_|gs_(open|close)_archive_pool$)/) return "pq"
+    if (name ~ /^(gs_)?yyjson_/) return "yyjson"
+    if (name ~ /^(sqlite3_|gs_host_store_)/) return "sqlite3"
+    if (name ~ /^(uv_|gs_host_uv_)/) return "uv"
+    if (name ~ /^curl_/ || target == "goose-sdk" && name ~ /_(http_fetch_resource_state|transport_probe)$/)
+      return "curl"
+    return ""
+  }
+  function library(name) {
+    sub(/^.*[=\/]/, "", name)
+    sub(/^lib/, "", name)
+    sub(/(\.[0-9]+)*\.(so(\.[0-9]+)*|dylib|dll)$/, "", name)
+    return name
+  }
+  function check_owner(lib, line,    expected) {
+    if (target == "goose-backend") {
+      if (lib == "pq") expected = "shared/db/infrastructure"
+      if (lib == "h2o") expected = "shared/web/presentation"
+      if (lib == "yyjson") {
+        if (mod == "shared/json" && src ~ /^(infrastructure|presentation)$/) return
+        expected = "shared/json/{infrastructure,presentation}"
+      }
+    } else {
+      if (lib == "sqlite3") expected = "shared/storage/infrastructure"
+      if (target == "goose-runtime" && lib ~ /^(uv|yyjson)$/) expected = "shared/gateway/infrastructure"
+      if (target == "goose-sdk" && lib == "curl") expected = "shared/transport/infrastructure"
+      if (target == "goose-sdk" && lib == "yyjson") expected = "shared/contracts/infrastructure"
+    }
+    if (expected != "" && mod "/" src != expected)
+      fail(line, "Goose " lib " binding belongs in modules/" expected)
+  }
   function edge(imp, ln,    dst, to, owner) {
     if (imp == "os" && !local_os[target]) {
       os_import[target] = 1
       own_os[file] = 1
       if (portable) fail(ln, "OS import forbidden in portable " target " " src)
+      return
+    }
+    if (src && (target,imp) in composition) {
+      fail(ln, "forbidden Goose import of composition root " imp " from " src)
       return
     }
     if (imp !~ /^modules\./) return
@@ -12099,16 +12138,56 @@ LC_ALL=C awk '
                src == "application" && owner != "shared/core")))
       fail(ln, "forbidden cross-module Goose import " mod " -> " owner " via " imp)
   }
-  # A program imports os once for all of its files. Check direct calls too.
-  function token(t,    host) {
+  # Hexadecimal escapes can spell an identifier in a quoted Goose string.
+  # Raw strings have no escapes. Keep only the identifier line in those.
+  function literal(value,    hex, out, hi, lo) {
+    if (!(links || foreign && (prev == "extern" || prev == "="))) return
+    if (!raw) {
+      hex = "0123456789abcdef"
+      while (match(value, /\\x[[:xdigit:]][[:xdigit:]]/)) {
+        hi = index(hex, tolower(substr(value, RSTART + 2, 1))) - 1
+        lo = index(hex, tolower(substr(value, RSTART + 3, 1))) - 1
+        out = out substr(value, 1, RSTART - 1) sprintf("%c", 16 * hi + lo)
+        value = substr(value, RSTART + 4)
+      }
+      value = out value
+    }
+    if (links) check_owner(library(value), ln)
+    else symbol = value
+  }
+  function token(t,    host, lib) {
+    if (sidecar) {
+      if (t == ";") links = 0
+      else if (t ~ /^(c_libs|dylibs)(_(linux|macos|windows))?$/) links = 1
+      return
+    }
     if (start) {
       if (t == ";") { edge(imp, start); start = 0 }
       else imp = imp t
     } else if (t == "import") {
       start = ln
       imp = ""
-    } else if (t == "extern" && pure) {
-      fail(ln, "extern FFI declaration forbidden in pure Goose " target " " src)
+    } else if (t == "extern") {
+      if (pure) fail(ln, "extern FFI declaration forbidden in pure Goose " target " " src)
+      else foreign = ln
+    } else if (foreign || dynamic) {
+      # extern fn F(...) [= "symbol"]; or extern "library" { fn F(...); }
+      # The legacy extern "symbol" fn form also supplies an explicit name.
+      if (t == "{") {
+        dynamic = library(symbol)
+        check_owner(dynamic, foreign)
+        foreign = 0
+        symbol = ""
+      } else if (t == "}") dynamic = ""
+      else if (t == "fn" && dynamic) foreign = ln
+      else if (prev == "fn" && symbol == "") symbol = t
+      else if (t == ";") {
+        lib = binding(symbol)
+        if (lib != dynamic) check_owner(lib, foreign)
+        foreign = 0
+        symbol = ""
+      }
+    # A program imports os once for all of its files. Check direct calls too.
     } else if (portable && t == "(" && !declaration) {
       host = prev ~ /^(thread_spawn|thread_spawn_contained|thread_wait|hardware_threads)$/
       if (host) fail(ln, "thread call " prev " forbidden in portable " target " " src)
@@ -12128,7 +12207,14 @@ LC_ALL=C awk '
     while (length(s)) {
       if (raw) {
         pos = index(s, "\"\"\"")
-        if (!pos) return
+        if (!pos) {
+          if (foreign || links) {
+            raw_name = s
+            sub(/^[[:space:]]*/, "", raw_name)
+          }
+          return
+        }
+        literal(raw_name != "" ? raw_name : substr(s, 1, pos - 1))
         s = substr(s, pos + 3)
         raw = 0
       } else if (depth) {
@@ -12137,8 +12223,13 @@ LC_ALL=C awk '
         s = substr(s, RSTART + 2)
       } else if (s ~ /^\/\//) return
       else if (s ~ /^\/\*/) { depth++; s = substr(s, 3) }
-      else if (s ~ /^"""/) { raw = 1; s = substr(s, 4) }
-      else if (match(s, /^[[:space:]]+|^"([^"\\]|\\.)*"|^\047([^\047\\]|\\.)*\047/))
+      else if (s ~ /^"""/) { raw = 1; raw_name = ""; s = substr(s, 4) }
+      else if (match(s, /^"([^"\\]|\\.)*"/)) {
+        c = substr(s, 2, RLENGTH - 2)
+        s = substr(s, RLENGTH + 1)
+        literal(c)
+      }
+      else if (match(s, /^[[:space:]]+|^\047([^\047\\]|\\.)*\047/))
         s = substr(s, RLENGTH + 1)
       else {
         match(s, /^[[:alnum:]_]+|^./)
@@ -12150,6 +12241,16 @@ LC_ALL=C awk '
   }
   NR == FNR {
     if ($0 ~ /^goose-[^\/]+\/os\.goose$/) local_os[substr($0, 1, index($0, "/") - 1)] = 1
+    if ($0 ~ /^goose-sdk\/sdk\.goose$/ ||
+        $0 ~ /^goose-(backend|runtime)\/main\.goose$/ ||
+        $0 ~ /^goose-backend\/src\/bootstrap\/.*\.goose$/ ||
+        $0 ~ /^goose-runtime\/src\/(runtime|wiring\/.*)\.goose$/) {
+      split($0, path, "/")
+      entry = substr($0, length(path[1]) + 2)
+      sub(/\.goose$/, "", entry)
+      gsub(/\//, ".", entry)
+      composition[path[1],entry] = 1
+    }
     next
   }
   {
@@ -12157,16 +12258,19 @@ LC_ALL=C awk '
     target = substr(file, 1, index(file, "/") - 1)
     split(substr(file, length(target) + 2), path, "/")
     src = layer(path)
-    if (!src && !/^goose-[^\/]+\/(main|sdk|src\/.*)\.goose$/) next
+    if (!src && !/^goose-[^\/]+\/([^\/]+|src\/.*)\.(goose|build)$/) next
     mod = goose_owner(path)
     pure = src ~ /^(domain|application|kernel|api)$/ || (target == "goose-runtime" && src == "presentation")
     portable = pure && target != "goose-backend"
-    if (file ~ /\.build$/) {
-      if (pure) fail(1, "C-interop .build sidecar forbidden in pure Goose " target " " src)
+    sidecar = file ~ /\.build$/
+    if (sidecar && pure) {
+      fail(1, "C-interop .build sidecar forbidden in pure Goose " target " " src)
       next
     }
-    depth = raw = start = ln = declaration = 0
-    prev = ""
+    # The root sidecar aggregates the registered owners at link time.
+    if (sidecar && /^(goose-sdk\/sdk|goose-(backend|runtime)\/main)\.build$/) next
+    depth = raw = start = ln = declaration = foreign = links = 0
+    dynamic = symbol = prev = ""
     while ((status = getline text < file) > 0) { ln++; scan(text) }
     if (status < 0) exit 1
     close(file)
