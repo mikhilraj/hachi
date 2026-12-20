@@ -4,11 +4,70 @@
 
 use crate::glob::{CargoGlob, is_excluded_path};
 use crate::kernel::{CANONICAL_KERNEL_DIR, CANONICAL_KERNEL_PKG, normalize_joined_rel_path};
-use crate::ports::{CrateDepKind, CrateDepObserved, WorkspaceDepObserved, WorkspaceWiringSnapshot};
-use blocks_domain::model::LocalOwner;
+use crate::ports::{
+    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, WorkspaceDepObserved, WorkspaceWiringSnapshot,
+};
+use blocks_domain::model::{InstallMode, LocalOwner, ReferenceSpec, join_workspace_rel_path};
 use blocks_domain::semver::msrv_compatible;
 use shared_kernel_domain::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Computes the canonical sorted dependency edges for a catalog-managed owning crate
+/// (`crates/shared/<slot>/<layer>/Cargo.toml`). Shared identically by `install.rs` and
+/// `verify.rs` so canonical manifest bytes never diverge.
+pub(crate) fn canonical_infra_dep_edges(
+    domain_pkg_name: &str,
+    mode: InstallMode,
+    ref_spec: Option<&ReferenceSpec>,
+    enabled_features: &BTreeSet<String>,
+) -> Vec<CrateDepEdgeSpec> {
+    let mut edges = vec![CrateDepEdgeSpec {
+        workspace_key: domain_pkg_name.to_string(),
+        features: Vec::new(),
+        target_cfg: None,
+    }];
+    if mode == InstallMode::Reference
+        && let Some(spec) = ref_spec
+    {
+        let mut normal_feats = Vec::new();
+        let mut target_feats: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for feat in enabled_features {
+            if let Some(cfg) = spec.target_gated_features.get(feat) {
+                target_feats
+                    .entry(cfg.clone())
+                    .or_default()
+                    .push(feat.clone());
+            } else {
+                normal_feats.push(feat.clone());
+            }
+        }
+        edges.push(CrateDepEdgeSpec {
+            workspace_key: spec.package_name.clone(),
+            features: normal_feats,
+            target_cfg: None,
+        });
+        for (cfg, feats) in target_feats {
+            edges.push(CrateDepEdgeSpec {
+                workspace_key: spec.package_name.clone(),
+                features: feats,
+                target_cfg: Some(cfg),
+            });
+        }
+    }
+    edges
+}
+
+fn ws_cargo_manifest_path(ws_root: &str) -> String {
+    join_workspace_rel_path(ws_root, "Cargo.toml")
+}
+
+fn member_cargo_manifest_path(ws_root: &str, member: &str) -> String {
+    if member == "." {
+        ws_cargo_manifest_path(ws_root)
+    } else {
+        join_workspace_rel_path(ws_root, &format!("{member}/Cargo.toml"))
+    }
+}
 
 /// Expected pinned external source coordinates for a `reference`-mode block dependency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,14 +111,15 @@ pub(crate) fn validate_effective_workspace_msrv(
     wiring: &WorkspaceWiringSnapshot,
 ) -> Vec<String> {
     let mut issues = Vec::new();
+    let ws_cargo = ws_cargo_manifest_path(ws_root);
     if let Some(ws_msrv) = wiring.workspace_package.rust_version.as_deref() {
         match msrv_compatible(required_msrv, ws_msrv) {
             Ok(true) => {}
             Ok(false) => issues.push(format!(
-                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' is lower than block '{block_id}' required MSRV '{required_msrv}'"
+                "{ws_cargo} [workspace.package].rust-version '{ws_msrv}' is lower than block '{block_id}' required MSRV '{required_msrv}'"
             )),
             Err(err) => issues.push(format!(
-                "{ws_root}/Cargo.toml [workspace.package].rust-version '{ws_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
+                "{ws_cargo} [workspace.package].rust-version '{ws_msrv}' could not be compared against MSRV '{required_msrv}': {err}"
             )),
         }
     }
@@ -72,11 +132,7 @@ pub(crate) fn validate_effective_workspace_msrv(
         let Some(explicit_msrv) = pkg.rust_version.as_deref() else {
             continue;
         };
-        let manifest_label = if member == "." {
-            format!("{ws_root}/Cargo.toml [package]")
-        } else {
-            format!("{ws_root}/{member}/Cargo.toml [package]")
-        };
+        let manifest_label = format!("{} [package]", member_cargo_manifest_path(ws_root, member));
         match msrv_compatible(required_msrv, explicit_msrv) {
             Ok(true) => {}
             Ok(false) => issues.push(format!(
@@ -106,7 +162,10 @@ pub(crate) fn validate_reference_workspace_dep(
     obs: &WorkspaceDepObserved,
 ) -> Vec<String> {
     let mut issues = Vec::new();
-    let prefix = format!("{ws_root}/Cargo.toml [workspace.dependencies].{ref_pkg}");
+    let prefix = format!(
+        "{} [workspace.dependencies].{ref_pkg}",
+        ws_cargo_manifest_path(ws_root)
+    );
 
     if !obs.invalid_keys.is_empty() {
         issues.push(format!(
@@ -150,9 +209,9 @@ pub(crate) fn validate_reference_workspace_dep(
             obs.registry_index
         ));
     }
-    if !obs.features.is_empty() {
+    if !obs.features.is_empty() || obs.has_features_key {
         issues.push(format!(
-            "{prefix} must not enable features workspace-wide ({:?}); only the single owning crate controls optional features for '{block_id}'",
+            "{prefix} must not declare features workspace-wide ({:?}); only the single owning crate controls optional features for '{block_id}'",
             obs.features
         ));
     }
@@ -236,11 +295,7 @@ pub(crate) fn validate_reference_crate_edges(
     let mut owner_normal_edges: Vec<&CrateDepObserved> = Vec::new();
 
     for (member, edges) in &wiring.crate_dep_edges {
-        let member_manifest = if member == "." {
-            format!("{ws_root}/Cargo.toml")
-        } else {
-            format!("{ws_root}/{member}/Cargo.toml")
-        };
+        let member_manifest = member_cargo_manifest_path(ws_root, member);
         for edge in edges {
             let resolved = resolve_edge_crate_name(edge, wiring);
             if resolved != ref_pkg_norm {
@@ -292,7 +347,7 @@ pub(crate) fn validate_reference_crate_edges(
         }
     }
 
-    let owner_manifest = format!("{ws_root}/{owner_path}/Cargo.toml");
+    let owner_manifest = member_cargo_manifest_path(ws_root, owner_path);
     if require_owner_edge_present && owner_normal_edges.is_empty() {
         issues.push((
             owner_manifest.clone(),
@@ -376,6 +431,9 @@ pub(crate) fn validate_owner_registry_conflicts(
     ws_root: &str,
     block_id: &str,
     owner_key: &str,
+    expected_crate_path: &str,
+    expected_package: &str,
+    expected_mode: &str,
     expected_owns: &BTreeSet<String>,
     incompatible_externals: &[String],
     ref_pkg: Option<&str>,
@@ -383,7 +441,7 @@ pub(crate) fn validate_owner_registry_conflicts(
     strict_must_exist: bool,
 ) -> Vec<(String, String, String)> {
     let mut issues = Vec::new();
-    let owners_path = format!("{ws_root}/dependency-owners.toml");
+    let owners_path = join_workspace_rel_path(ws_root, "dependency-owners.toml");
 
     match wiring.owner_entries.get(owner_key) {
         Some(owner) => {
@@ -397,14 +455,61 @@ pub(crate) fn validate_owner_registry_conflicts(
                     ),
                 ));
             }
-            if let Some(existing_bid) = owner.block_id.as_deref()
-                && existing_bid != block_id
-            {
+            if owner.crate_path.as_deref() != Some(expected_crate_path) {
                 issues.push((
                     owners_path.clone(),
                     "owner_registry_conflict".into(),
                     format!(
-                        "{owners_path} [owners.{owner_key}] is already managed by block '{existing_bid}', conflicting with '{block_id}'"
+                        "{owners_path} [owners.{owner_key}].crate_path '{:?}' != expected '{expected_crate_path}' for '{block_id}'; refusing to overwrite unrelated owner entry",
+                        owner.crate_path
+                    ),
+                ));
+            }
+            if owner.package.as_deref() != Some(expected_package) {
+                issues.push((
+                    owners_path.clone(),
+                    "owner_registry_conflict".into(),
+                    format!(
+                        "{owners_path} [owners.{owner_key}].package '{:?}' != expected '{expected_package}' for '{block_id}'; refusing to overwrite unrelated owner entry",
+                        owner.package
+                    ),
+                ));
+            }
+            if let Some(existing_bid) = owner.block_id.as_deref() {
+                if existing_bid != block_id {
+                    issues.push((
+                        owners_path.clone(),
+                        "owner_registry_conflict".into(),
+                        format!(
+                            "{owners_path} [owners.{owner_key}] is already managed by block '{existing_bid}', conflicting with '{block_id}'"
+                        ),
+                    ));
+                }
+            } else if strict_must_exist {
+                issues.push((
+                    owners_path.clone(),
+                    "owner_registry_conflict".into(),
+                    format!(
+                        "{owners_path} [owners.{owner_key}].block_id 'None' != expected '{block_id}'"
+                    ),
+                ));
+            }
+            if let Some(existing_mode) = owner.mode.as_deref() {
+                if existing_mode != expected_mode {
+                    issues.push((
+                        owners_path.clone(),
+                        "owner_registry_conflict".into(),
+                        format!(
+                            "{owners_path} [owners.{owner_key}].mode '{existing_mode}' != expected '{expected_mode}' for '{block_id}'"
+                        ),
+                    ));
+                }
+            } else if strict_must_exist {
+                issues.push((
+                    owners_path.clone(),
+                    "owner_registry_conflict".into(),
+                    format!(
+                        "{owners_path} [owners.{owner_key}].mode 'None' != expected '{expected_mode}'"
                     ),
                 ));
             }
@@ -529,20 +634,17 @@ pub(crate) fn validate_incompatible_external_owners(
             if member == owner_path {
                 continue;
             }
-            let member_repo_path = if member == "." {
-                ws_root.to_string()
-            } else {
-                format!("{ws_root}/{member}")
-            };
+            let member_repo_path = join_workspace_rel_path(ws_root, member);
+            let member_manifest = member_cargo_manifest_path(ws_root, member);
             for edge in edges {
                 let resolved = resolve_edge_crate_name(edge, wiring);
                 if resolved == forbidden_norm
                     && reported.insert((forbidden_norm.clone(), member_repo_path.clone()))
                 {
                     issues.push((
-                        format!("{member_repo_path}/Cargo.toml"),
+                        member_manifest.clone(),
                         format!(
-                            "incompatible external owner: '{member_repo_path}/Cargo.toml' depends on '{forbidden}' via '{}' alongside block '{block_id}'",
+                            "incompatible external owner: '{member_manifest}' depends on '{forbidden}' via '{}' alongside block '{block_id}'",
                             format_dep_edge(edge)
                         ),
                     ));
@@ -555,12 +657,36 @@ pub(crate) fn validate_incompatible_external_owners(
     issues
 }
 
+/// Exact canonical predicate for a managed local workspace path dependency: the table must
+/// declare strictly `{ path = "<expected_rel_path>" }` with zero extra, malformed, or empty
+/// keys (including `features = []`). Shared identically by `install`, `verify`, and `kernel`.
+pub(crate) fn is_canonical_local_workspace_dep(
+    obs: &WorkspaceDepObserved,
+    expected_rel_path: &str,
+) -> bool {
+    obs.path.as_deref() == Some(expected_rel_path)
+        && obs.invalid_keys.is_empty()
+        && obs.extra_keys.is_empty()
+        && !obs.has_features_key
+        && obs.features.is_empty()
+        && obs.version.is_none()
+        && obs.git.is_none()
+        && obs.rev.is_none()
+        && obs.branch.is_none()
+        && obs.tag.is_none()
+        && obs.registry.is_none()
+        && obs.registry_index.is_none()
+        && obs.package_alias.is_none()
+        && obs.default_features.is_none()
+}
+
 /// Validates an existing `[workspace.dependencies].<dep_key>` entry for a catalog-managed local
 /// workspace crate (`shared-<slot>-domain` or `shared-<slot>-<layer>`).
 ///
 /// The entry must match the exact canonical `{ path = "<expected_rel_path>" }` with NO
 /// conflicting keys (`version`, `git`, `rev`, `branch`, `tag`, `package`, `registry`,
-/// `registry-index`, `features`, `default-features`, `optional`, or malformed/duplicate keys).
+/// `registry-index`, `features` (including empty `features = []`), `default-features`,
+/// `optional`, extra/unknown keys, or malformed/duplicate keys).
 pub(crate) fn validate_local_workspace_dep(
     ws_root: &str,
     dep_key: &str,
@@ -568,8 +694,14 @@ pub(crate) fn validate_local_workspace_dep(
     block_id: &str,
     obs: &WorkspaceDepObserved,
 ) -> Vec<String> {
+    if is_canonical_local_workspace_dep(obs, expected_rel_path) {
+        return Vec::new();
+    }
     let mut issues = Vec::new();
-    let prefix = format!("{ws_root}/Cargo.toml [workspace.dependencies].{dep_key}");
+    let prefix = format!(
+        "{} [workspace.dependencies].{dep_key}",
+        ws_cargo_manifest_path(ws_root)
+    );
 
     if obs.path.as_deref() != Some(expected_rel_path) {
         issues.push(format!(
@@ -583,6 +715,18 @@ pub(crate) fn validate_local_workspace_dep(
             obs.invalid_keys
         ));
     }
+    if !obs.extra_keys.is_empty() {
+        issues.push(format!(
+            "{prefix} has unexpected extra key(s) ({:?}) conflicting with canonical local path '{expected_rel_path}' for '{block_id}'",
+            obs.extra_keys
+        ));
+    }
+    if obs.has_features_key || !obs.features.is_empty() {
+        issues.push(format!(
+            "{prefix} must not declare 'features' ({:?}) on managed local path dependency '{expected_rel_path}' for '{block_id}'",
+            obs.features
+        ));
+    }
     if obs.version.is_some()
         || obs.git.is_some()
         || obs.rev.is_some()
@@ -591,11 +735,10 @@ pub(crate) fn validate_local_workspace_dep(
         || obs.registry.is_some()
         || obs.registry_index.is_some()
         || obs.package_alias.is_some()
-        || !obs.features.is_empty()
         || obs.default_features.is_some()
     {
         issues.push(format!(
-            "{prefix} has unexpected source/alias/feature override ({obs:?}) conflicting with canonical local path '{expected_rel_path}' for '{block_id}'"
+            "{prefix} has unexpected source/alias/default-features override ({obs:?}) conflicting with canonical local path '{expected_rel_path}' for '{block_id}'"
         ));
     }
 
@@ -622,11 +765,7 @@ pub(crate) fn validate_managed_package_name_collisions(
             let Some(actual_name) = pkg.name.as_deref() else {
                 continue;
             };
-            let member_manifest = if member == "." {
-                format!("{ws_root}/Cargo.toml")
-            } else {
-                format!("{ws_root}/{member}/Cargo.toml")
-            };
+            let member_manifest = member_cargo_manifest_path(ws_root, member);
             if member == expected_member {
                 if actual_name != managed_pkg {
                     issues.push((
@@ -656,11 +795,7 @@ pub(crate) fn validate_managed_package_name_collisions(
             if actual_name.replace('_', "-") == kernel_norm {
                 let norm_dir = normalize_joined_rel_path(ws_root, member);
                 if norm_dir.as_deref() != Some(CANONICAL_KERNEL_DIR) {
-                    let member_manifest = if member == "." {
-                        format!("{ws_root}/Cargo.toml")
-                    } else {
-                        format!("{ws_root}/{member}/Cargo.toml")
-                    };
+                    let member_manifest = member_cargo_manifest_path(ws_root, member);
                     issues.push((
                         member_manifest.clone(),
                         format!(
@@ -696,12 +831,6 @@ pub(crate) fn validate_planned_workspace_glob_conflicts(
     if member_globs.is_empty() {
         return Ok(Vec::new());
     }
-    let exclude_globs: Vec<CargoGlob> = wiring
-        .workspace_excludes
-        .iter()
-        .filter_map(|p| CargoGlob::parse(p).ok())
-        .collect();
-
     let ws_prefix = if ws_root == "." {
         String::new()
     } else {
@@ -715,14 +844,17 @@ pub(crate) fn validate_planned_workspace_glob_conflicts(
             if repo_path.starts_with(".hachi/") {
                 continue;
             }
-            repo_path
+            repo_path.trim_start_matches("./")
         } else {
             let Some(stripped) = repo_path.strip_prefix(&ws_prefix) else {
                 continue;
             };
             stripped
         };
-        let segs: Vec<&str> = rel_file.split('/').filter(|s| !s.is_empty()).collect();
+        let segs: Vec<&str> = rel_file
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
         if segs.len() < 2 {
             continue;
         }
@@ -736,12 +868,12 @@ pub(crate) fn validate_planned_workspace_glob_conflicts(
     }
 
     let mut issues = Vec::new();
-    let ws_cargo_path = format!("{ws_root}/Cargo.toml");
+    let ws_cargo_path = ws_cargo_manifest_path(ws_root);
     for dir_rel in planned_dirs {
-        let seg_refs: Vec<&str> = dir_rel.split('/').collect();
-        if is_excluded_path(&seg_refs, &exclude_globs) {
+        if is_excluded_path(&dir_rel, &wiring.workspace_excludes) {
             continue;
         }
+        let seg_refs: Vec<&str> = dir_rel.split('/').collect();
         if member_globs.iter().any(|g| g.matches_segments(&seg_refs))
             && !planned_cargo_dirs.contains(&dir_rel)
             && !has_existing_cargo(&dir_rel)?
@@ -756,4 +888,48 @@ pub(crate) fn validate_planned_workspace_glob_conflicts(
     }
 
     Ok(issues)
+}
+
+/// Validates that EVERY `[workspace].members` glob matches at least one non-excluded workspace
+/// member (considering both existing `wiring.workspace_members` and `planned_new_members` during
+/// install preview/apply, or strictly existing members during `verify`). Matches Cargo's failure
+/// on unmatched member globs such as `extras/*`.
+pub(crate) fn validate_unmatched_workspace_member_globs(
+    ws_root: &str,
+    wiring: &WorkspaceWiringSnapshot,
+    planned_new_members: &[String],
+) -> Vec<(String, String)> {
+    if wiring.workspace_member_globs.is_empty() {
+        return Vec::new();
+    }
+    let ws_cargo_path = ws_cargo_manifest_path(ws_root);
+    let mut issues = Vec::new();
+    for raw_glob in &wiring.workspace_member_globs {
+        let Ok(glob) = CargoGlob::parse(raw_glob) else {
+            continue;
+        };
+        let matched_any = wiring
+            .workspace_members
+            .iter()
+            .chain(planned_new_members.iter())
+            .any(|member| {
+                if is_excluded_path(member, &wiring.workspace_excludes) {
+                    return false;
+                }
+                let segs: Vec<&str> = member
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect();
+                !segs.is_empty() && glob.matches_segments(&segs)
+            });
+        if !matched_any {
+            issues.push((
+                ws_cargo_path.clone(),
+                format!(
+                    "{ws_cargo_path} [workspace].members glob '{raw_glob}' matched zero workspace members (Cargo rejects unmatched member globs)"
+                ),
+            ));
+        }
+    }
+    issues
 }

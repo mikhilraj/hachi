@@ -29,7 +29,7 @@ use crate::ports::{
     KernelTraitItem, KernelType, KernelUseEdge, KernelUseTarget, WorkspaceStore,
     WorkspaceWiringSnapshot,
 };
-use blocks_domain::model::BlockManifest;
+use blocks_domain::model::{BlockManifest, join_workspace_rel_path};
 use shared_kernel_domain::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -171,37 +171,27 @@ pub fn evaluate_kernel_port(
     }
 
     // 1. Validate `[workspace.dependencies].shared-kernel-domain` whenever declared.
+    let ws_cargo_path = join_workspace_rel_path(ws_root, "Cargo.toml");
     if let Some(obs) = ws_dep {
-        let ws_cargo_path = format!("{ws_root}/Cargo.toml");
         let resolved = obs
             .path
             .as_deref()
             .and_then(|p| normalize_joined_rel_path(ws_root, p));
         if resolved.as_deref() != Some(CANONICAL_KERNEL_DIR) {
             return Ok(KernelPortDecision::InvalidConfig {
-                path: ws_cargo_path,
+                path: ws_cargo_path.clone(),
                 message: format!(
-                    "{ws_root}/Cargo.toml [workspace.dependencies].{CANONICAL_KERNEL_PKG} path '{:?}' does not resolve to canonical '{CANONICAL_KERNEL_DIR}'",
+                    "{ws_cargo_path} [workspace.dependencies].{CANONICAL_KERNEL_PKG} path '{:?}' does not resolve to canonical '{CANONICAL_KERNEL_DIR}'",
                     obs.path
                 ),
             });
         }
-        if obs.git.is_some()
-            || obs.rev.is_some()
-            || obs.branch.is_some()
-            || obs.tag.is_some()
-            || obs.version.is_some()
-            || obs.registry.is_some()
-            || obs.registry_index.is_some()
-            || obs.package_alias.is_some()
-            || obs.default_features.is_some()
-            || !obs.features.is_empty()
-            || !obs.invalid_keys.is_empty()
-        {
+        let raw_path = obs.path.as_deref().unwrap_or_default();
+        if !crate::validation::is_canonical_local_workspace_dep(obs, raw_path) {
             return Ok(KernelPortDecision::InvalidConfig {
-                path: ws_cargo_path,
+                path: ws_cargo_path.clone(),
                 message: format!(
-                    "{ws_root}/Cargo.toml [workspace.dependencies].{CANONICAL_KERNEL_PKG} has unexpected source/alias/feature override ({obs:?})"
+                    "{ws_cargo_path} [workspace.dependencies].{CANONICAL_KERNEL_PKG} has unexpected source/alias/feature override ({obs:?})"
                 ),
             });
         }
@@ -213,7 +203,7 @@ pub fn evaluate_kernel_port(
         return Ok(KernelPortDecision::InvalidConfig {
             path: kernel_cargo_path,
             message: format!(
-                "{ws_root}/Cargo.toml references '{CANONICAL_KERNEL_PKG}' but canonical '{CANONICAL_KERNEL_DIR}/Cargo.toml' is missing"
+                "{ws_cargo_path} references '{CANONICAL_KERNEL_PKG}' but canonical '{CANONICAL_KERNEL_DIR}/Cargo.toml' is missing"
             ),
         });
     };

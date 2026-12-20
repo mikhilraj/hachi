@@ -254,7 +254,7 @@ pub struct WorkspaceWiringSnapshot {
     pub workspace_members: Vec<String>,
     /// Validated raw `[workspace].members` glob patterns (e.g. `"crates/*"`).
     pub workspace_member_globs: Vec<String>,
-    /// Validated raw `[workspace].exclude` patterns.
+    /// Validated literal normalized `[workspace].exclude` directory paths.
     pub workspace_excludes: Vec<String>,
     pub workspace_package: WorkspacePackageFields,
     pub workspace_dep_keys: BTreeMap<String, WorkspaceDepObserved>,
@@ -299,6 +299,10 @@ pub struct WorkspaceDepObserved {
     pub package_alias: Option<String>,
     pub default_features: Option<bool>,
     pub features: Vec<String>,
+    /// True whenever the raw `features` key is present (even if `features = []`).
+    pub has_features_key: bool,
+    /// Unrecognized or extra keys present on the workspace dependency table.
+    pub extra_keys: Vec<String>,
     /// Source/alias/feature keys whose TOML value type was malformed (fail-closed).
     pub invalid_keys: Vec<String>,
 }
@@ -348,9 +352,8 @@ pub trait WorkspaceStore {
         members: &[String],
         workspace_deps: &[WorkspaceDepSpec],
     ) -> Result<String>;
-    fn render_or_patch_crate_cargo_toml(
+    fn render_canonical_crate_cargo_toml(
         &self,
-        existing_cargo_toml: Option<&str>,
         package_name: &str,
         lib_name: &str,
         ws_package: &WorkspacePackageFields,

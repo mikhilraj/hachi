@@ -3,18 +3,18 @@
 use crate::kernel::{
     KernelPortDecision, evaluate_kernel_port_for_block, relative_path_to_canonical_kernel,
 };
-use crate::ports::{
-    CatalogStore, CrateDepEdgeSpec, DigestPort, OwnerEntrySpec, WorkspaceDepSpec, WorkspaceStore,
-};
+use crate::ports::{CatalogStore, DigestPort, OwnerEntrySpec, WorkspaceDepSpec, WorkspaceStore};
 use crate::validation::{
-    ExpectedReferencePin, validate_effective_workspace_msrv, validate_incompatible_external_owners,
-    validate_local_workspace_dep, validate_managed_package_name_collisions,
-    validate_owner_registry_conflicts, validate_planned_workspace_glob_conflicts,
-    validate_reference_crate_edges, validate_reference_workspace_dep,
+    ExpectedReferencePin, canonical_infra_dep_edges, validate_effective_workspace_msrv,
+    validate_incompatible_external_owners, validate_local_workspace_dep,
+    validate_managed_package_name_collisions, validate_owner_registry_conflicts,
+    validate_planned_workspace_glob_conflicts, validate_reference_crate_edges,
+    validate_reference_workspace_dep, validate_unmatched_workspace_member_globs,
 };
 use blocks_domain::closure::resolve_closure;
 use blocks_domain::model::{
     BlockAvailability, BlockManifest, BlocksLock, CopySource, InstallMode, LockedBlock, LockedFile,
+    join_workspace_rel_path, normalize_workspace_root,
 };
 use blocks_domain::plan::{
     BlockInstallPlan, InstallConflict, PlanAction, PlannedOp, ResolvedPackagePin,
@@ -64,16 +64,24 @@ pub fn default_workspace_root(target: &str) -> Result<&'static str> {
     }
 }
 
-fn normalize_workspace_root(raw: &str) -> String {
-    let mut trimmed = raw.trim().trim_end_matches('/');
-    while let Some(rest) = trimmed.strip_prefix("./") {
-        trimmed = rest;
+fn validate_and_normalize_workspace_root(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err(HachiError::InvalidArgument(format!(
+            "invalid workspace_root '{raw}': NUL or backslash is not allowed"
+        )));
     }
-    if trimmed.is_empty() {
-        ".".to_string()
-    } else {
-        trimmed.to_string()
+    if trimmed.starts_with('/') {
+        return Err(HachiError::InvalidArgument(format!(
+            "invalid workspace_root '{raw}': absolute path is not allowed"
+        )));
     }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(HachiError::InvalidArgument(format!(
+            "invalid workspace_root '{raw}': parent '..' traversal is not allowed"
+        )));
+    }
+    Ok(normalize_workspace_root(trimmed))
 }
 
 /// Build a preview-only `BlockInstallPlan` bound to the active catalog snapshot and live files.
@@ -87,9 +95,12 @@ pub fn plan_install(
 ) -> Result<BlockInstallPlan> {
     let index = catalog.load_index()?;
     let ws_root = match &request.workspace_root {
-        Some(explicit) if !explicit.trim().is_empty() => normalize_workspace_root(explicit),
+        Some(explicit) if !explicit.trim().is_empty() => {
+            validate_and_normalize_workspace_root(explicit)?
+        }
         _ => default_workspace_root(&request.target)?.to_string(),
     };
+    let ws_cargo_path = join_workspace_rel_path(&ws_root, "Cargo.toml");
 
     // Load the requested manifest and any transitive `requires_blocks` on demand.
     let mut loaded: BTreeMap<String, BlockManifest> = BTreeMap::new();
@@ -123,11 +134,12 @@ pub fn plan_install(
     let mut new_ws_deps: Vec<WorkspaceDepSpec> = Vec::new();
     let mut new_owners: Vec<OwnerEntrySpec> = Vec::new();
     let mut resolved_packages: Vec<ResolvedPackagePin> = Vec::new();
+    let mut any_preflight_blocked = false;
 
     if !existing_wiring.malformed_manifests.is_empty() {
         for malformed in &existing_wiring.malformed_manifests {
             conflicts.push(InstallConflict {
-                path: format!("{ws_root}/Cargo.toml"),
+                path: ws_cargo_path.clone(),
                 code: "malformed_manifest".into(),
                 message: format!("malformed or unreadable workspace manifest: {malformed}"),
             });
@@ -260,6 +272,7 @@ pub fn plan_install(
         }
 
         if preflight_blocked {
+            any_preflight_blocked = true;
             continue;
         }
 
@@ -366,7 +379,7 @@ pub fn plan_install(
                         existing_ws_dep,
                     ) {
                         conflicts.push(InstallConflict {
-                            path: format!("{ws_root}/Cargo.toml"),
+                            path: ws_cargo_path.clone(),
                             code: "workspace_dep_conflict".into(),
                             message,
                         });
@@ -384,10 +397,7 @@ pub fn plan_install(
                     })?;
                     planned_files.insert(format!("{domain_dir}/{}", mapping.dest), text);
                 }
-                let existing_dom_cargo =
-                    workspace.read_file(&format!("{domain_dir}/Cargo.toml"))?;
-                let dom_cargo = workspace.render_or_patch_crate_cargo_toml(
-                    existing_dom_cargo.as_deref(),
+                let dom_cargo = workspace.render_canonical_crate_cargo_toml(
                     &domain_pkg,
                     &domain_lib,
                     &existing_wiring.workspace_package,
@@ -422,7 +432,7 @@ pub fn plan_install(
                 existing_ws_dep,
             ) {
                 conflicts.push(InstallConflict {
-                    path: format!("{ws_root}/Cargo.toml"),
+                    path: ws_cargo_path.clone(),
                     code: "workspace_dep_conflict".into(),
                     message,
                 });
@@ -455,11 +465,6 @@ pub fn plan_install(
             rel_path: infra_member.clone(),
         });
 
-        let mut infra_edges: Vec<CrateDepEdgeSpec> = vec![CrateDepEdgeSpec {
-            workspace_key: domain_pkg_name.clone(),
-            features: vec![],
-            target_cfg: None,
-        }];
         let mut owns_external = block.wraps_external.clone();
         let mut ref_pkg_name: Option<String> = None;
         let mut ref_pkg_version: Option<String> = None;
@@ -467,6 +472,7 @@ pub fn plan_install(
         let mut ref_git_url: Option<String> = None;
         let mut ref_default_features: Option<bool> = None;
         let mut resolved_features: Vec<String> = Vec::new();
+        let mut resolved_feature_set: BTreeSet<String> = BTreeSet::new();
         let mut resolved_target_gated: BTreeMap<String, String> = BTreeMap::new();
 
         // Scope caller-requested `--feature` flags strictly to the explicitly requested block
@@ -528,7 +534,8 @@ pub fn plan_install(
                         normal_feats.push(feat.clone());
                     }
                 }
-                resolved_features = combined_features.into_iter().collect();
+                resolved_features = combined_features.iter().cloned().collect();
+                resolved_feature_set = combined_features;
 
                 // Pin common version/git with default-features = false in [workspace.dependencies].
                 let (ver, git, rev) = match request.reference_source {
@@ -611,7 +618,7 @@ pub fn plan_install(
                         existing_ws_dep,
                     ) {
                         conflicts.push(InstallConflict {
-                            path: format!("{ws_root}/Cargo.toml"),
+                            path: ws_cargo_path.clone(),
                             code: "workspace_dep_conflict".into(),
                             message,
                         });
@@ -649,20 +656,6 @@ pub fn plan_install(
                     rev,
                     default_features: spec.default_features,
                 });
-
-                // Enable features STRICTLY on the owning crate's dependency edge!
-                infra_edges.push(CrateDepEdgeSpec {
-                    workspace_key: spec.package_name.clone(),
-                    features: normal_feats,
-                    target_cfg: None,
-                });
-                for (cfg, feats) in target_feats {
-                    infra_edges.push(CrateDepEdgeSpec {
-                        workspace_key: spec.package_name.clone(),
-                        features: feats,
-                        target_cfg: Some(cfg),
-                    });
-                }
 
                 if !owns_external.contains(&spec.package_name) {
                     owns_external.push(spec.package_name.clone());
@@ -729,12 +722,16 @@ pub fn plan_install(
         }
 
         // Validate `<ws_root>/dependency-owners.toml` for legacy `external` vs `owns_external`
-        // collisions and incompatible external crate ownership BEFORE any write!
+        // collisions, unrelated owner key hijacking, and incompatible external crate ownership
+        // BEFORE any write!
         let expected_owns_set: BTreeSet<String> = owns_external.iter().cloned().collect();
         for (conflict_path, code, message) in validate_owner_registry_conflicts(
             &ws_root,
             &block.id,
             &owner_key,
+            &infra_member,
+            &infra_pkg,
+            mode.as_str(),
             &expected_owns_set,
             &block.incompatible_external_owners,
             ref_pkg_name.as_deref(),
@@ -748,9 +745,13 @@ pub fn plan_install(
             });
         }
 
-        let existing_infra_cargo = workspace.read_file(&format!("{infra_dir}/Cargo.toml"))?;
-        let infra_cargo = workspace.render_or_patch_crate_cargo_toml(
-            existing_infra_cargo.as_deref(),
+        let infra_edges = canonical_infra_dep_edges(
+            &domain_pkg_name,
+            mode,
+            block.reference.as_ref(),
+            &resolved_feature_set,
+        );
+        let infra_cargo = workspace.render_canonical_crate_cargo_toml(
             &infra_pkg,
             &infra_lib,
             &existing_wiring.workspace_package,
@@ -760,14 +761,16 @@ pub fn plan_install(
         planned_files.insert(format!("{infra_dir}/Cargo.toml"), infra_cargo);
 
         // 3. Detect local edits / untracked files strictly before proposing any overwrite.
+        //    For any previously locked managed file (including managed `Cargo.toml` files),
+        //    refuse BEFORE writing whenever `on_disk_sha256 != locked.base_sha256`. When
+        //    pristine (`on_disk_sha256 == locked.base_sha256`), workspace-shape regeneration
+        //    updates both disk bytes and lockfile baseline cleanly.
         for (repo_path, content) in planned_files {
             let post_sha = digest.sha256_hex(content.as_bytes());
             let old = workspace.read_file(&repo_path)?;
             let pre_sha = old.as_deref().map(|s| digest.sha256_hex(s.as_bytes()));
 
-            if let Some(existing_text) = old.as_deref()
-                && existing_text != content
-            {
+            if let Some(existing_text) = old.as_deref() {
                 let actual_sha = pre_sha.as_deref().unwrap_or_default();
                 if let Some((owner_block, base_sha)) =
                     existing_lock.find_file_base_sha256(&repo_path)
@@ -782,7 +785,7 @@ pub fn plan_install(
                             ),
                         });
                     }
-                } else {
+                } else if existing_text != content {
                     conflicts.push(InstallConflict {
                         path: repo_path.clone(),
                         code: "untracked_existing_file".into(),
@@ -883,23 +886,31 @@ pub fn plan_install(
     }
 
     // Fail closed if ANY planned directory (including intermediate ancestors like `crates/shared`)
-    // would match a `[workspace].members` glob without a `Cargo.toml`.
-    if !operations.is_empty() && !existing_wiring.workspace_member_globs.is_empty() {
-        let planned_paths: Vec<&str> = operations.iter().map(|op| op.path.as_str()).collect();
-        for (conflict_path, message) in validate_planned_workspace_glob_conflicts(
-            &ws_root,
-            &planned_paths,
-            |dir_rel| {
-                let rel = if ws_root == "." {
-                    format!("{dir_rel}/Cargo.toml")
-                } else {
-                    format!("{ws_root}/{dir_rel}/Cargo.toml")
-                };
-                Ok(workspace.read_file(&rel)?.is_some())
-            },
-            &request.block_id,
-            &existing_wiring,
-        )? {
+    // would match a `[workspace].members` glob without a `Cargo.toml`, OR if any `[workspace].members`
+    // glob matches zero existing AND zero planned members (matching Cargo's unmatched-glob failure).
+    if !existing_wiring.workspace_member_globs.is_empty() && !any_preflight_blocked {
+        if !operations.is_empty() {
+            let planned_paths: Vec<&str> = operations.iter().map(|op| op.path.as_str()).collect();
+            for (conflict_path, message) in validate_planned_workspace_glob_conflicts(
+                &ws_root,
+                &planned_paths,
+                |dir_rel| {
+                    let rel = join_workspace_rel_path(&ws_root, &format!("{dir_rel}/Cargo.toml"));
+                    Ok(workspace.read_file(&rel)?.is_some())
+                },
+                &request.block_id,
+                &existing_wiring,
+            )? {
+                conflicts.push(InstallConflict {
+                    path: conflict_path,
+                    code: "workspace_glob_conflict".into(),
+                    message,
+                });
+            }
+        }
+        for (conflict_path, message) in
+            validate_unmatched_workspace_member_globs(&ws_root, &existing_wiring, &new_members)
+        {
             conflicts.push(InstallConflict {
                 path: conflict_path,
                 code: "workspace_glob_conflict".into(),
@@ -915,7 +926,6 @@ pub fn plan_install(
 
     if !resolved_packages.is_empty() && conflicts.is_empty() {
         // Non-destructive patch of <ws_root>/Cargo.toml
-        let ws_cargo_path = format!("{ws_root}/Cargo.toml");
         let old_ws_cargo = workspace.read_file(&ws_cargo_path)?.ok_or_else(|| {
             HachiError::InvalidManifest(format!(
                 "consumer workspace manifest '{ws_cargo_path}' not found"
@@ -937,7 +947,7 @@ pub fn plan_install(
         );
 
         // Non-destructive patch of <ws_root>/dependency-owners.toml
-        let owners_path = format!("{ws_root}/dependency-owners.toml");
+        let owners_path = join_workspace_rel_path(&ws_root, "dependency-owners.toml");
         let old_owners = workspace.read_file(&owners_path)?;
         let new_owners_text = workspace
             .patch_dependency_owners_non_destructive(old_owners.as_deref(), &new_owners)?;

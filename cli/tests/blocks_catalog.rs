@@ -16986,3 +16986,966 @@ mod tests {
         String::from_utf8_lossy(&meta_out.stderr)
     );
 }
+
+#[test]
+fn cargo_parity_member_promotion_reinstall_owner_wsdot_and_inline_deps() {
+    let tmp = TempDir::new("laika-r4-gates");
+    let dist_repo = tmp.path().join("dist-hachi-observability");
+    let ext_cat = tmp.path().join("ext-cat-observability");
+    let _rev = build_observability_dist_and_catalog(&dist_repo, &ext_cat);
+    let ext_cat_str = ext_cat.display().to_string();
+    let dist_str = dist_repo.display().to_string();
+
+    let run_cargo_metadata = |ws_dir: &Path| -> (bool, String, String) {
+        let out = Command::new("cargo")
+            .current_dir(ws_dir)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ])
+            .output()
+            .expect("cargo metadata execution");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let run_install_prev = |repo: &Path, target: &str, extra: &[&str]| -> (bool, String, String) {
+        let mut args = vec![
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            target,
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        run_hachi(repo, &args)
+    };
+
+    let run_install_apply = |repo: &Path, target: &str, extra: &[&str]| -> (bool, String, String) {
+        let mut args = vec![
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            target,
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        run_hachi(repo, &args)
+    };
+
+    let run_verify = |repo: &Path| -> (bool, String, String) {
+        run_hachi(
+            repo,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat_str,
+                "--cache-dir",
+                &dist_str,
+                "--format",
+                "json",
+            ],
+        )
+    };
+
+    // =========================================================================
+    // 1. Nested `crates/target/application` directly using `tracing` is caught
+    //    in preview, apply, AND verify (matching `cargo metadata`).
+    // =========================================================================
+    let r1 = tmp.path().join("r4-1-nested-target-member");
+    init_consumer_repo(&r1, &["rust-sdk"]);
+    write_file(
+        &r1.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*/application\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r1.join("sdk/crates/app/application/Cargo.toml"),
+        "[package]\nname = \"app-application\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r1.join("sdk/crates/app/application/src/lib.rs"), "");
+    write_file(
+        &r1.join("sdk/crates/target/application/Cargo.toml"),
+        "[package]\nname = \"target-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ntracing = \"0.1\"\n",
+    );
+    write_file(&r1.join("sdk/crates/target/application/src/lib.rs"), "");
+    // Root `sdk/target/` build artifacts directory MUST still be ignored.
+    fs::create_dir_all(r1.join("sdk/target/debug")).unwrap();
+
+    let (cm1_ok, cm1_out, cm1_err) = run_cargo_metadata(&r1.join("sdk"));
+    assert!(cm1_ok, "Cargo metadata failed:\n{cm1_err}");
+    assert!(
+        cm1_out.contains("\"name\":\"target-application\""),
+        "Cargo includes crates/target/application"
+    );
+
+    let before_r1 = snapshot_tree_digests(&r1);
+    let (ok_1p, out_1p, _) = run_install_prev(&r1, "rust-sdk", &[]);
+    assert!(
+        !ok_1p,
+        "1. crates/target/application using tracing MUST fail preview:\n{out_1p}"
+    );
+    let v1p: Value = serde_json::from_str(&out_1p).unwrap();
+    assert_eq!(v1p["conflicts"][0]["code"], "incompatible_owner", "{v1p}");
+    assert!(
+        v1p["conflicts"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("crates/target/application"),
+        "{v1p}"
+    );
+    let (ok_1a, out_1a, err_1a) = run_install_apply(&r1, "rust-sdk", &[]);
+    assert!(
+        !ok_1a,
+        "1. crates/target/application using tracing MUST fail apply:\n{out_1a}\n{err_1a}"
+    );
+    assert_eq!(snapshot_tree_digests(&r1), before_r1);
+
+    // Clean install without tracing in crates/target/application, then add tracing -> verify MUST fail!
+    write_file(
+        &r1.join("sdk/crates/target/application/Cargo.toml"),
+        "[package]\nname = \"target-application\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    let (ok_1_clean, out_1_clean, err_1_clean) = run_install_apply(&r1, "rust-sdk", &[]);
+    assert!(
+        ok_1_clean,
+        "1. clean crates/target/application install failed:\n{out_1_clean}\n{err_1_clean}"
+    );
+    let (ok_1v_clean, out_1v_clean, _) = run_verify(&r1);
+    assert!(ok_1v_clean, "1. clean verify failed:\n{out_1v_clean}");
+
+    write_file(
+        &r1.join("sdk/crates/target/application/Cargo.toml"),
+        "[package]\nname = \"target-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ntracing = \"0.1\"\n",
+    );
+    let (ok_1v_bad, out_1v_bad, _) = run_verify(&r1);
+    assert!(
+        !ok_1v_bad,
+        "1. verify MUST catch tracing in crates/target/application:\n{out_1v_bad}"
+    );
+    assert!(
+        out_1v_bad.contains("crates/target/application"),
+        "{out_1v_bad}"
+    );
+
+    // =========================================================================
+    // 2. Literal `[workspace].exclude`: `exclude = ["crates/oth*"]` does NOT
+    //    hide `crates/other` (matching Cargo).
+    // =========================================================================
+    let r2 = tmp.path().join("r4-2-literal-exclude");
+    init_consumer_repo(&r2, &["rust-sdk"]);
+    write_file(
+        &r2.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*/application\"]\nexclude = [\"crates/oth*\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r2.join("sdk/crates/other/application/Cargo.toml"),
+        "[package]\nname = \"other-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ntracing = \"0.1\"\n",
+    );
+    write_file(&r2.join("sdk/crates/other/application/src/lib.rs"), "");
+
+    let (cm2_ok, cm2_out, cm2_err) = run_cargo_metadata(&r2.join("sdk"));
+    assert!(cm2_ok, "Cargo metadata failed:\n{cm2_err}");
+    assert!(
+        cm2_out.contains("\"name\":\"other-application\""),
+        "Cargo does NOT expand globs in exclude"
+    );
+
+    let before_r2 = snapshot_tree_digests(&r2);
+    let (ok_2p, out_2p, _) = run_install_prev(&r2, "rust-sdk", &[]);
+    assert!(
+        !ok_2p,
+        "2. exclude=['crates/oth*'] MUST NOT hide crates/other/application:\n{out_2p}"
+    );
+    let v2p: Value = serde_json::from_str(&out_2p).unwrap();
+    assert_eq!(v2p["conflicts"][0]["code"], "incompatible_owner", "{v2p}");
+    assert_eq!(snapshot_tree_digests(&r2), before_r2);
+
+    // Literal `exclude = ["crates/other"]` DOES exclude `crates/other/application` cleanly.
+    write_file(
+        &r2.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*/application\"]\nexclude = [\"crates/other\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r2.join("sdk/crates/keep/application/Cargo.toml"),
+        "[package]\nname = \"keep-application\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r2.join("sdk/crates/keep/application/src/lib.rs"), "");
+    let (cm2b_ok, cm2b_out, cm2b_err) = run_cargo_metadata(&r2.join("sdk"));
+    assert!(
+        cm2b_ok,
+        "Cargo metadata literal exclude failed:\n{cm2b_err}"
+    );
+    assert!(!cm2b_out.contains("\"name\":\"other-application\""));
+    assert!(cm2b_out.contains("\"name\":\"keep-application\""));
+
+    let (ok_2b_a, out_2b_a, err_2b_a) = run_install_apply(&r2, "rust-sdk", &[]);
+    assert!(
+        ok_2b_a,
+        "2. literal exclude=['crates/other'] install failed:\n{out_2b_a}\n{err_2b_a}"
+    );
+    let (ok_2b_v, out_2b_v, _) = run_verify(&r2);
+    assert!(ok_2b_v, "2. literal exclude verify failed:\n{out_2b_v}");
+
+    // =========================================================================
+    // 3. Character-class negation: `[^x]` includes `x` (literal `^` or `x`),
+    //    while `[!x]` excludes `x` (matching Cargo's `glob` crate).
+    // =========================================================================
+    let r3 = tmp.path().join("r4-3-glob-char-class");
+    init_consumer_repo(&r3, &["rust-sdk"]);
+    write_file(
+        &r3.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/[^x]*/application\", \"crates/app/application\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r3.join("sdk/crates/app/application/Cargo.toml"),
+        "[package]\nname = \"app-application\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r3.join("sdk/crates/app/application/src/lib.rs"), "");
+    write_file(
+        &r3.join("sdk/crates/x/application/Cargo.toml"),
+        "[package]\nname = \"x-application\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ntracing = \"0.1\"\n",
+    );
+    write_file(&r3.join("sdk/crates/x/application/src/lib.rs"), "");
+
+    let (cm3a_ok, cm3a_out, cm3a_err) = run_cargo_metadata(&r3.join("sdk"));
+    assert!(cm3a_ok, "Cargo metadata [^x] failed:\n{cm3a_err}");
+    assert!(
+        cm3a_out.contains("\"name\":\"x-application\""),
+        "Cargo [^x]* MUST include x"
+    );
+
+    let before_r3 = snapshot_tree_digests(&r3);
+    let (ok_3a_p, out_3a_p, _) = run_install_prev(&r3, "rust-sdk", &[]);
+    assert!(
+        !ok_3a_p,
+        "3. [^x]* MUST include crates/x/application and catch tracing:\n{out_3a_p}"
+    );
+    let v3a: Value = serde_json::from_str(&out_3a_p).unwrap();
+    assert_eq!(v3a["conflicts"][0]["code"], "incompatible_owner", "{v3a}");
+    assert_eq!(snapshot_tree_digests(&r3), before_r3);
+
+    // Switching to `[!x]*` excludes `x`, matching Cargo, so install & verify succeed!
+    write_file(
+        &r3.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/[!x]*/application\", \"crates/app/application\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    let (cm3b_ok, cm3b_out, cm3b_err) = run_cargo_metadata(&r3.join("sdk"));
+    assert!(cm3b_ok, "Cargo metadata [!x] failed:\n{cm3b_err}");
+    assert!(
+        !cm3b_out.contains("\"name\":\"x-application\""),
+        "Cargo [!x]* MUST exclude x"
+    );
+    let (ok_3b_a, out_3b_a, err_3b_a) = run_install_apply(&r3, "rust-sdk", &[]);
+    assert!(
+        ok_3b_a,
+        "3. [!x]* install MUST succeed:\n{out_3b_a}\n{err_3b_a}"
+    );
+    let (ok_3b_v, out_3b_v, _) = run_verify(&r3);
+    assert!(ok_3b_v, "3. [!x]* verify MUST succeed:\n{out_3b_v}");
+
+    // =========================================================================
+    // 4. Unmatched glob `extras/*` fails closed in preview AND verify, while
+    //    a glob matching planned newly-installed members succeeds!
+    // =========================================================================
+    let r4_unmatched = tmp.path().join("r4-4-unmatched-glob");
+    init_consumer_repo(&r4_unmatched, &["rust-sdk"]);
+    write_file(
+        &r4_unmatched.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\", \"extras/*\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r4_unmatched.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r4_unmatched.join("sdk/crates/app/src/lib.rs"), "");
+
+    let (cm4_ok, _, _) = run_cargo_metadata(&r4_unmatched.join("sdk"));
+    assert!(!cm4_ok, "Cargo rejects unmatched glob extras/*");
+
+    let before_r4u = snapshot_tree_digests(&r4_unmatched);
+    let (ok_4u_p, out_4u_p, _) = run_install_prev(&r4_unmatched, "rust-sdk", &[]);
+    assert!(
+        !ok_4u_p,
+        "4. unmatched glob extras/* MUST fail preview:\n{out_4u_p}"
+    );
+    let v4u: Value = serde_json::from_str(&out_4u_p).unwrap();
+    assert_eq!(
+        v4u["conflicts"][0]["code"], "workspace_glob_conflict",
+        "{v4u}"
+    );
+    assert!(out_4u_p.contains("extras/*"), "{out_4u_p}");
+    assert_eq!(snapshot_tree_digests(&r4_unmatched), before_r4u);
+
+    // Install cleanly without `extras/*`, then add `extras/*` -> verify MUST fail!
+    write_file(
+        &r4_unmatched.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    let (ok_4u_a, out_4u_a, err_4u_a) = run_install_apply(&r4_unmatched, "rust-sdk", &[]);
+    assert!(ok_4u_a, "4. clean install failed:\n{out_4u_a}\n{err_4u_a}");
+    let ws4 = fs::read_to_string(r4_unmatched.join("sdk/Cargo.toml")).unwrap();
+    write_file(
+        &r4_unmatched.join("sdk/Cargo.toml"),
+        &ws4.replacen("\"crates/app\"", "\"crates/app\", \"extras/*\"", 1),
+    );
+    let (ok_4u_v, out_4u_v, _) = run_verify(&r4_unmatched);
+    assert!(
+        !ok_4u_v,
+        "4. unmatched glob extras/* MUST fail verify:\n{out_4u_v}"
+    );
+    assert!(out_4u_v.contains("extras/*"), "{out_4u_v}");
+
+    // Positive: glob matching planned newly-installed members (`crates/shared/observability/*`) SUCCEEDS!
+    let r4_planned = tmp.path().join("r4-4-planned-glob-match");
+    init_consumer_repo(&r4_planned, &["rust-sdk"]);
+    write_file(
+        &r4_planned.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\", \"crates/shared/observability/*\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r4_planned.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r4_planned.join("sdk/crates/app/src/lib.rs"), "");
+    let (ok_4p_a, out_4p_a, err_4p_a) = run_install_apply(&r4_planned, "rust-sdk", &[]);
+    assert!(
+        ok_4p_a,
+        "4. glob matching planned members MUST succeed:\n{out_4p_a}\n{err_4p_a}"
+    );
+    let (ok_4p_v, out_4p_v, _) = run_verify(&r4_planned);
+    assert!(
+        ok_4p_v,
+        "4. verify after planned-glob install MUST pass:\n{out_4p_v}"
+    );
+    let (cm4p_ok, _, cm4p_err) = run_cargo_metadata(&r4_planned.join("sdk"));
+    assert!(cm4p_ok, "4. Cargo metadata failed:\n{cm4p_err}");
+
+    // =========================================================================
+    // 5. Order-dependent implicit member promotion (`a-ext`/`z-local` AND
+    //    `z-ext`/`a-local`) promotes `sdk/hidden` and catches direct `tracing`.
+    // =========================================================================
+    for (label, ext_dep, local_dep) in [
+        ("ext-first", "a-ext", "z-local"),
+        ("local-first", "z-ext", "a-local"),
+    ] {
+        let r5 = tmp.path().join(format!("r4-5-promote-{label}"));
+        init_consumer_repo(&r5, &["rust-sdk"]);
+        write_file(
+            &r5.join("sdk/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+        );
+        write_file(
+            &r5.join("sdk/crates/app/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\n{ext_dep} = {{ path = \"../../../vendor/a-ext\" }}\n{local_dep} = {{ path = \"../z-local\" }}\n"
+            ),
+        );
+        write_file(&r5.join("sdk/crates/app/src/lib.rs"), "");
+        write_file(
+            &r5.join("vendor/a-ext/Cargo.toml"),
+            "[package]\nname = \"a-ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhidden = { path = \"../../sdk/hidden\" }\n",
+        );
+        write_file(&r5.join("vendor/a-ext/src/lib.rs"), "");
+        write_file(
+            &r5.join("sdk/crates/z-local/Cargo.toml"),
+            "[package]\nname = \"z-local\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhidden = { path = \"../../hidden\" }\n",
+        );
+        write_file(&r5.join("sdk/crates/z-local/src/lib.rs"), "");
+        write_file(
+            &r5.join("sdk/hidden/Cargo.toml"),
+            "[package]\nname = \"hidden\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ntracing = \"0.1\"\n",
+        );
+        write_file(&r5.join("sdk/hidden/src/lib.rs"), "");
+
+        let (cm5_ok, cm5_out, cm5_err) = run_cargo_metadata(&r5.join("sdk"));
+        assert!(cm5_ok, "5. ({label}) cargo metadata failed:\n{cm5_err}");
+        let cm5_json: Value = serde_json::from_str(&cm5_out).unwrap();
+        assert!(
+            cm5_json["workspace_members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m.as_str().unwrap_or("").contains("hidden")),
+            "5. ({label}) Cargo includes sdk/hidden in workspace_members"
+        );
+
+        let before_r5 = snapshot_tree_digests(&r5);
+        let (ok_5p, out_5p, _) = run_install_prev(&r5, "rust-sdk", &[]);
+        assert!(
+            !ok_5p,
+            "5. ({label}) promoted sdk/hidden tracing MUST fail preview:\n{out_5p}"
+        );
+        let v5p: Value = serde_json::from_str(&out_5p).unwrap();
+        assert_eq!(v5p["conflicts"][0]["code"], "incompatible_owner", "{v5p}");
+        assert!(out_5p.contains("sdk/hidden/Cargo.toml"), "{out_5p}");
+        assert_eq!(snapshot_tree_digests(&r5), before_r5);
+
+        // Clean install without tracing in sdk/hidden, then add tracing -> verify MUST catch it!
+        write_file(
+            &r5.join("sdk/hidden/Cargo.toml"),
+            "[package]\nname = \"hidden\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        let (ok_5a, out_5a, err_5a) = run_install_apply(&r5, "rust-sdk", &[]);
+        assert!(
+            ok_5a,
+            "5. ({label}) clean install failed:\n{out_5a}\n{err_5a}"
+        );
+        write_file(
+            &r5.join("sdk/hidden/Cargo.toml"),
+            "[package]\nname = \"hidden\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ntracing = \"0.1\"\n",
+        );
+        let (ok_5v, out_5v, _) = run_verify(&r5);
+        assert!(
+            !ok_5v,
+            "5. ({label}) verify MUST catch tracing in promoted sdk/hidden:\n{out_5v}"
+        );
+        assert!(out_5v.contains("sdk/hidden/Cargo.toml"), "{out_5v}");
+    }
+
+    // =========================================================================
+    // 6. External non-member `vendor/helper` with missing `[dev-dependencies]`
+    //    and `[target.*.dev-dependencies]` succeeds, while missing normal dep on
+    //    non-member OR missing dev-dep on real member still fails closed!
+    // =========================================================================
+    let r6 = tmp.path().join("r4-6-external-dev-dep");
+    init_consumer_repo(&r6, &["rust-sdk"]);
+    write_file(
+        &r6.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r6.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhelper = { path = \"../../../vendor/helper\" }\n",
+    );
+    write_file(&r6.join("sdk/crates/app/src/lib.rs"), "");
+    write_file(
+        &r6.join("vendor/helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\ntest-data = { path = \"../test-data\" }\n\n[target.\"cfg(unix)\".dev-dependencies]\nunix-data = { path = \"../unix-data\" }\n",
+    );
+    write_file(&r6.join("vendor/helper/src/lib.rs"), "");
+
+    let (cm6_ok, _, cm6_err) = run_cargo_metadata(&r6.join("sdk"));
+    assert!(
+        cm6_ok,
+        "6. Cargo tolerates missing dev-deps on external non-member:\n{cm6_err}"
+    );
+
+    let (ok_6a, out_6a, err_6a) = run_install_apply(&r6, "rust-sdk", &[]);
+    assert!(
+        ok_6a,
+        "6. install with external non-member missing dev-dep MUST succeed:\n{out_6a}\n{err_6a}"
+    );
+    let (ok_6v, out_6v, _) = run_verify(&r6);
+    assert!(
+        ok_6v,
+        "6. verify with external non-member missing dev-dep MUST succeed:\n{out_6v}"
+    );
+
+    // 6b. Missing normal `[dependencies]` on external non-member STILL fails closed!
+    write_file(
+        &r6.join("vendor/helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nmissing-norm = { path = \"../missing-norm\" }\n",
+    );
+    let (ok_6b_v, out_6b_v, _) = run_verify(&r6);
+    assert!(
+        !ok_6b_v,
+        "6b. missing normal dep on external non-member MUST fail verify:\n{out_6b_v}"
+    );
+
+    // 6c. Missing `[dev-dependencies]` on REAL workspace member STILL fails closed!
+    write_file(
+        &r6.join("vendor/helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &r6.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhelper = { path = \"../../../vendor/helper\" }\n\n[dev-dependencies]\nmissing-dev = { path = \"../missing-dev\" }\n",
+    );
+    let (ok_6c_v, out_6c_v, _) = run_verify(&r6);
+    assert!(
+        !ok_6c_v,
+        "6c. missing dev-dep on real member MUST fail verify:\n{out_6c_v}"
+    );
+
+    // =========================================================================
+    // 7. Edited managed `Cargo.toml` (`# local notes`) records edit on verify
+    //    AND refuses reapply (`install` preview + apply) with ZERO writes!
+    // =========================================================================
+    let r7 = tmp.path().join("r4-7-edited-cargo-toml");
+    init_consumer_repo(&r7, &["rust-sdk"]);
+    write_file(
+        &r7.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r7.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r7.join("sdk/crates/app/src/lib.rs"), "");
+
+    let (ok_7_init, out_7_init, err_7_init) = run_install_apply(&r7, "rust-sdk", &[]);
+    assert!(
+        ok_7_init,
+        "7. initial install failed:\n{out_7_init}\n{err_7_init}"
+    );
+    let dom_cargo_path = r7.join("sdk/crates/shared/observability/domain/Cargo.toml");
+    let lock_path = r7.join(".hachi/blocks.lock.toml");
+    let lock_before = fs::read_to_string(&lock_path).unwrap();
+    let edited_dom = format!(
+        "{}\n# local notes\n",
+        fs::read_to_string(&dom_cargo_path).unwrap()
+    );
+    write_file(&dom_cargo_path, &edited_dom);
+
+    let (ok_7v, out_7v, _) = run_verify(&r7);
+    let v7: Value = serde_json::from_str(&out_7v).unwrap();
+    assert!(ok_7v, "7. verify should stay ok with local edit:\n{out_7v}");
+    assert_eq!(v7["modified_files"], 1, "{v7}");
+    assert_eq!(v7["wiring_drift_count"], 0, "{v7}");
+
+    let snap_before_reinstall = snapshot_tree_digests(&r7);
+    let (ok_7_rp, out_7_rp, _) = run_install_prev(&r7, "rust-sdk", &[]);
+    assert!(
+        !ok_7_rp,
+        "7. reinstall preview MUST refuse edited managed Cargo.toml:\n{out_7_rp}"
+    );
+    let v7_rp: Value = serde_json::from_str(&out_7_rp).unwrap();
+    assert_eq!(v7_rp["conflicts"][0]["code"], "locally_modified", "{v7_rp}");
+    let (ok_7_ra, out_7_ra, err_7_ra) = run_install_apply(&r7, "rust-sdk", &[]);
+    assert!(
+        !ok_7_ra,
+        "7. reinstall apply MUST refuse edited managed Cargo.toml:\n{out_7_ra}\n{err_7_ra}"
+    );
+    assert_eq!(
+        snapshot_tree_digests(&r7),
+        snap_before_reinstall,
+        "7. refused reinstall MUST perform zero writes"
+    );
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        lock_before,
+        "7. lockfile MUST remain unchanged"
+    );
+    // Subsequent verify still passes with exact edit recorded!
+    let (ok_7v2, out_7v2, _) = run_verify(&r7);
+    assert!(
+        ok_7v2,
+        "7. verify after refused reinstall failed:\n{out_7v2}"
+    );
+
+    // =========================================================================
+    // 8. Pristine managed `Cargo.toml` + adding `license = "MIT"` to
+    //    `[workspace.package]` fails verify, then reapply regenerates both
+    //    pristine Cargo.toml files and updates lock hashes so verify passes!
+    // =========================================================================
+    let r8 = tmp.path().join("r4-8-workspace-license-regen");
+    init_consumer_repo(&r8, &["rust-sdk"]);
+    write_file(
+        &r8.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r8.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r8.join("sdk/crates/app/src/lib.rs"), "");
+
+    let (ok_8_init, out_8_init, err_8_init) = run_install_apply(&r8, "rust-sdk", &[]);
+    assert!(
+        ok_8_init,
+        "8. initial install failed:\n{out_8_init}\n{err_8_init}"
+    );
+    let ws8 = fs::read_to_string(r8.join("sdk/Cargo.toml")).unwrap();
+    write_file(
+        &r8.join("sdk/Cargo.toml"),
+        &ws8.replacen(
+            "rust-version = \"1.89\"\n",
+            "rust-version = \"1.89\"\nlicense = \"MIT\"\n",
+            1,
+        ),
+    );
+    let (ok_8v_drift, out_8v_drift, _) = run_verify(&r8);
+    assert!(
+        !ok_8v_drift,
+        "8. verify MUST fail after adding [workspace.package].license:\n{out_8v_drift}"
+    );
+
+    let (ok_8_regen, out_8_regen, err_8_regen) = run_install_apply(&r8, "rust-sdk", &[]);
+    assert!(
+        ok_8_regen,
+        "8. reapply on pristine Cargo.toml MUST regenerate cleanly:\n{out_8_regen}\n{err_8_regen}"
+    );
+    let dom8 =
+        fs::read_to_string(r8.join("sdk/crates/shared/observability/domain/Cargo.toml")).unwrap();
+    let inf8 =
+        fs::read_to_string(r8.join("sdk/crates/shared/observability/infrastructure/Cargo.toml"))
+            .unwrap();
+    assert!(dom8.contains("license.workspace = true"), "{dom8}");
+    assert!(inf8.contains("license.workspace = true"), "{inf8}");
+
+    let (ok_8v_clean, out_8v_clean, _) = run_verify(&r8);
+    let v8_clean: Value = serde_json::from_str(&out_8v_clean).unwrap();
+    assert!(
+        ok_8v_clean,
+        "8. immediate verify after regeneration MUST pass:\n{out_8v_clean}"
+    );
+    assert_eq!(v8_clean["modified_files"], 0, "{v8_clean}");
+    assert_eq!(v8_clean["wiring_drift_count"], 0, "{v8_clean}");
+
+    // =========================================================================
+    // 9. `features = []` on a managed workspace path dep is rejected
+    //    consistently by BOTH `verify` AND `reinstall`!
+    // =========================================================================
+    let ws9 = fs::read_to_string(r8.join("sdk/Cargo.toml")).unwrap();
+    let tampered_ws9 = ws9.replacen(
+        "{ path = \"crates/shared/observability/domain\" }",
+        "{ path = \"crates/shared/observability/domain\", features = [] }",
+        1,
+    );
+    assert_ne!(ws9, tampered_ws9, "9. failed to inject features = []");
+    write_file(&r8.join("sdk/Cargo.toml"), &tampered_ws9);
+
+    let (ok_9v, out_9v, _) = run_verify(&r8);
+    assert!(
+        !ok_9v,
+        "9. verify MUST reject features = [] on managed workspace path dep:\n{out_9v}"
+    );
+    assert!(out_9v.contains("features"), "{out_9v}");
+
+    let snap_before_9 = snapshot_tree_digests(&r8);
+    let (ok_9p, out_9p, _) = run_install_prev(&r8, "rust-sdk", &[]);
+    assert!(
+        !ok_9p,
+        "9. reinstall preview MUST reject features = [] with workspace_dep_conflict:\n{out_9p}"
+    );
+    let v9p: Value = serde_json::from_str(&out_9p).unwrap();
+    assert_eq!(
+        v9p["conflicts"][0]["code"], "workspace_dep_conflict",
+        "{v9p}"
+    );
+    assert_eq!(snapshot_tree_digests(&r8), snap_before_9);
+
+    // =========================================================================
+    // 10. Seeded `[owners.observability-infrastructure]` with unrelated
+    //     `crate_path`/`package`, `owns_external = []`, and no `block_id` is
+    //     refused BEFORE any writes (`owner_registry_conflict`).
+    // =========================================================================
+    let r10 = tmp.path().join("r4-10-owner-collision");
+    init_consumer_repo(&r10, &["rust-sdk"]);
+    write_file(
+        &r10.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r10.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r10.join("sdk/crates/app/src/lib.rs"), "");
+    write_file(
+        &r10.join("sdk/dependency-owners.toml"),
+        "[owners.observability-infrastructure]\ncrate_path = \"crates/app\"\npackage = \"application\"\nowns_external = []\n",
+    );
+
+    let before_r10 = snapshot_tree_digests(&r10);
+    let (ok_10p, out_10p, _) = run_install_prev(&r10, "rust-sdk", &[]);
+    assert!(
+        !ok_10p,
+        "10. unrelated [owners.observability-infrastructure] MUST fail preview:\n{out_10p}"
+    );
+    let v10p: Value = serde_json::from_str(&out_10p).unwrap();
+    assert_eq!(
+        v10p["conflicts"][0]["code"], "owner_registry_conflict",
+        "{v10p}"
+    );
+    let (ok_10a, out_10a, err_10a) = run_install_apply(&r10, "rust-sdk", &[]);
+    assert!(
+        !ok_10a,
+        "10. unrelated [owners.observability-infrastructure] MUST fail apply:\n{out_10a}\n{err_10a}"
+    );
+    assert_eq!(snapshot_tree_digests(&r10), before_r10);
+
+    // =========================================================================
+    // 11. `--workspace-root .` works seamlessly end-to-end (preview -> apply
+    //     -> verify -> `cargo metadata`) when running the compiled `hachi`
+    //     binary with `current_dir` set and `--workspace-root .` for BOTH
+    //     plain members and glob `crates/*` (with `exclude = ["crates/shared"]`),
+    //     while bare `members = ["crates/*"]` fails closed at preview cleanly!
+    // =========================================================================
+    let run_hachi_cwd = |repo: &Path, args: &[&str]| -> (bool, String, String) {
+        let out = Command::new(hachi_bin())
+            .current_dir(repo)
+            .env("HACHI_LOCAL_PATH", stack_root())
+            .arg("--offline")
+            .args(args)
+            .output()
+            .expect("hachi cwd execution");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 11a. Plain members at `--workspace-root .`
+    let r11_plain = tmp.path().join("r4-11a-wsdot-plain");
+    init_consumer_repo(&r11_plain, &["rust-sdk"]);
+    write_file(
+        &r11_plain.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r11_plain.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r11_plain.join("crates/app/src/lib.rs"), "");
+
+    let (ok_11a_p, out_11a_p, err_11a_p) = run_hachi_cwd(
+        &r11_plain,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--workspace-root",
+            ".",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_11a_p,
+        "11a. --workspace-root . plain preview failed:\n{out_11a_p}\n{err_11a_p}"
+    );
+    let plan_11a: Value = serde_json::from_str(&out_11a_p).unwrap();
+    for op in plan_11a["operations"].as_array().unwrap() {
+        let p = op["path"].as_str().unwrap();
+        assert!(
+            !p.starts_with("./"),
+            "11a. op path must be canonical without leading './': {p}"
+        );
+    }
+
+    let (ok_11a_a, out_11a_a, err_11a_a) = run_hachi_cwd(
+        &r11_plain,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--workspace-root",
+            ".",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_11a_a,
+        "11a. --workspace-root . plain apply failed:\n{out_11a_a}\n{err_11a_a}"
+    );
+    let (ok_11a_v, out_11a_v, err_11a_v) = run_hachi_cwd(
+        &r11_plain,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_11a_v,
+        "11a. --workspace-root . plain verify failed:\n{out_11a_v}\n{err_11a_v}"
+    );
+    let (cm11a_ok, _, cm11a_err) = run_cargo_metadata(&r11_plain);
+    assert!(cm11a_ok, "11a. cargo metadata failed:\n{cm11a_err}");
+
+    // 11b. Bare `members = ["crates/*"]` at `--workspace-root .` fails closed at preview
+    //      with `workspace_glob_conflict` (never false-green preview + PRECONDITION_FAILED apply).
+    let r11_bare_glob = tmp.path().join("r4-11b-wsdot-bare-glob");
+    init_consumer_repo(&r11_bare_glob, &["rust-sdk"]);
+    write_file(
+        &r11_bare_glob.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &r11_bare_glob.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&r11_bare_glob.join("crates/app/src/lib.rs"), "");
+
+    let before_11b = snapshot_tree_digests(&r11_bare_glob);
+    let (ok_11b_p, out_11b_p, _) = run_hachi_cwd(
+        &r11_bare_glob,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--workspace-root",
+            ".",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_11b_p,
+        "11b. bare crates/* at --workspace-root . MUST fail preview cleanly:\n{out_11b_p}"
+    );
+    let v11b: Value = serde_json::from_str(&out_11b_p).unwrap();
+    assert_eq!(
+        v11b["conflicts"][0]["code"], "workspace_glob_conflict",
+        "{v11b}"
+    );
+    assert_eq!(snapshot_tree_digests(&r11_bare_glob), before_11b);
+
+    // 11c. `members = ["crates/*"]` with `exclude = ["crates/shared"]` at `--workspace-root .`
+    //      succeeds end-to-end: preview -> apply -> verify -> `cargo metadata`!
+    write_file(
+        &r11_bare_glob.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\nexclude = [\"crates/shared\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    let (ok_11c_a, out_11c_a, err_11c_a) = run_hachi_cwd(
+        &r11_bare_glob,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--workspace-root",
+            ".",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_11c_a,
+        "11c. --workspace-root . crates/* + exclude=['crates/shared'] apply failed:\n{out_11c_a}\n{err_11c_a}"
+    );
+    let (ok_11c_v, out_11c_v, err_11c_v) = run_hachi_cwd(
+        &r11_bare_glob,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &ext_cat_str,
+            "--cache-dir",
+            &dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_11c_v,
+        "11c. --workspace-root . crates/* verify failed:\n{out_11c_v}\n{err_11c_v}"
+    );
+    let (cm11c_ok, _, cm11c_err) = run_cargo_metadata(&r11_bare_glob);
+    assert!(cm11c_ok, "11c. cargo metadata failed:\n{cm11c_err}");
+
+    // =========================================================================
+    // 12. Valid inline `[workspace] dependencies = {}` (empty AND non-empty)
+    //     works through preview -> apply -> verify -> `cargo metadata`!
+    // =========================================================================
+    for (label, deps_line, expect_serde) in [
+        ("empty", "dependencies = {}", false),
+        ("non-empty", "dependencies = { serde = \"1\" }", true),
+    ] {
+        let r12 = tmp.path().join(format!("r4-12-inline-deps-{label}"));
+        init_consumer_repo(&r12, &["rust-sdk"]);
+        write_file(
+            &r12.join("sdk/Cargo.toml"),
+            &format!(
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n{deps_line}\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n"
+            ),
+        );
+        write_file(
+            &r12.join("sdk/crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&r12.join("sdk/crates/app/src/lib.rs"), "");
+
+        let (ok_12p, out_12p, err_12p) = run_install_prev(&r12, "rust-sdk", &[]);
+        assert!(
+            ok_12p,
+            "12. ({label}) inline dependencies preview failed:\n{out_12p}\n{err_12p}"
+        );
+        let (ok_12a, out_12a, err_12a) = run_install_apply(&r12, "rust-sdk", &[]);
+        assert!(
+            ok_12a,
+            "12. ({label}) inline dependencies apply failed:\n{out_12a}\n{err_12a}"
+        );
+        let patched_12 = fs::read_to_string(r12.join("sdk/Cargo.toml")).unwrap();
+        if expect_serde {
+            assert!(
+                patched_12.contains("serde = \"1\""),
+                "12. ({label}) existing inline dep must be preserved:\n{patched_12}"
+            );
+        }
+        let (ok_12v, out_12v, _) = run_verify(&r12);
+        assert!(
+            ok_12v,
+            "12. ({label}) inline dependencies verify failed:\n{out_12v}"
+        );
+        let (cm12_ok, _, cm12_err) = run_cargo_metadata(&r12.join("sdk"));
+        assert!(
+            cm12_ok,
+            "12. ({label}) cargo metadata failed on emitted inline Cargo.toml:\n{cm12_err}\n{patched_12}"
+        );
+    }
+}

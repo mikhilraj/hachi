@@ -282,7 +282,7 @@ impl BlockManifest {
     }
 
     pub fn rust_crate_rel_dir(&self, workspace_root: &str, slot: &str, layer: &str) -> String {
-        format!("{workspace_root}/crates/shared/{slot}/{layer}")
+        join_workspace_rel_path(workspace_root, &format!("crates/shared/{slot}/{layer}"))
     }
 
     pub fn rust_package_name(slot: &str, layer: &str) -> String {
@@ -428,5 +428,80 @@ impl BlocksLock {
             }
         }
         None
+    }
+}
+
+/// Normalize a repo-relative workspace root path (`""`, `"."`, `"./"`, `"./sdk/"`, `"sdk/."`)
+/// into a canonical form (`"."` for repository root, or `"sdk"` / `"a/b"` without leading `./`
+/// or trailing `/`).
+pub fn normalize_workspace_root(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.trim().split('/') {
+        match seg {
+            "" | "." => continue,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Join a workspace root (`"."` or `"sdk"`) with a workspace-relative path (`"Cargo.toml"`,
+/// `"crates/shared/observability/domain"`, `"."`) into a canonical repo-relative path with
+/// no leading `"./"`, no trailing `"/"`, and no duplicate slashes.
+pub fn join_workspace_rel_path(workspace_root: &str, rel: &str) -> String {
+    let norm_ws = normalize_workspace_root(workspace_root);
+    let mut parts: Vec<&str> = Vec::new();
+    if norm_ws != "." {
+        parts.extend(norm_ws.split('/'));
+    }
+    for seg in rel.trim().split('/') {
+        match seg {
+            "" | "." => continue,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_root_and_rel_path_normalization_produces_canonical_repo_paths() {
+        assert_eq!(normalize_workspace_root(""), ".");
+        assert_eq!(normalize_workspace_root("."), ".");
+        assert_eq!(normalize_workspace_root("./"), ".");
+        assert_eq!(normalize_workspace_root("./."), ".");
+        assert_eq!(normalize_workspace_root("./sdk/"), "sdk");
+        assert_eq!(normalize_workspace_root("a/./b/"), "a/b");
+
+        assert_eq!(join_workspace_rel_path(".", "Cargo.toml"), "Cargo.toml");
+        assert_eq!(
+            join_workspace_rel_path("./", "dependency-owners.toml"),
+            "dependency-owners.toml"
+        );
+        assert_eq!(
+            join_workspace_rel_path(".", "crates/shared/observability/domain"),
+            "crates/shared/observability/domain"
+        );
+        assert_eq!(join_workspace_rel_path(".", "."), ".");
+        assert_eq!(
+            join_workspace_rel_path("sdk", "Cargo.toml"),
+            "sdk/Cargo.toml"
+        );
+        assert_eq!(
+            join_workspace_rel_path("./sdk/", "./crates/app/Cargo.toml"),
+            "sdk/crates/app/Cargo.toml"
+        );
+        assert_eq!(join_workspace_rel_path("sdk", "."), "sdk");
     }
 }

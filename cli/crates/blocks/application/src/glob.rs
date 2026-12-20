@@ -1,4 +1,5 @@
-//! Pure Cargo workspace member/exclude glob parser and matcher with exact prefix pruning.
+//! Pure Cargo workspace member glob parser/matcher with exact prefix pruning and
+//! Cargo-exact literal `[workspace].exclude` path matching.
 
 /// Returns `true` when `pattern` contains any Cargo/glob metacharacter.
 pub fn contains_glob_meta(pattern: &str) -> bool {
@@ -45,9 +46,12 @@ impl PathSegPattern {
                     return Err("unmatched closing ']' in glob pattern".into());
                 }
                 '*' => {
-                    if !matches!(tokens.last(), Some(SegToken::Star)) {
-                        tokens.push(SegToken::Star);
+                    if i + 1 < chars.len() && chars[i + 1] == '*' {
+                        return Err(
+                            "recursive wildcard '**' must appear as its own path segment".into(),
+                        );
                     }
+                    tokens.push(SegToken::Star);
                     i += 1;
                 }
                 '?' => {
@@ -59,7 +63,9 @@ impl PathSegPattern {
                     if i >= chars.len() {
                         return Err("unclosed '[' character class".into());
                     }
-                    let negated = if matches!(chars[i], '!' | '^') {
+                    // Cargo's `glob` crate uses ONLY `[!...]` for character-class negation;
+                    // `[^x]` matches literal `'^'` or `'x'`.
+                    let negated = if chars[i] == '!' {
                         i += 1;
                         true
                     } else {
@@ -231,16 +237,40 @@ impl CargoGlob {
     }
 }
 
-/// Returns `true` when `rel_segments` or any of its ancestor directory prefixes matches `excludes`.
-pub fn is_excluded_path(rel_segments: &[&str], excludes: &[CargoGlob]) -> bool {
-    for pat in excludes {
-        for end in 1..=rel_segments.len() {
-            if pat.matches_segments(&rel_segments[..end]) {
-                return true;
-            }
+/// Normalizes a `[workspace].exclude` entry as a literal normalized relative directory path,
+/// matching Cargo semantics (no glob expansion; literal `*`, `?`, `[`, `]`, `{`, `}` characters
+/// are retained verbatim as path characters).
+pub fn normalize_workspace_exclude(raw: &str) -> std::result::Result<String, String> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err("NUL or backslash path is not allowed".into());
+    }
+    if raw.starts_with('/') {
+        return Err("absolute path is not allowed".into());
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return Err("parent '..' traversal is not allowed".into()),
+            other => parts.push(other),
         }
     }
-    false
+    if parts.is_empty() {
+        Ok(".".to_string())
+    } else {
+        Ok(parts.join("/"))
+    }
+}
+
+/// Returns `true` when `rel_path` equals or is nested underneath any literal normalized
+/// directory path in `excludes` (Cargo `[workspace].exclude` semantics; never glob matching).
+pub fn is_excluded_path(rel_path: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|excl| {
+        excl == "."
+            || rel_path == excl
+            || (rel_path.starts_with(excl.as_str())
+                && rel_path.as_bytes().get(excl.len()) == Some(&b'/'))
+    })
 }
 
 #[cfg(test)]
@@ -297,7 +327,55 @@ mod tests {
 
         assert!(CargoGlob::parse("crates/[unclosed").is_err());
         assert!(CargoGlob::parse("crates/{a,b}").is_err());
+        assert!(CargoGlob::parse("crates/a**b").is_err());
+        assert!(CargoGlob::parse("crates/***").is_err());
         assert!(CargoGlob::parse("../outside/*").is_err());
         assert!(CargoGlob::parse("/abs/path").is_err());
+    }
+
+    #[test]
+    fn cargo_glob_char_class_negation_uses_bang_only_and_treats_caret_as_literal() {
+        let caret = CargoGlob::parse("crates/[^x]*/application").unwrap();
+        assert!(
+            caret.matches_segments(&["crates", "x", "application"]),
+            "[^x] must match literal 'x' just like Cargo's glob crate"
+        );
+        assert!(
+            caret.matches_segments(&["crates", "^foo", "application"]),
+            "[^x] must match literal '^'"
+        );
+        assert!(
+            !caret.matches_segments(&["crates", "app", "application"]),
+            "[^x] must NOT match 'app'"
+        );
+
+        let bang = CargoGlob::parse("crates/[!x]*/application").unwrap();
+        assert!(
+            !bang.matches_segments(&["crates", "x", "application"]),
+            "[!x] must exclude 'x'"
+        );
+        assert!(bang.matches_segments(&["crates", "^foo", "application"]));
+        assert!(bang.matches_segments(&["crates", "app", "application"]));
+    }
+
+    #[test]
+    fn workspace_exclude_matches_literal_normalized_paths_never_globs() {
+        let excl_glob_like = vec![normalize_workspace_exclude("crates/oth*").unwrap()];
+        assert_eq!(excl_glob_like, vec!["crates/oth*".to_string()]);
+        assert!(!is_excluded_path("crates/other", &excl_glob_like));
+        assert!(!is_excluded_path("crates/other/sub", &excl_glob_like));
+        assert!(is_excluded_path("crates/oth*", &excl_glob_like));
+
+        let excl_literal = vec![normalize_workspace_exclude("./crates/other/").unwrap()];
+        assert_eq!(excl_literal, vec!["crates/other".to_string()]);
+        assert!(is_excluded_path("crates/other", &excl_literal));
+        assert!(is_excluded_path("crates/other/sub", &excl_literal));
+        assert!(!is_excluded_path("crates/other2", &excl_literal));
+
+        let excl_root = vec![normalize_workspace_exclude(".").unwrap()];
+        assert!(is_excluded_path("crates/any", &excl_root));
+
+        assert!(normalize_workspace_exclude("../outside").is_err());
+        assert!(normalize_workspace_exclude("/abs/path").is_err());
     }
 }
