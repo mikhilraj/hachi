@@ -4,7 +4,7 @@ use blocks_application::ports::CatalogStore;
 use blocks_domain::model::{
     BlockAvailability, BlockManifest, BlockProvenance, BlockRole, CatalogIndexEntry,
     CatalogSnapshot, CatalogSourceKind, CopyMapping, CopySource, FileDigest, InstallMode,
-    ReferenceSpec, UpdatePolicy,
+    ReferenceSpec, UpdatePolicy, check_path_component_hygiene,
 };
 use blocks_domain::plan::canonical_tree_manifest;
 use blocks_domain::semver::compare_versions;
@@ -528,6 +528,16 @@ pub(crate) fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
             "invalid relative path '{raw}'"
         )));
     }
+    if let Err(reason) = check_path_component_hygiene(raw) {
+        return Err(HachiError::InvalidArgument(format!(
+            "invalid relative path '{raw}': {reason}"
+        )));
+    }
+    if raw.contains('\\') {
+        return Err(HachiError::InvalidArgument(format!(
+            "invalid relative path '{raw}': backslash is not allowed"
+        )));
+    }
     let path = Path::new(raw);
     let mut clean = PathBuf::new();
     for component in path.components() {
@@ -849,7 +859,31 @@ impl RawBlockManifest {
                 ))
             })?;
 
-        let map_copy = |items: Vec<RawCopyMapping>| -> Result<Vec<CopyMapping>> {
+        let validate_manifest_rel = |field: &str, raw: &str| -> Result<()> {
+            if let Err(reason) = check_path_component_hygiene(raw) {
+                return Err(HachiError::InvalidManifest(format!(
+                    "{}: invalid {field} '{raw}': {reason}",
+                    path.display()
+                )));
+            }
+            if raw.contains('\\') || raw.starts_with('/') || raw.split('/').any(|s| s == "..") {
+                return Err(HachiError::InvalidManifest(format!(
+                    "{}: invalid {field} '{raw}': disallowed backslash, absolute root, or '..' traversal",
+                    path.display()
+                )));
+            }
+            Ok(())
+        };
+        validate_manifest_rel("capability", &self.capability)?;
+        validate_manifest_rel("layer", &self.layer)?;
+        for (target_key, slot_val) in &self.target_slots {
+            validate_manifest_rel(&format!("target_slots.{target_key}"), slot_val)?;
+        }
+        validate_manifest_rel("provenance.subdir", &self.provenance.subdir)?;
+        validate_manifest_rel("provenance.templates_dir", &self.provenance.templates_dir)?;
+        validate_manifest_rel("provenance.notice_path", &self.provenance.notice_path)?;
+
+        let map_copy = |field: &str, items: Vec<RawCopyMapping>| -> Result<Vec<CopyMapping>> {
             items
                 .into_iter()
                 .map(|c| {
@@ -860,6 +894,8 @@ impl RawBlockManifest {
                             c.from
                         ))
                     })?;
+                    validate_manifest_rel(&format!("{field}.source"), &c.source)?;
+                    validate_manifest_rel(&format!("{field}.dest"), &c.dest)?;
                     Ok(CopyMapping {
                         from,
                         source: c.source,
@@ -877,10 +913,42 @@ impl RawBlockManifest {
                 default_features: r.default_features,
                 optional_features: r.optional_features,
                 target_gated_features: r.target_gated_features,
-                facade_files: map_copy(r.facade_files)?,
-                kernel_facade_files: map_copy(r.kernel_facade_files)?,
+                facade_files: map_copy("reference.facade_files", r.facade_files)?,
+                kernel_facade_files: map_copy(
+                    "reference.kernel_facade_files",
+                    r.kernel_facade_files,
+                )?,
             }),
         };
+
+        let mut port_copy_files = Vec::with_capacity(self.port_copy_files.len());
+        for p in self.port_copy_files {
+            validate_manifest_rel("port_copy_files.source", &p.source)?;
+            validate_manifest_rel("port_copy_files.dest", &p.dest)?;
+            port_copy_files.push(CopyMapping {
+                from: CopySource::Distribution,
+                source: p.source,
+                dest: p.dest,
+            });
+        }
+        let copy_files = map_copy("copy_files", self.copy_files)?;
+        let kernel_copy_files = map_copy("kernel_copy_files", self.kernel_copy_files)?;
+        let mut template_files = Vec::with_capacity(self.template_files.len());
+        for f in self.template_files {
+            validate_manifest_rel("template_files.path", &f.path)?;
+            template_files.push(FileDigest {
+                path: f.path,
+                sha256: f.sha256,
+            });
+        }
+        let mut distribution_files = Vec::with_capacity(self.distribution_files.len());
+        for f in self.distribution_files {
+            validate_manifest_rel("distribution_files.path", &f.path)?;
+            distribution_files.push(FileDigest {
+                path: f.path,
+                sha256: f.sha256,
+            });
+        }
 
         Ok(BlockManifest {
             schema_version: self.schema_version,
@@ -925,33 +993,11 @@ impl RawBlockManifest {
                 update_policy,
             },
             reference,
-            port_copy_files: self
-                .port_copy_files
-                .into_iter()
-                .map(|p| CopyMapping {
-                    from: CopySource::Distribution,
-                    source: p.source,
-                    dest: p.dest,
-                })
-                .collect(),
-            copy_files: map_copy(self.copy_files)?,
-            kernel_copy_files: map_copy(self.kernel_copy_files)?,
-            template_files: self
-                .template_files
-                .into_iter()
-                .map(|f| FileDigest {
-                    path: f.path,
-                    sha256: f.sha256,
-                })
-                .collect(),
-            distribution_files: self
-                .distribution_files
-                .into_iter()
-                .map(|f| FileDigest {
-                    path: f.path,
-                    sha256: f.sha256,
-                })
-                .collect(),
+            port_copy_files,
+            copy_files,
+            kernel_copy_files,
+            template_files,
+            distribution_files,
         })
     }
 }

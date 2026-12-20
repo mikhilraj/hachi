@@ -8,10 +8,10 @@ use blocks_application::glob::{
 };
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
-    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, KernelCrateApi,
-    KernelManifestObserved, LocalCrateObserved, OwnerEntryObserved, OwnerEntrySpec,
-    PhysicalPathKey, WorkspaceDepObserved, WorkspaceDepSpec, WorkspacePackageFields,
-    WorkspaceStore, WorkspaceWiringSnapshot,
+    AncestorWorkspaceObserved, CrateDepEdgeSpec, CrateDepKind, CrateDepObserved,
+    CratePackageObserved, KernelCrateApi, KernelManifestObserved, LocalCrateObserved,
+    OwnerEntryObserved, OwnerEntrySpec, PhysicalPathKey, WorkspaceDepObserved, WorkspaceDepSpec,
+    WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
     BlocksLock, CatalogSourceKind, InstallMode, LocalOwner, LockedBlock, LockedFile, UpdatePolicy,
@@ -20,6 +20,7 @@ use blocks_domain::model::{
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::Dir;
 use shared_serialization_infrastructure::{serde, toml, toml_edit};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,112 @@ const MAX_GLOB_ENTRIES: usize = 16_384;
 const MAX_IMPLICIT_MEMBERS: usize = 4_096;
 const MAX_TOTAL_MANIFEST_VISITS: usize = 4_096;
 const MAX_PATH_DEP_DEPTH: usize = 64;
+const MAX_WORKSPACE_DIAGNOSTICS: usize = 64;
+const MAX_WORKSPACE_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+const MAX_SINGLE_WORKSPACE_DIAG_BYTES: usize = 512;
+const WORKSPACE_DIAG_NOTICE_RESERVE: usize = 96;
+const WORKSPACE_DIAG_BODY_BUDGET: usize =
+    MAX_WORKSPACE_DIAGNOSTIC_BYTES - WORKSPACE_DIAG_NOTICE_RESERVE;
+
+fn truncate_diag_utf8(msg: &str, max_bytes: usize) -> Cow<'_, str> {
+    if msg.len() <= max_bytes {
+        return Cow::Borrowed(msg);
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while end > 0 && !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Cow::Borrowed(&msg[..end]);
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}...", &msg[..end]))
+}
+
+/// Deduplicated, count- and byte-bounded collector for malformed workspace diagnostics.
+///
+/// Retains at most `MAX_WORKSPACE_DIAGNOSTICS` unique diagnostics within `16 KiB` total,
+/// recording an exact `"additional malformed workspace diagnostics omitted: N"` summary
+/// whenever duplicates or over-cap diagnostics are omitted.
+#[derive(Debug, Default)]
+struct MalformedDiagnostics {
+    items: Vec<String>,
+    seen: BTreeSet<String>,
+    used_bytes: usize,
+    omitted: usize,
+}
+
+impl MalformedDiagnostics {
+    fn push_str(&mut self, raw: &str) {
+        let bounded = truncate_diag_utf8(raw, MAX_SINGLE_WORKSPACE_DIAG_BYTES);
+        if self.seen.contains(bounded.as_ref()) {
+            self.omitted = self.omitted.saturating_add(1);
+            return;
+        }
+        if self.items.len() >= MAX_WORKSPACE_DIAGNOSTICS
+            || self.used_bytes.saturating_add(bounded.len()) > WORKSPACE_DIAG_BODY_BUDGET
+        {
+            self.omitted = self.omitted.saturating_add(1);
+            return;
+        }
+        let owned = bounded.into_owned();
+        self.used_bytes = self.used_bytes.saturating_add(owned.len());
+        self.seen.insert(owned.clone());
+        self.items.push(owned);
+    }
+
+    fn push(&mut self, msg: String) {
+        self.push_str(&msg);
+    }
+
+    /// Always records a high-priority hard-stop notice (e.g. global visit cap exceeded),
+    /// evicting the last normal diagnostic if the list or byte budget is already full while
+    /// keeping the omitted count exact and aggregate size strictly within budget.
+    fn push_priority(&mut self, msg: String) {
+        let bounded = truncate_diag_utf8(&msg, MAX_SINGLE_WORKSPACE_DIAG_BYTES);
+        if self.seen.contains(bounded.as_ref()) {
+            self.omitted = self.omitted.saturating_add(1);
+            return;
+        }
+        let owned = bounded.into_owned();
+        while !self.items.is_empty()
+            && (self.items.len() >= MAX_WORKSPACE_DIAGNOSTICS
+                || self.used_bytes.saturating_add(owned.len()) > WORKSPACE_DIAG_BODY_BUDGET)
+        {
+            if let Some(evicted) = self.items.pop() {
+                self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
+                self.seen.remove(&evicted);
+                self.omitted = self.omitted.saturating_add(1);
+            }
+        }
+        self.used_bytes = self.used_bytes.saturating_add(owned.len());
+        self.seen.insert(owned.clone());
+        self.items.push(owned);
+    }
+
+    fn extend<I: IntoIterator<Item = String>>(&mut self, iter: I) {
+        for msg in iter {
+            self.push(msg);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.omitted == 0
+    }
+
+    fn into_vec(mut self) -> Vec<String> {
+        if self.omitted > 0 {
+            self.items.push(format!(
+                "additional malformed workspace diagnostics omitted: {}",
+                self.omitted
+            ));
+        }
+        self.items
+    }
+}
 
 #[derive(Debug)]
 struct VisitBudget {
@@ -47,11 +154,11 @@ impl VisitBudget {
         }
     }
 
-    fn try_claim(&mut self, ws_cargo_rel: &str, malformed: &mut Vec<String>) -> bool {
+    fn try_claim(&mut self, ws_cargo_rel: &str, malformed: &mut MalformedDiagnostics) -> bool {
         if self.attempted >= self.cap {
             if !self.cap_reported {
                 self.cap_reported = true;
-                malformed.push(format!(
+                malformed.push_priority(format!(
                     "{ws_cargo_rel}: workspace manifest inspection exceeded global attempted-visit cap ({})",
                     self.cap
                 ));
@@ -85,6 +192,14 @@ enum PathVisitState {
 struct GlobExpansion {
     matched: Vec<String>,
     missing_manifest_dirs: Vec<String>,
+    symlink_conflicts: Vec<String>,
+    raw_hits: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct DefaultMembersGlobExpansion {
+    matched_dirs_by_glob: Vec<Vec<String>>,
+    symlink_conflicts: Vec<String>,
     raw_hits: Vec<usize>,
 }
 
@@ -96,6 +211,9 @@ enum ExternalWorkspaceCacheEntry {
         excludes: Vec<String>,
         literal_members: Vec<String>,
         member_globs: Vec<CargoGlob>,
+        member_glob_raws: Vec<String>,
+        default_member_literals: Vec<String>,
+        default_member_glob_raws: Vec<String>,
         deps: BTreeMap<String, WorkspaceDepObserved>,
     },
 }
@@ -217,7 +335,7 @@ impl FsWorkspaceStore {
         if let Ok(raw) = fs::read_to_string(&owners_path)
             && let Ok(table) = raw.parse::<toml::Table>()
         {
-            let mut ignored_malformed = Vec::new();
+            let mut ignored_malformed = MalformedDiagnostics::default();
             let parsed_owners =
                 parse_owners_table(&table, "dependency-owners.toml", &mut ignored_malformed);
             for (k, entry) in parsed_owners {
@@ -293,7 +411,7 @@ impl FsWorkspaceStore {
         ws_norm_dir: &str,
         ws_cargo_rel: &str,
         visit_budget: &mut VisitBudget,
-        malformed: &mut Vec<String>,
+        malformed: &mut MalformedDiagnostics,
         cache: &'a mut BTreeMap<String, ExternalWorkspaceCacheEntry>,
     ) -> Result<&'a ExternalWorkspaceCacheEntry> {
         if !cache.contains_key(ws_norm_dir) {
@@ -336,6 +454,7 @@ impl FsWorkspaceStore {
                                 }
                                 let mut literal_members = Vec::new();
                                 let mut member_globs = Vec::new();
+                                let mut member_glob_raws = Vec::new();
                                 if let Some(arr) = ws.get("members").and_then(toml::Value::as_array)
                                 {
                                     for item in arr {
@@ -343,11 +462,31 @@ impl FsWorkspaceStore {
                                             if contains_glob_meta(s) {
                                                 if let Ok(parsed) = CargoGlob::parse(s) {
                                                     member_globs.push(parsed);
+                                                    member_glob_raws.push(s.to_string());
                                                 }
                                             } else if let Ok(norm) =
                                                 normalize_workspace_member_literal(s)
                                             {
                                                 literal_members.push(norm);
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut default_member_literals = Vec::new();
+                                let mut default_member_glob_raws = Vec::new();
+                                if let Some(arr) =
+                                    ws.get("default-members").and_then(toml::Value::as_array)
+                                {
+                                    for item in arr {
+                                        if let Some(s) = item.as_str() {
+                                            if contains_glob_meta(s) {
+                                                if CargoGlob::parse(s).is_ok() {
+                                                    default_member_glob_raws.push(s.to_string());
+                                                }
+                                            } else if let Ok(norm) =
+                                                normalize_workspace_member_literal(s)
+                                            {
+                                                default_member_literals.push(norm);
                                             }
                                         }
                                     }
@@ -364,6 +503,9 @@ impl FsWorkspaceStore {
                                     excludes,
                                     literal_members,
                                     member_globs,
+                                    member_glob_raws,
+                                    default_member_literals,
+                                    default_member_glob_raws,
                                     deps,
                                 }
                             }
@@ -384,7 +526,7 @@ impl FsWorkspaceStore {
         has_self_workspace: bool,
         ws_cargo_rel: &str,
         visit_budget: &mut VisitBudget,
-        malformed: &mut Vec<String>,
+        malformed: &mut MalformedDiagnostics,
         cache: &mut BTreeMap<String, ExternalWorkspaceCacheEntry>,
     ) -> Result<std::result::Result<String, String>> {
         if has_self_workspace {
@@ -488,11 +630,13 @@ impl FsWorkspaceStore {
         parent_is_ws_member: bool,
         excludes: &[String],
         literal_members: &[String],
+        planned_norm_dirs: &BTreeSet<String>,
         visit_budget: &mut VisitBudget,
         discovered_members: &mut BTreeSet<String>,
         visited_repo_dirs: &mut BTreeMap<String, PathVisitState>,
         ext_ws_cache: &mut BTreeMap<String, ExternalWorkspaceCacheEntry>,
         worklist: &mut VecDeque<(PathWorkItem, usize)>,
+        diag: &mut MalformedDiagnostics,
         snap: &mut WorkspaceWiringSnapshot,
     ) -> Result<()> {
         let ws_cargo_rel = join_workspace_rel_path(workspace_root, "Cargo.toml");
@@ -507,7 +651,7 @@ impl FsWorkspaceStore {
                 if visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed)
                     != Some(PathVisitState::Failed)
                 {
-                    snap.malformed_manifests.push(format!(
+                    diag.push(format!(
                         "{ws_cargo_rel}: local path dependency points to virtual workspace root '{ws_cargo_rel}' instead of a package manifest"
                     ));
                 }
@@ -538,14 +682,14 @@ impl FsWorkspaceStore {
                     }
                     if is_nested_workspace {
                         visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                        snap.malformed_manifests.push(format!(
+                        diag.push(format!(
                             "{crate_cargo_rel}: unexcluded nested [workspace] inside '{workspace_root}' (Cargo rejects multiple workspace roots unless excluded in [workspace].exclude)"
                         ));
                         return Ok(());
                     }
                     if has_wrong_workspace_for_member {
                         visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                        snap.malformed_manifests.push(format!(
+                        diag.push(format!(
                             "{crate_cargo_rel}: [package].workspace points to a different workspace than '{workspace_root}'"
                         ));
                         return Ok(());
@@ -558,7 +702,7 @@ impl FsWorkspaceStore {
                 };
 
                 if discovered_members.len() >= MAX_IMPLICIT_MEMBERS {
-                    snap.malformed_manifests.push(format!(
+                    diag.push(format!(
                         "{ws_cargo_rel}: implicit workspace member discovery exceeded cap ({MAX_IMPLICIT_MEMBERS}) at '{promote_key}'"
                     ));
                     return Ok(());
@@ -579,7 +723,7 @@ impl FsWorkspaceStore {
             None => {}
         }
 
-        if !visit_budget.try_claim(&ws_cargo_rel, &mut snap.malformed_manifests) {
+        if !visit_budget.try_claim(&ws_cargo_rel, diag) {
             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
             return Ok(());
         }
@@ -589,14 +733,17 @@ impl FsWorkspaceStore {
                 Ok(table) => table,
                 Err(err) => {
                     visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                    snap.malformed_manifests
-                        .push(format!("{crate_cargo_rel}: {err}"));
+                    diag.push(format!("{crate_cargo_rel}: {err}"));
                     return Ok(());
                 }
             },
             None => {
+                if planned_norm_dirs.contains(norm_dir) {
+                    visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Member);
+                    return Ok(());
+                }
                 visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                snap.malformed_manifests.push(format!(
+                diag.push(format!(
                     "{crate_cargo_rel}: local path-dependency Cargo.toml not found"
                 ));
                 return Ok(());
@@ -609,17 +756,17 @@ impl FsWorkspaceStore {
 
         if !pkg_errors.is_empty() {
             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-            snap.malformed_manifests.extend(pkg_errors);
+            diag.extend(pkg_errors);
             return Ok(());
         }
         if !has_package {
             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
             if is_nested_workspace {
-                snap.malformed_manifests.push(format!(
+                diag.push(format!(
                     "{crate_cargo_rel}: local path dependency points to virtual workspace manifest instead of a package manifest"
                 ));
             } else {
-                snap.malformed_manifests.push(format!(
+                diag.push(format!(
                     "{crate_cargo_rel}: local path-dependency manifest is missing [package] or [project]"
                 ));
             }
@@ -627,7 +774,7 @@ impl FsWorkspaceStore {
         }
         if is_nested_workspace && package.workspace.is_some() {
             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-            snap.malformed_manifests.push(format!(
+            diag.push(format!(
                 "{crate_cargo_rel}: cannot configure both [workspace] and [package].workspace"
             ));
             return Ok(());
@@ -639,7 +786,7 @@ impl FsWorkspaceStore {
             match normalize_rel_join(norm_dir, raw_ws) {
                 None => {
                     visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                    snap.malformed_manifests.push(format!(
+                    diag.push(format!(
                         "{crate_cargo_rel}: [package].workspace '{raw_ws}' escapes repository root"
                     ));
                     return Ok(());
@@ -652,7 +799,7 @@ impl FsWorkspaceStore {
                         &target_ws,
                         &ws_cargo_rel,
                         visit_budget,
-                        &mut snap.malformed_manifests,
+                        diag,
                         ext_ws_cache,
                     )? {
                         ExternalWorkspaceCacheEntry::Workspace { .. } => {
@@ -660,21 +807,21 @@ impl FsWorkspaceStore {
                         }
                         ExternalWorkspaceCacheEntry::Missing => {
                             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{crate_cargo_rel}: [package].workspace '{raw_ws}' points to missing workspace manifest"
                             ));
                             return Ok(());
                         }
                         ExternalWorkspaceCacheEntry::NotWorkspace => {
                             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{crate_cargo_rel}: [package].workspace '{raw_ws}' points to manifest without [workspace]"
                             ));
                             return Ok(());
                         }
                         ExternalWorkspaceCacheEntry::Invalid(err) => {
                             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{crate_cargo_rel}: [package].workspace '{raw_ws}' is invalid: {err}"
                             ));
                             return Ok(());
@@ -693,14 +840,14 @@ impl FsWorkspaceStore {
                 if !is_excluded_path_with_literals(&rel_in_ws, excludes, literal_members) {
                     if is_nested_workspace {
                         visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                        snap.malformed_manifests.push(format!(
+                        diag.push(format!(
                             "{crate_cargo_rel}: unexcluded nested [workspace] inside '{workspace_root}' (Cargo rejects multiple workspace roots unless excluded in [workspace].exclude)"
                         ));
                         return Ok(());
                     }
                     if has_wrong_workspace_for_member {
                         visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                        snap.malformed_manifests.push(format!(
+                        diag.push(format!(
                             "{crate_cargo_rel}: [package].workspace '{:?}' does not match enclosing workspace '{workspace_root}'",
                             package.workspace
                         ));
@@ -708,7 +855,7 @@ impl FsWorkspaceStore {
                     }
                     if discovered_members.len() >= MAX_IMPLICIT_MEMBERS {
                         visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                        snap.malformed_manifests.push(format!(
+                        diag.push(format!(
                             "{ws_cargo_rel}: implicit workspace member discovery exceeded cap ({MAX_IMPLICIT_MEMBERS}) at '{rel_in_ws}'"
                         ));
                         return Ok(());
@@ -728,7 +875,7 @@ impl FsWorkspaceStore {
                 let member_key = relative_path_between(workspace_root, norm_dir);
                 if discovered_members.len() >= MAX_IMPLICIT_MEMBERS {
                     visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                    snap.malformed_manifests.push(format!(
+                    diag.push(format!(
                         "{ws_cargo_rel}: implicit workspace member discovery exceeded cap ({MAX_IMPLICIT_MEMBERS}) at '{member_key}'"
                     ));
                     return Ok(());
@@ -750,7 +897,7 @@ impl FsWorkspaceStore {
         // from a Member).
         if snap.path_dep_crates.len() >= MAX_IMPLICIT_MEMBERS {
             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-            snap.malformed_manifests.push(format!(
+            diag.push(format!(
                 "{ws_cargo_rel}: local path-dependency crate discovery exceeded cap ({MAX_IMPLICIT_MEMBERS}) at '{norm_dir}'"
             ));
             return Ok(());
@@ -1058,11 +1205,11 @@ impl WorkspaceStore for FsWorkspaceStore {
         let parsed_table = base.parse::<toml::Table>().map_err(|e| {
             HachiError::InvalidManifest(format!("dependency-owners.toml parse error: {e}"))
         })?;
-        let mut malformed = Vec::new();
+        let mut malformed = MalformedDiagnostics::default();
         let existing_owners =
             parse_owners_table(&parsed_table, "dependency-owners.toml", &mut malformed);
         if !malformed.is_empty() {
-            return Err(HachiError::InvalidManifest(malformed.join("; ")));
+            return Err(HachiError::InvalidManifest(malformed.into_vec().join("; ")));
         }
 
         let mut doc = base.parse::<toml_edit::DocumentMut>().map_err(|e| {
@@ -1173,10 +1320,20 @@ impl WorkspaceStore for FsWorkspaceStore {
     }
 
     fn inspect_workspace_wiring(&self, workspace_root: &str) -> Result<WorkspaceWiringSnapshot> {
+        self.inspect_workspace_wiring_with_planned_members(workspace_root, &[])
+    }
+
+    fn inspect_workspace_wiring_with_planned_members(
+        &self,
+        workspace_root: &str,
+        planned_literal_members: &[String],
+    ) -> Result<WorkspaceWiringSnapshot> {
         let norm_ws = normalize_workspace_root(workspace_root);
         let workspace_root = norm_ws.as_str();
         let mut snap = WorkspaceWiringSnapshot::default();
+        let mut diag = MalformedDiagnostics::default();
         let mut raw_members: Vec<String> = Vec::new();
+        let mut raw_default_members: Vec<String> = Vec::new();
         let mut raw_excludes: Vec<String> = Vec::new();
         let mut ws_cargo_exists = false;
         let mut ws_has_workspace = false;
@@ -1184,7 +1341,7 @@ impl WorkspaceStore for FsWorkspaceStore {
         let mut visit_budget = VisitBudget::new(MAX_TOTAL_MANIFEST_VISITS);
 
         let ws_cargo_rel = join_workspace_rel_path(workspace_root, "Cargo.toml");
-        if visit_budget.try_claim(&ws_cargo_rel, &mut snap.malformed_manifests)
+        if visit_budget.try_claim(&ws_cargo_rel, &mut diag)
             && let Some(raw) = self.read_file(&ws_cargo_rel)?
         {
             ws_cargo_exists = true;
@@ -1194,7 +1351,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                         ws_has_workspace = true;
                         match ws_val.as_table() {
                             None => {
-                                snap.malformed_manifests.push(format!(
+                                diag.push(format!(
                                     "{ws_cargo_rel}: [workspace] is not a TOML table"
                                 ));
                             }
@@ -1202,19 +1359,41 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 if let Some(members_val) = ws.get("members") {
                                     match members_val.as_array() {
                                         Some(members) => {
+                                            let non_str_msg = format!(
+                                                "{ws_cargo_rel}: [workspace].members contains non-string entry"
+                                            );
                                             for v in members {
                                                 if let Some(s) = v.as_str() {
                                                     raw_members.push(s.to_string());
                                                 } else {
-                                                    snap.malformed_manifests.push(format!(
-                                                        "{ws_cargo_rel}: [workspace].members contains non-string entry"
-                                                    ));
+                                                    diag.push_str(&non_str_msg);
                                                 }
                                             }
                                         }
                                         None => {
-                                            snap.malformed_manifests.push(format!(
+                                            diag.push(format!(
                                                 "{ws_cargo_rel}: [workspace].members is not a TOML array"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(default_members_val) = ws.get("default-members") {
+                                    match default_members_val.as_array() {
+                                        Some(default_members) => {
+                                            let non_str_msg = format!(
+                                                "{ws_cargo_rel}: [workspace].default-members contains non-string entry"
+                                            );
+                                            for v in default_members {
+                                                if let Some(s) = v.as_str() {
+                                                    raw_default_members.push(s.to_string());
+                                                } else {
+                                                    diag.push_str(&non_str_msg);
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            diag.push(format!(
+                                                "{ws_cargo_rel}: [workspace].default-members is not a TOML array"
                                             ));
                                         }
                                     }
@@ -1222,18 +1401,19 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 if let Some(exclude_val) = ws.get("exclude") {
                                     match exclude_val.as_array() {
                                         Some(excludes) => {
+                                            let non_str_msg = format!(
+                                                "{ws_cargo_rel}: [workspace].exclude contains non-string entry"
+                                            );
                                             for v in excludes {
                                                 if let Some(s) = v.as_str() {
                                                     raw_excludes.push(s.to_string());
                                                 } else {
-                                                    snap.malformed_manifests.push(format!(
-                                                        "{ws_cargo_rel}: [workspace].exclude contains non-string entry"
-                                                    ));
+                                                    diag.push_str(&non_str_msg);
                                                 }
                                             }
                                         }
                                         None => {
-                                            snap.malformed_manifests.push(format!(
+                                            diag.push(format!(
                                                 "{ws_cargo_rel}: [workspace].exclude is not a TOML array"
                                             ));
                                         }
@@ -1276,7 +1456,7 @@ impl WorkspaceStore for FsWorkspaceStore {
 
                     let (root_has_pkg, pkg, edges, pkg_errors) =
                         parse_crate_package_and_edges_checked(&table, &ws_cargo_rel);
-                    snap.malformed_manifests.extend(pkg_errors);
+                    diag.extend(pkg_errors);
                     if root_has_pkg {
                         has_root_package = true;
                         let root_pkg_workspace = pkg.workspace.clone();
@@ -1285,18 +1465,18 @@ impl WorkspaceStore for FsWorkspaceStore {
                             || pkg.rust_version_workspace
                             || pkg.license_workspace;
                         if ws_has_workspace && root_pkg_workspace.is_some() {
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{ws_cargo_rel}: cannot configure both [workspace] and [package].workspace"
                             ));
                         } else if !ws_has_workspace
                             && let Some(raw_ws) = root_pkg_workspace.as_deref()
                         {
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{ws_cargo_rel}: [package].workspace '{raw_ws}' binds this package to an enclosing workspace; refusing to convert it into a nested [workspace]"
                             ));
                         }
                         if !ws_has_workspace && root_inherits_workspace_pkg {
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{ws_cargo_rel}: package inherits [workspace.package] fields while lacking a local [workspace] definition"
                             ));
                         }
@@ -1307,8 +1487,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                     }
                 }
                 Err(err) => {
-                    snap.malformed_manifests
-                        .push(format!("{ws_cargo_rel}: {err}"));
+                    diag.push(format!("{ws_cargo_rel}: {err}"));
                 }
             }
         }
@@ -1323,6 +1502,8 @@ impl WorkspaceStore for FsWorkspaceStore {
         // - If `workspace_root/Cargo.toml` lacks `[workspace]` and is NOT excluded by its
         //   nearest enclosing ancestor `[workspace]`, adding `[workspace]` would detach or
         //   break the enclosing parent workspace -> fail closed before writes!
+        // - Record every enclosing ancestor `[workspace]` so callers can test planned and
+        //   managed child directories/crates against ancestor `members` & `default-members`.
         if ws_cargo_exists && !norm_ws_root.is_empty() {
             let mut cursor = norm_ws_root.as_str();
             let mut found_nearest_enclosing_ws = false;
@@ -1336,14 +1517,14 @@ impl WorkspaceStore for FsWorkspaceStore {
                     parent,
                     &ws_cargo_rel,
                     &mut visit_budget,
-                    &mut snap.malformed_manifests,
+                    &mut diag,
                     &mut ext_ws_cache,
                 )? {
                     ExternalWorkspaceCacheEntry::Missing
                     | ExternalWorkspaceCacheEntry::NotWorkspace => {}
                     ExternalWorkspaceCacheEntry::Invalid(err) => {
                         if !ws_has_workspace && !found_nearest_enclosing_ws {
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{ws_cargo_rel}: enclosing ancestor workspace manifest is invalid: {err}"
                             ));
                             break;
@@ -1353,6 +1534,9 @@ impl WorkspaceStore for FsWorkspaceStore {
                         excludes,
                         literal_members,
                         member_globs,
+                        member_glob_raws,
+                        default_member_literals,
+                        default_member_glob_raws,
                         ..
                     } => {
                         let anc_ws_root = if parent.is_empty() { "." } else { parent };
@@ -1371,7 +1555,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 member_globs.iter().any(|g| g.matches_entry(&segs, true))
                             };
                             if explicitly_in_anc || matched_by_anc_glob {
-                                snap.malformed_manifests.push(format!(
+                                diag.push(format!(
                                     "{ws_cargo_rel}: workspace root '{workspace_root}' is a member of enclosing parent workspace '{anc_ws_root}' (Cargo rejects multiple workspace roots in the same workspace)"
                                 ));
                             } else if !ws_has_workspace
@@ -1379,10 +1563,19 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 && !excluded_by_anc
                             {
                                 let anc_cargo = join_workspace_rel_path(anc_ws_root, "Cargo.toml");
-                                snap.malformed_manifests.push(format!(
+                                diag.push(format!(
                                     "{ws_cargo_rel}: package '{workspace_root}' belongs to enclosing parent workspace '{anc_ws_root}' (not excluded in '{anc_cargo}'); refusing to create a conflicting nested [workspace]"
                                 ));
                             }
+                            snap.ancestor_workspaces.push(AncestorWorkspaceObserved {
+                                ancestor_root: anc_ws_root.to_string(),
+                                child_rel_in_ancestor: rel_in_anc,
+                                excludes: excludes.clone(),
+                                literal_members: literal_members.clone(),
+                                member_globs: member_glob_raws.clone(),
+                                default_member_literals: default_member_literals.clone(),
+                                default_member_globs: default_member_glob_raws.clone(),
+                            });
                         }
                         found_nearest_enclosing_ws = true;
                     }
@@ -1403,7 +1596,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                     snap.workspace_excludes.push(norm.clone());
                     exclude_paths.push(norm);
                 }
-                Err(err) => snap.malformed_manifests.push(format!(
+                Err(err) => diag.push(format!(
                     "{ws_cargo_rel}: invalid [workspace].exclude entry '{pat}': {err}"
                 )),
             }
@@ -1411,7 +1604,7 @@ impl WorkspaceStore for FsWorkspaceStore {
 
         // Expand literal AND glob `[workspace].members` deterministically while respecting
         // Cargo's exact literal-member-overrides-exclude precedence (fail closed on malformed
-        // globs, missing members, OR matched directories lacking a `Cargo.toml`).
+        // globs, missing members, matching symlinks, OR matched directories lacking `Cargo.toml`).
         let mut discovered_members: BTreeSet<String> = BTreeSet::new();
         let mut literal_members: Vec<String> = Vec::new();
         let mut member_globs: Vec<CargoGlob> = Vec::new();
@@ -1422,7 +1615,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                         snap.workspace_member_globs.push(entry.clone());
                         member_globs.push(parsed);
                     }
-                    Err(err) => snap.malformed_manifests.push(format!(
+                    Err(err) => diag.push(format!(
                         "{ws_cargo_rel}: invalid [workspace].members glob '{entry}': {err}"
                     )),
                 }
@@ -1434,25 +1627,94 @@ impl WorkspaceStore for FsWorkspaceStore {
                             discovered_members.insert(norm);
                         }
                     }
-                    Err(err) => snap.malformed_manifests.push(format!(
+                    Err(err) => diag.push(format!(
                         "{ws_cargo_rel}: invalid [workspace].members entry '{entry}': {err}"
                     )),
                 }
             }
         }
+
+        // Overlay planned new literal members (when re-expanding subtrees un-excluded by install
+        // preflight) while tracking which members are planned so missing `Cargo.toml` on the
+        // planned member itself does not trigger a false error before writes.
+        let mut planned_set: BTreeSet<String> = BTreeSet::new();
+        let mut planned_norm_dirs: BTreeSet<String> = BTreeSet::new();
+        for planned in planned_literal_members {
+            if let Ok(norm) = normalize_workspace_member_literal(planned) {
+                if !literal_members.iter().any(|m| m == &norm) {
+                    literal_members.push(norm.clone());
+                }
+                if norm != "." {
+                    planned_set.insert(norm.clone());
+                    if let Some(norm_dir) = normalize_rel_join(workspace_root, &norm) {
+                        planned_norm_dirs.insert(norm_dir);
+                    }
+                }
+            }
+        }
         snap.workspace_literal_members = literal_members.clone();
 
-        if !member_globs.is_empty() {
-            let ws_dir = if workspace_root == "." {
-                self.repo_root.clone()
+        // Parse & validate `[workspace].default-members` entries (literals & globs).
+        let mut default_member_globs: Vec<CargoGlob> = Vec::new();
+        for entry in &raw_default_members {
+            if contains_glob_meta(entry) {
+                match CargoGlob::parse(entry) {
+                    Ok(parsed) => {
+                        snap.workspace_default_member_globs.push(entry.clone());
+                        default_member_globs.push(parsed);
+                    }
+                    Err(err) => diag.push(format!(
+                        "{ws_cargo_rel}: invalid [workspace].default-members glob '{entry}': {err}"
+                    )),
+                }
             } else {
-                self.repo_root.join(workspace_root)
-            };
+                match normalize_workspace_member_literal(entry) {
+                    Ok(norm) => {
+                        snap.workspace_default_member_literals.push(norm);
+                    }
+                    Err(err) => diag.push(format!(
+                        "{ws_cargo_rel}: invalid [workspace].default-members entry '{entry}': {err}"
+                    )),
+                }
+            }
+        }
+
+        let ws_dir = if workspace_root == "." {
+            self.repo_root.clone()
+        } else {
+            self.repo_root.join(workspace_root)
+        };
+
+        // Explicitly refuse symlinks along any literal `[workspace].members` or
+        // `[workspace].default-members` path fail-closed (Cargo enumerates symlinked members).
+        if ws_dir.is_dir() {
+            for lit in &literal_members {
+                if lit != "."
+                    && let Some(sym) = first_symlink_component_in_dir(&ws_dir, lit, true)
+                {
+                    diag.push(format!(
+                        "{ws_cargo_rel}: unsupported symlink '{sym}' at [workspace].members entry '{lit}' (Cargo follows symlinks in workspace members, which Hachi refuses fail-closed)"
+                    ));
+                }
+            }
+            for lit in &snap.workspace_default_member_literals {
+                if lit != "."
+                    && let Some(sym) = first_symlink_component_in_dir(&ws_dir, lit, true)
+                {
+                    diag.push(format!(
+                        "{ws_cargo_rel}: unsupported symlink '{sym}' at [workspace].default-members entry '{lit}' (Cargo follows symlinks in default-members, which Hachi refuses fail-closed)"
+                    ));
+                }
+            }
+        }
+
+        if !member_globs.is_empty() {
             match expand_workspace_member_globs(
                 &ws_dir,
                 &member_globs,
                 &exclude_paths,
                 &literal_members,
+                &planned_set,
             ) {
                 Ok(expansion) => {
                     for (raw_pat, hits) in snap
@@ -1465,13 +1727,50 @@ impl WorkspaceStore for FsWorkspaceStore {
                     }
                     discovered_members.extend(expansion.matched);
                     for missing_dir in expansion.missing_manifest_dirs {
-                        snap.malformed_manifests.push(format!(
+                        diag.push(format!(
                             "{ws_cargo_rel}: [workspace].members glob matched directory '{missing_dir}' which has no Cargo.toml"
                         ));
                     }
+                    for sym_path in expansion.symlink_conflicts {
+                        diag.push(format!(
+                            "{ws_cargo_rel}: unsupported symlink '{sym_path}' matching [workspace].members glob (Cargo follows symlinks in member globs, which Hachi refuses fail-closed)"
+                        ));
+                    }
                 }
-                Err(err) => snap.malformed_manifests.push(format!(
+                Err(err) => diag.push(format!(
                     "{ws_cargo_rel}: failed to expand [workspace].members globs: {err}"
+                )),
+            }
+        }
+
+        if !default_member_globs.is_empty() {
+            match expand_workspace_default_member_globs(
+                &ws_dir,
+                &default_member_globs,
+                &member_globs,
+                &exclude_paths,
+                &literal_members,
+            ) {
+                Ok(expansion) => {
+                    for ((raw_pat, hits), dirs) in snap
+                        .workspace_default_member_globs
+                        .iter()
+                        .zip(expansion.raw_hits.iter().copied())
+                        .zip(expansion.matched_dirs_by_glob)
+                    {
+                        snap.workspace_default_member_glob_raw_hits
+                            .insert(raw_pat.clone(), hits);
+                        snap.workspace_default_member_glob_dirs
+                            .insert(raw_pat.clone(), dirs);
+                    }
+                    for sym_path in expansion.symlink_conflicts {
+                        diag.push(format!(
+                            "{ws_cargo_rel}: unsupported symlink '{sym_path}' matching [workspace].default-members glob (Cargo follows symlinks in default-members globs, which Hachi refuses fail-closed)"
+                        ));
+                    }
+                }
+                Err(err) => diag.push(format!(
+                    "{ws_cargo_rel}: failed to expand [workspace].default-members globs: {err}"
                 )),
             }
         }
@@ -1490,12 +1789,17 @@ impl WorkspaceStore for FsWorkspaceStore {
 
         let initial_members: Vec<String> = discovered_members.iter().cloned().collect();
         for member in initial_members {
-            if !visit_budget.try_claim(&ws_cargo_rel, &mut snap.malformed_manifests) {
+            if !visit_budget.try_claim(&ws_cargo_rel, &mut diag) {
                 break;
             }
             let member_norm_dir = normalize_rel_join(workspace_root, &member);
             if let Some(norm_dir) = &member_norm_dir {
                 visited_repo_dirs.insert(norm_dir.clone(), PathVisitState::Member);
+            }
+            // Skip reading symlinked member manifests (already recorded in `diag` above;
+            // `read_file` would otherwise return a raw `PathEscape` error).
+            if first_symlink_component_in_dir(&ws_dir, &member, true).is_some() {
+                continue;
             }
             let crate_cargo_rel =
                 join_workspace_rel_path(workspace_root, &format!("{member}/Cargo.toml"));
@@ -1504,13 +1808,13 @@ impl WorkspaceStore for FsWorkspaceStore {
                     Ok(table) => {
                         let (member_has_pkg, pkg, edges, pkg_errors) =
                             parse_crate_package_and_edges_checked(&table, &crate_cargo_rel);
-                        snap.malformed_manifests.extend(pkg_errors);
+                        diag.extend(pkg_errors);
                         if table.contains_key("workspace") {
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{crate_cargo_rel}: unexcluded nested [workspace] inside '{workspace_root}' (Cargo rejects multiple workspace roots in the same workspace)"
                             ));
                         } else if !member_has_pkg {
-                            snap.malformed_manifests.push(format!(
+                            diag.push(format!(
                                 "{crate_cargo_rel}: workspace member manifest is missing [package] or [project]"
                             ));
                         }
@@ -1519,7 +1823,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 .as_deref()
                                 .and_then(|dir| normalize_rel_join(dir, raw_ws));
                             if resolved_ws.as_deref() != Some(norm_ws_root.as_str()) {
-                                snap.malformed_manifests.push(format!(
+                                diag.push(format!(
                                     "{crate_cargo_rel}: [package].workspace '{raw_ws}' does not match workspace root '{workspace_root}'"
                                 ));
                             }
@@ -1531,14 +1835,15 @@ impl WorkspaceStore for FsWorkspaceStore {
                         worklist.push_back((PathWorkItem::WorkspaceMember(member), 0));
                     }
                     Err(err) => {
-                        snap.malformed_manifests
-                            .push(format!("{crate_cargo_rel}: {err}"));
+                        diag.push(format!("{crate_cargo_rel}: {err}"));
                     }
                 },
                 None => {
-                    snap.malformed_manifests.push(format!(
-                        "{crate_cargo_rel}: workspace member Cargo.toml not found"
-                    ));
+                    if !planned_set.contains(&member) {
+                        diag.push(format!(
+                            "{crate_cargo_rel}: workspace member Cargo.toml not found"
+                        ));
+                    }
                 }
             }
         }
@@ -1559,7 +1864,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                     PathWorkItem::WorkspaceMember(m) => m.as_str(),
                     PathWorkItem::ExternalPathCrate(d) => d.as_str(),
                 };
-                snap.malformed_manifests.push(format!(
+                diag.push(format!(
                     "{ws_cargo_rel}: local path-dependency member discovery exceeded depth limit ({MAX_PATH_DEP_DEPTH}) at '{label}'"
                 ));
                 break;
@@ -1581,7 +1886,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                             if let Some(rel) = edge.path.as_deref() {
                                 match normalize_rel_join(&member_base, rel) {
                                     Some(norm_dir) => candidate_dirs.push(norm_dir),
-                                    None => snap.malformed_manifests.push(format!(
+                                    None => diag.push(format!(
                                         "{member_cargo}: local path dependency '{rel}' escapes repository root"
                                     )),
                                 }
@@ -1591,7 +1896,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                             {
                                 match normalize_rel_join(workspace_root, rel) {
                                     Some(norm_dir) => candidate_dirs.push(norm_dir),
-                                    None => snap.malformed_manifests.push(format!(
+                                    None => diag.push(format!(
                                         "{ws_cargo_rel}: [workspace.dependencies].{} path '{rel}' escapes repository root",
                                         edge.key
                                     )),
@@ -1633,7 +1938,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                             if let Some(rel) = edge.path.as_deref() {
                                 match normalize_rel_join(src_dir, rel) {
                                     Some(norm_dir) => candidate_dirs.push(norm_dir),
-                                    None => snap.malformed_manifests.push(format!(
+                                    None => diag.push(format!(
                                         "{src_cargo}: local path dependency '{rel}' escapes repository root"
                                     )),
                                 }
@@ -1649,11 +1954,11 @@ impl WorkspaceStore for FsWorkspaceStore {
                             has_self_workspace,
                             &ws_cargo_rel,
                             &mut visit_budget,
-                            &mut snap.malformed_manifests,
+                            &mut diag,
                             &mut ext_ws_cache,
                         )? {
                             Err(reason) => {
-                                snap.malformed_manifests.push(format!(
+                                diag.push(format!(
                                     "{src_cargo}: workspace inheritance failed: {reason}"
                                 ));
                             }
@@ -1672,7 +1977,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                                     for key in inherited_ws_keys {
                                         match deps.get(&key) {
                                             None => {
-                                                snap.malformed_manifests.push(format!(
+                                                diag.push(format!(
                                                     "{src_cargo}: inherited dependency '{key}' not found in enclosing workspace '{ext_ws_cargo}'"
                                                 ));
                                             }
@@ -1685,7 +1990,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                                                             candidate_dirs.push(norm_dir);
                                                         }
                                                         None => {
-                                                            snap.malformed_manifests.push(format!(
+                                                            diag.push(format!(
                                                                 "{ext_ws_cargo}: [workspace.dependencies].{key} path '{rel}' escapes repository root"
                                                             ));
                                                         }
@@ -1719,11 +2024,13 @@ impl WorkspaceStore for FsWorkspaceStore {
                     parent_is_ws_member,
                     &exclude_paths,
                     &literal_members,
+                    &planned_norm_dirs,
                     &mut visit_budget,
                     &mut discovered_members,
                     &mut visited_repo_dirs,
                     &mut ext_ws_cache,
                     &mut worklist,
+                    &mut diag,
                     &mut snap,
                 )?;
             }
@@ -1739,16 +2046,15 @@ impl WorkspaceStore for FsWorkspaceStore {
         if let Some(raw) = self.read_file(&owners_rel)? {
             match raw.parse::<toml::Table>() {
                 Ok(table) => {
-                    snap.owner_entries =
-                        parse_owners_table(&table, &owners_rel, &mut snap.malformed_manifests);
+                    snap.owner_entries = parse_owners_table(&table, &owners_rel, &mut diag);
                 }
                 Err(err) => {
-                    snap.malformed_manifests
-                        .push(format!("{owners_rel}: {err}"));
+                    diag.push(format!("{owners_rel}: {err}"));
                 }
             }
         }
 
+        snap.malformed_manifests = diag.into_vec();
         Ok(snap)
     }
 
@@ -2067,7 +2373,7 @@ fn parse_opt_string_field(
     field: &str,
     owners_rel: &str,
     owner_key: &str,
-    malformed: &mut Vec<String>,
+    malformed: &mut MalformedDiagnostics,
 ) -> Option<String> {
     match tbl.get(field) {
         None => None,
@@ -2233,19 +2539,23 @@ fn parse_string_list_field(
     field: &str,
     owners_rel: &str,
     owner_key: &str,
-    malformed: &mut Vec<String>,
+    malformed: &mut MalformedDiagnostics,
 ) -> Vec<String> {
     match tbl.get(field) {
         None => Vec::new(),
         Some(toml::Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
+            let mut non_str_msg: Option<String> = None;
             for item in arr {
                 if let Some(s) = item.as_str() {
                     out.push(s.to_string());
                 } else {
-                    malformed.push(format!(
-                        "{owners_rel}: [owners.{owner_key}].{field} contains non-string entry"
-                    ));
+                    let msg = non_str_msg.get_or_insert_with(|| {
+                        format!(
+                            "{owners_rel}: [owners.{owner_key}].{field} contains non-string entry"
+                        )
+                    });
+                    malformed.push_str(msg);
                 }
             }
             out
@@ -2291,7 +2601,7 @@ fn normalize_workspace_member_literal(raw: &str) -> std::result::Result<String, 
 fn parse_owners_table(
     table: &toml::Table,
     owners_rel: &str,
-    malformed: &mut Vec<String>,
+    malformed: &mut MalformedDiagnostics,
 ) -> BTreeMap<String, OwnerEntryObserved> {
     let mut parsed = BTreeMap::new();
     let Some(owners_val) = table.get("owners") else {
@@ -2307,14 +2617,16 @@ fn parse_owners_table(
             toml::Value::Array(arr) => {
                 let mut owns_external = Vec::with_capacity(arr.len());
                 let mut array_valid = true;
+                let mut non_str_msg: Option<String> = None;
                 for item in arr {
                     if let Some(s) = item.as_str() {
                         owns_external.push(s.to_string());
                     } else {
                         array_valid = false;
-                        malformed.push(format!(
-                            "{owners_rel}: [owners.{k}] array contains non-string entry"
-                        ));
+                        let msg = non_str_msg.get_or_insert_with(|| {
+                            format!("{owners_rel}: [owners.{k}] array contains non-string entry")
+                        });
+                        malformed.push_str(msg);
                     }
                 }
                 if array_valid {
@@ -2517,29 +2829,73 @@ fn is_case_insensitive_mount(_canon_path: &Path) -> bool {
     cfg!(windows)
 }
 
+/// Checks every path prefix component of `rel_path` (and optionally `<rel_path>/Cargo.toml`)
+/// under `ws_dir`, returning the first relative path component that is a filesystem symlink.
+fn first_symlink_component_in_dir(
+    ws_dir: &Path,
+    rel_path: &str,
+    check_cargo_toml: bool,
+) -> Option<String> {
+    let mut cur = ws_dir.to_path_buf();
+    let mut prefix = String::new();
+    for seg in rel_path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        cur.push(seg);
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return Some(prefix),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    if check_cargo_toml {
+        let manifest = cur.join("Cargo.toml");
+        if fs::symlink_metadata(&manifest)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            return Some(if prefix.is_empty() {
+                "Cargo.toml".to_string()
+            } else {
+                format!("{prefix}/Cargo.toml")
+            });
+        }
+    }
+    None
+}
+
 /// Deterministically expands Cargo workspace member globs using a bounded iterative directory
-/// walk (skipping ONLY `.git` and symlinks — NEVER silently skipping `target`! — counting raw
+/// walk (skipping `.git` — NEVER silently skipping `target` or matching symlinks! — counting raw
 /// filesystem hits BEFORE `[workspace].exclude` or `Cargo.toml` filtering using exact Cargo
 /// directory-only rules for trailing `/` and `**`, honoring Cargo's literal-member-overrides-
 /// exclude precedence, pruning non-matching prefix subtrees via `CargoGlob::can_match_descendant`,
+/// explicitly recording non-excluded symlinks that match or prefix any glob fail-closed,
 /// enforcing strict bounded walk limits fail-closed, and recording non-excluded matched
-/// directories lacking a `Cargo.toml` so callers fail closed).
+/// directories lacking a `Cargo.toml` unless listed in `planned_set`).
 fn expand_workspace_member_globs(
     ws_dir: &Path,
     member_globs: &[CargoGlob],
     excludes: &[String],
     literal_members: &[String],
+    planned_set: &BTreeSet<String>,
 ) -> std::result::Result<GlobExpansion, String> {
     let mut raw_hits = vec![0usize; member_globs.len()];
     if !ws_dir.is_dir() {
         return Ok(GlobExpansion {
             matched: Vec::new(),
             missing_manifest_dirs: Vec::new(),
+            symlink_conflicts: Vec::new(),
             raw_hits,
         });
     }
     let mut matched = BTreeSet::new();
     let mut missing_manifest_dirs = BTreeSet::new();
+    let mut symlink_conflicts = BTreeSet::new();
     let mut stack: Vec<(PathBuf, Vec<String>, usize)> = vec![(ws_dir.to_path_buf(), Vec::new(), 0)];
     let mut visited_dirs = 0usize;
     let mut visited_entries = 0usize;
@@ -2574,9 +2930,6 @@ fn expand_workspace_member_globs(
                     entry.path().display()
                 )
             })?;
-            if file_type.is_symlink() {
-                continue;
-            }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
@@ -2592,6 +2945,21 @@ fn expand_workspace_member_globs(
             let mut child_segs = rel_segs.clone();
             child_segs.push(name);
             let seg_refs: Vec<&str> = child_segs.iter().map(String::as_str).collect();
+            let child_rel = child_segs.join("/");
+            let child_excluded =
+                is_excluded_path_with_literals(&child_rel, excludes, literal_members);
+
+            if file_type.is_symlink() {
+                if !child_excluded
+                    && member_globs.iter().any(|g| {
+                        g.matches_entry(&seg_refs, true) || g.can_match_descendant(&seg_refs)
+                    })
+                {
+                    symlink_conflicts.insert(child_rel);
+                }
+                continue;
+            }
+
             let is_dir = file_type.is_dir();
 
             // Count raw filesystem glob hits BEFORE applying `[workspace].exclude` or
@@ -2610,14 +2978,17 @@ fn expand_workspace_member_globs(
                 continue;
             }
 
-            let child_rel = child_segs.join("/");
-            let child_excluded =
-                is_excluded_path_with_literals(&child_rel, excludes, literal_members);
             if !child_excluded {
                 if any_match {
-                    if child_path.join("Cargo.toml").is_file() {
+                    let manifest_path = child_path.join("Cargo.toml");
+                    if fs::symlink_metadata(&manifest_path)
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_symlink())
+                    {
+                        symlink_conflicts.insert(format!("{child_rel}/Cargo.toml"));
+                    } else if manifest_path.is_file() {
                         matched.insert(child_rel);
-                    } else {
+                    } else if !planned_set.contains(&child_rel) {
                         missing_manifest_dirs.insert(child_rel);
                     }
                 }
@@ -2652,6 +3023,123 @@ fn expand_workspace_member_globs(
     Ok(GlobExpansion {
         matched: matched.into_iter().collect(),
         missing_manifest_dirs: missing_manifest_dirs.into_iter().collect(),
+        symlink_conflicts: symlink_conflicts.into_iter().collect(),
+        raw_hits,
+    })
+}
+
+/// Deterministically expands `[workspace].default-members` globs using the same bounded walk
+/// limits, recording raw filesystem hits and matched directories per glob while explicitly
+/// refusing matching or prefix symlinks fail-closed.
+fn expand_workspace_default_member_globs(
+    ws_dir: &Path,
+    default_member_globs: &[CargoGlob],
+    member_globs: &[CargoGlob],
+    excludes: &[String],
+    literal_members: &[String],
+) -> std::result::Result<DefaultMembersGlobExpansion, String> {
+    let mut raw_hits = vec![0usize; default_member_globs.len()];
+    if !ws_dir.is_dir() {
+        return Ok(DefaultMembersGlobExpansion {
+            matched_dirs_by_glob: vec![Vec::new(); default_member_globs.len()],
+            symlink_conflicts: Vec::new(),
+            raw_hits,
+        });
+    }
+    let mut matched_dirs_sets: Vec<BTreeSet<String>> =
+        vec![BTreeSet::new(); default_member_globs.len()];
+    let mut symlink_conflicts = BTreeSet::new();
+    let mut stack: Vec<(PathBuf, Vec<String>, usize)> = vec![(ws_dir.to_path_buf(), Vec::new(), 0)];
+    let mut visited_dirs = 0usize;
+    let mut visited_entries = 0usize;
+
+    while let Some((dir_path, rel_segs, depth)) = stack.pop() {
+        if depth > MAX_GLOB_DEPTH {
+            return Err(format!(
+                "workspace default-members glob traversal exceeded maximum depth ({MAX_GLOB_DEPTH})"
+            ));
+        }
+        visited_dirs += 1;
+        if visited_dirs > MAX_GLOB_WALK_DIRS {
+            return Err(format!(
+                "workspace default-members glob traversal exceeded maximum visited directories ({MAX_GLOB_WALK_DIRS})"
+            ));
+        }
+        let read_dir = fs::read_dir(&dir_path)
+            .map_err(|e| format!("unable to read directory '{}': {e}", dir_path.display()))?;
+        let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+        for entry_res in read_dir {
+            visited_entries += 1;
+            if visited_entries > MAX_GLOB_ENTRIES {
+                return Err(format!(
+                    "workspace default-members glob traversal exceeded maximum visited entries ({MAX_GLOB_ENTRIES})"
+                ));
+            }
+            let entry = entry_res
+                .map_err(|e| format!("failed reading entry under '{}': {e}", dir_path.display()))?;
+            let file_type = entry.file_type().map_err(|e| {
+                format!(
+                    "failed inspecting file type for '{}': {e}",
+                    entry.path().display()
+                )
+            })?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == ".git" {
+                continue;
+            }
+            entries.push((name, entry.path(), file_type));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, child_path, file_type) in entries.into_iter().rev() {
+            let mut child_segs = rel_segs.clone();
+            child_segs.push(name);
+            let seg_refs: Vec<&str> = child_segs.iter().map(String::as_str).collect();
+            let child_rel = child_segs.join("/");
+
+            if file_type.is_symlink() {
+                let child_excluded =
+                    is_excluded_path_with_literals(&child_rel, excludes, literal_members);
+                let matched_by_member_glob = member_globs
+                    .iter()
+                    .any(|g| g.matches_entry(&seg_refs, true));
+                if default_member_globs
+                    .iter()
+                    .any(|g| g.matches_entry(&seg_refs, true) || g.can_match_descendant(&seg_refs))
+                    && !(child_excluded && matched_by_member_glob)
+                {
+                    symlink_conflicts.insert(child_rel);
+                }
+                continue;
+            }
+
+            let is_dir = file_type.is_dir();
+            for (idx, g) in default_member_globs.iter().enumerate() {
+                if g.matches_entry(&seg_refs, is_dir) {
+                    raw_hits[idx] += 1;
+                    if is_dir {
+                        matched_dirs_sets[idx].insert(child_rel.clone());
+                    }
+                }
+            }
+            if is_dir
+                && default_member_globs
+                    .iter()
+                    .any(|g| g.can_match_descendant(&seg_refs))
+            {
+                stack.push((child_path, child_segs, depth + 1));
+            }
+        }
+    }
+
+    Ok(DefaultMembersGlobExpansion {
+        matched_dirs_by_glob: matched_dirs_sets
+            .into_iter()
+            .map(|s| s.into_iter().collect())
+            .collect(),
+        symlink_conflicts: symlink_conflicts.into_iter().collect(),
         raw_hits,
     })
 }
@@ -3331,8 +3819,9 @@ mod tests {
         }
         std::fs::create_dir_all(&deep_docs).unwrap();
 
+        let empty = BTreeSet::new();
         let globs = vec![CargoGlob::parse("crates/*/application").unwrap()];
-        let exp = expand_workspace_member_globs(&ws, &globs, &[], &[]).unwrap();
+        let exp = expand_workspace_member_globs(&ws, &globs, &[], &[], &empty).unwrap();
         assert_eq!(exp.matched, vec!["crates/app/application".to_string()]);
         assert_eq!(
             exp.missing_manifest_dirs,
@@ -3346,7 +3835,7 @@ mod tests {
         }
         std::fs::create_dir_all(&deep_crates).unwrap();
         let deep_globs = vec![CargoGlob::parse("crates/**").unwrap()];
-        let err = expand_workspace_member_globs(&ws, &deep_globs, &[], &[]).unwrap_err();
+        let err = expand_workspace_member_globs(&ws, &deep_globs, &[], &[], &empty).unwrap_err();
         assert!(err.contains("maximum depth"), "{err}");
 
         let _ = std::fs::remove_dir_all(&ws);
@@ -3443,8 +3932,9 @@ mod tests {
         )
         .unwrap();
 
+        let empty = BTreeSet::new();
         let globs = vec![CargoGlob::parse("crates/*/application").unwrap()];
-        let exp = expand_workspace_member_globs(&ws, &globs, &[], &[]).unwrap();
+        let exp = expand_workspace_member_globs(&ws, &globs, &[], &[], &empty).unwrap();
         assert_eq!(exp.matched, vec!["crates/target/application".to_string()]);
         assert!(exp.missing_manifest_dirs.is_empty());
 
@@ -3622,8 +4112,9 @@ mod tests {
             CargoGlob::parse("notes/*").unwrap(),
             CargoGlob::parse("empty/*").unwrap(),
         ];
+        let empty = BTreeSet::new();
         let excludes = vec!["extras/disabled".to_string()];
-        let exp = expand_workspace_member_globs(&ws, &globs, &excludes, &[]).unwrap();
+        let exp = expand_workspace_member_globs(&ws, &globs, &excludes, &[], &empty).unwrap();
         assert_eq!(
             exp.matched,
             vec![
@@ -3641,7 +4132,7 @@ mod tests {
         // Unbounded `**` MUST fail closed when hitting MAX_GLOB_DEPTH inside `target/debug`
         // rather than silently skipping `target`.
         let unbounded = vec![CargoGlob::parse("**").unwrap()];
-        let err = expand_workspace_member_globs(&ws, &unbounded, &[], &[]).unwrap_err();
+        let err = expand_workspace_member_globs(&ws, &unbounded, &[], &[], &empty).unwrap_err();
         assert!(err.contains("maximum depth"), "{err}");
 
         let _ = std::fs::remove_dir_all(&ws);
@@ -3923,7 +4414,7 @@ owns_external = [
             "[owners]\nbad = true\n",
         ] {
             let tbl: toml::Table = bad.parse().unwrap();
-            let mut malformed = Vec::new();
+            let mut malformed = MalformedDiagnostics::default();
             let _ = parse_owners_table(&tbl, "dependency-owners.toml", &mut malformed);
             assert!(
                 !malformed.is_empty(),
@@ -4041,6 +4532,82 @@ owns_external = [
                 "planned subpaths on case-insensitive mount must fold identically"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn malformed_workspace_diagnostics_deduplicate_and_cap_8192_non_string_members() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!(
+            "hachi-bounded-ws-diag-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(repo.join("sdk")).unwrap();
+
+        let mut cargo = String::from("[workspace]\nresolver = \"3\"\nmembers = [\n");
+        for i in 0..8_192 {
+            cargo.push_str(&format!("  {i},\n"));
+        }
+        cargo.push_str("]\n");
+        std::fs::write(repo.join("sdk/Cargo.toml"), cargo).unwrap();
+
+        let store = FsWorkspaceStore::new(&repo);
+        let snap = store.inspect_workspace_wiring("sdk").unwrap();
+        assert_eq!(
+            snap.malformed_manifests.len(),
+            2,
+            "8,192 identical diagnostics must deduplicate to 1 + omitted count: {:?}",
+            snap.malformed_manifests
+        );
+        assert!(
+            snap.malformed_manifests[0].contains("[workspace].members contains non-string entry")
+        );
+        assert_eq!(
+            snap.malformed_manifests[1],
+            "additional malformed workspace diagnostics omitted: 8191"
+        );
+        let total_bytes: usize = snap.malformed_manifests.iter().map(String::len).sum();
+        assert!(
+            total_bytes <= MAX_WORKSPACE_DIAGNOSTIC_BYTES,
+            "got {total_bytes} bytes"
+        );
+
+        // Also verify distinct malformed diagnostics cap at MAX_WORKSPACE_DIAGNOSTICS + 1 and <= 16 KiB.
+        let mut distinct = String::from("[workspace]\nresolver = \"3\"\nmembers = [\n");
+        for i in 0..200 {
+            distinct.push_str(&format!("  \"../escape_{i}\",\n"));
+        }
+        distinct.push_str("]\n");
+        std::fs::write(repo.join("sdk/Cargo.toml"), distinct).unwrap();
+        let snap_distinct = store.inspect_workspace_wiring("sdk").unwrap();
+        assert!(
+            snap_distinct.malformed_manifests.len() <= MAX_WORKSPACE_DIAGNOSTICS + 1,
+            "distinct malformed diagnostics must cap at {} + 1 (got {})",
+            MAX_WORKSPACE_DIAGNOSTICS,
+            snap_distinct.malformed_manifests.len()
+        );
+        assert!(
+            snap_distinct
+                .malformed_manifests
+                .last()
+                .unwrap()
+                .contains("additional malformed workspace diagnostics omitted: 136"),
+            "expected 200 - 64 = 136 omitted, got {:?}",
+            snap_distinct.malformed_manifests.last()
+        );
+        let distinct_bytes: usize = snap_distinct
+            .malformed_manifests
+            .iter()
+            .map(String::len)
+            .sum();
+        assert!(
+            distinct_bytes <= MAX_WORKSPACE_DIAGNOSTIC_BYTES,
+            "distinct diagnostics exceeded 16 KiB: {distinct_bytes}"
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
     }

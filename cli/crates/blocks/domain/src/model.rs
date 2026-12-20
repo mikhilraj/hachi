@@ -399,11 +399,11 @@ impl LockedBlock {
     pub fn normalized_crate_paths(&self) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
         for member in &self.installed_members {
-            if !member.trim().is_empty() {
+            if !member.is_empty() {
                 paths.insert(join_workspace_rel_path(&self.workspace_root, member));
             }
         }
-        if !self.owner_crate_path.trim().is_empty() {
+        if !self.owner_crate_path.is_empty() {
             paths.insert(join_workspace_rel_path(
                 &self.workspace_root,
                 &self.owner_crate_path,
@@ -416,7 +416,7 @@ impl LockedBlock {
     pub fn normalized_file_paths(&self) -> BTreeSet<String> {
         self.files
             .iter()
-            .filter(|f| !f.path.trim().is_empty())
+            .filter(|f| !f.path.is_empty())
             .map(|f| normalize_repo_rel_path(&f.path))
             .collect()
     }
@@ -500,35 +500,42 @@ impl BlocksLock {
     }
 }
 
-/// Normalize a repo-relative path (`"./sdk/crates//a/"`, `"sdk/./a"`, `"sdk/a /."`) into a
-/// strictly idempotent canonical slash-separated form (`"."` for repository root, or
-/// `"sdk/crates/a"`), guaranteeing `normalize_repo_rel_path(&normalize_repo_rel_path(x)) == normalize_repo_rel_path(x)`.
-pub fn normalize_repo_rel_path(raw: &str) -> String {
-    let mut current = raw.to_string();
-    loop {
-        let mut parts: Vec<&str> = Vec::new();
-        for seg in current.trim().split('/') {
-            match seg {
-                "" | "." => continue,
-                other => parts.push(other),
-            }
-        }
-        let next = if parts.is_empty() {
-            ".".to_string()
-        } else {
-            let joined = parts.join("/");
-            let trimmed = joined.trim();
-            if trimmed.is_empty() {
-                ".".to_string()
-            } else {
-                trimmed.to_string()
-            }
-        };
-        if next == current {
-            return next;
-        }
-        current = next;
+/// Rejects raw paths containing ASCII/Unicode control characters or leading/trailing
+/// ASCII/Unicode whitespace on the raw input or any `/`-separated path segment.
+/// Never trims the input.
+pub fn check_path_component_hygiene(raw: &str) -> std::result::Result<(), &'static str> {
+    if raw.chars().any(char::is_control) {
+        return Err("control characters are not allowed in path");
     }
+    if raw != raw.trim() {
+        return Err("leading or trailing whitespace is not allowed in path");
+    }
+    for seg in raw.split('/') {
+        if seg != seg.trim() {
+            return Err("leading or trailing whitespace is not allowed in path segment");
+        }
+    }
+    Ok(())
+}
+
+/// Normalize a repo-relative path (`"./sdk/crates//a/"`, `"sdk/./a"`) in a single linear O(n) pass
+/// into an idempotent canonical slash-separated form (`"."` for repository root, or `"sdk/crates/a"`).
+///
+/// Only drops redundant slashes and `.` segments; NEVER trims ASCII or Unicode whitespace off any
+/// component so distinct filesystem entries such as `"sdk"` and `"sdk "` never collapse onto each
+/// other.
+pub fn normalize_repo_rel_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    if out.is_empty() { ".".to_string() } else { out }
 }
 
 /// Returns `true` when two already-normalized slash-separated directory paths are identical
@@ -581,6 +588,7 @@ mod tests {
         assert_eq!(normalize_workspace_root("./"), ".");
         assert_eq!(normalize_workspace_root("./."), ".");
         assert_eq!(normalize_workspace_root("./sdk/"), "sdk");
+        assert_eq!(normalize_workspace_root("sdk/./"), "sdk");
         assert_eq!(normalize_workspace_root("a/./b/"), "a/b");
 
         assert_eq!(join_workspace_rel_path(".", "Cargo.toml"), "Cargo.toml");
@@ -605,38 +613,94 @@ mod tests {
     }
 
     #[test]
-    fn repo_rel_path_normalization_is_idempotent_with_trailing_ascii_and_unicode_whitespace() {
+    fn repo_rel_path_normalizer_preserves_whitespace_components_and_stays_idempotent() {
         let cases = [
-            "crates/shared/observability/domain /.",
-            "crates/shared/observability/domain\u{2009}/.",
-            "  ./crates/shared/observability/domain /./ ",
-            "sdk/crates/shared/observability/domain\u{2009}/./",
-            "./ / . /.",
-            "   ",
-            "/",
-            "sdk/crates/shared/observability/domain",
+            ("sdk /.", "sdk "),
+            ("sdk\u{2009}/.", "sdk\u{2009}"),
+            ("sdk/./", "sdk"),
+            ("./sdk", "sdk"),
+            (
+                "crates/shared/observability/domain /.",
+                "crates/shared/observability/domain ",
+            ),
+            (
+                "crates/shared/observability/domain\u{2009}/.",
+                "crates/shared/observability/domain\u{2009}",
+            ),
+            (
+                "  ./crates/shared/observability/domain /./ ",
+                "  ./crates/shared/observability/domain / ",
+            ),
+            (
+                "sdk/crates/shared/observability/domain\u{2009}/./",
+                "sdk/crates/shared/observability/domain\u{2009}",
+            ),
+            ("./ / . /.", " / . "),
+            ("   ", "   "),
+            ("/", "."),
+            (
+                "sdk/crates/shared/observability/domain",
+                "sdk/crates/shared/observability/domain",
+            ),
         ];
-        for raw in cases {
+        for (raw, expected) in cases {
             let once = normalize_repo_rel_path(raw);
             let twice = normalize_repo_rel_path(&once);
+            assert_eq!(once, expected, "unexpected normalized path for {raw:?}");
             assert_eq!(once, twice, "not idempotent for {raw:?}");
         }
 
-        let joined_ascii = join_workspace_rel_path("sdk", "crates/shared/observability/domain /.");
-        let joined_thin =
-            join_workspace_rel_path("sdk", "crates/shared/observability/domain\u{2009}/.");
-        let canonical = "sdk/crates/shared/observability/domain";
-        assert_eq!(joined_ascii, canonical);
-        assert_eq!(joined_thin, canonical);
-        assert_eq!(normalize_repo_rel_path(&joined_ascii), canonical);
-        assert_eq!(normalize_repo_rel_path(&joined_thin), canonical);
-        assert_eq!(
-            managed_crate_paths_overlap(canonical, &joined_ascii),
-            managed_crate_paths_overlap_normalized(canonical, &joined_ascii)
-        );
-        assert!(managed_crate_paths_overlap_normalized(
-            canonical,
-            &joined_thin
-        ));
+        // Trailing ASCII or Unicode whitespace components MUST NEVER collapse onto `"sdk"`.
+        assert_ne!(normalize_workspace_root("sdk /."), "sdk");
+        assert_ne!(normalize_workspace_root("sdk\u{2009}/."), "sdk");
+        assert!(!managed_crate_paths_overlap("sdk", "sdk /."));
+        assert!(!managed_crate_paths_overlap("sdk", "sdk\u{2009}/."));
+    }
+
+    #[test]
+    fn path_component_hygiene_rejects_whitespace_and_control_chars_while_allowing_dot_aliases() {
+        for clean in ["", ".", "./", "sdk", "sdk/./", "./sdk/", "a/./b/c"] {
+            assert!(
+                check_path_component_hygiene(clean).is_ok(),
+                "expected clean path {clean:?} to pass"
+            );
+        }
+        for bad in [
+            " ",
+            "sdk ",
+            " sdk",
+            "sdk /.",
+            "sdk\u{2009}/.",
+            "sdk\u{2009}",
+            "a/ b/c",
+            "a/b /c",
+            "a/ /b",
+            "sdk\n/a",
+            "sdk\r",
+            "sdk\t",
+            "sdk\0",
+        ] {
+            assert!(
+                check_path_component_hygiene(bad).is_err(),
+                "expected ambiguous/control path {bad:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_path_normalizer_handles_repeated_whitespace_segments_in_linear_time() {
+        let mut pathological = String::from("runtime/");
+        for _ in 0..2048 {
+            pathological.push_str(" /");
+        }
+        pathological.push_str("/.");
+
+        let once = normalize_repo_rel_path(&pathological);
+        let twice = normalize_repo_rel_path(&once);
+        assert_eq!(once, twice);
+        assert!(once.starts_with("runtime/ "));
+        assert!(once.len() <= pathological.len());
+        assert!(check_path_component_hygiene(&pathological).is_err());
+        assert!(check_path_component_hygiene(&once).is_err());
     }
 }

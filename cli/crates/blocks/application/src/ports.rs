@@ -256,6 +256,20 @@ pub struct KernelCrateApi {
     pub modules: BTreeMap<Vec<String>, KernelModuleApi>,
 }
 
+/// Enclosing ancestor `[workspace]` observed above the inspected `workspace_root` inside the repo.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AncestorWorkspaceObserved {
+    /// Normalized repo-relative ancestor workspace root (`"."` for repository root, or `"a/b"`).
+    pub ancestor_root: String,
+    /// Relative path from `ancestor_root` to the inspected child `workspace_root` (e.g. `"sdk"`).
+    pub child_rel_in_ancestor: String,
+    pub excludes: Vec<String>,
+    pub literal_members: Vec<String>,
+    pub member_globs: Vec<String>,
+    pub default_member_literals: Vec<String>,
+    pub default_member_globs: Vec<String>,
+}
+
 /// Observed live Cargo & owner wiring for one installed block (used by `verify` and install).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
@@ -268,6 +282,16 @@ pub struct WorkspaceWiringSnapshot {
     /// Raw filesystem hit count per `[workspace].members` glob BEFORE applying
     /// `[workspace].exclude` or checking for `Cargo.toml` (matches Cargo semantics).
     pub workspace_member_glob_raw_hits: BTreeMap<String, usize>,
+    /// Validated literal (non-glob) `[workspace].default-members` entries (including `"."`).
+    pub workspace_default_member_literals: Vec<String>,
+    /// Validated raw `[workspace].default-members` glob patterns (e.g. `"crates/*"`).
+    pub workspace_default_member_globs: Vec<String>,
+    /// Raw filesystem hit count per `[workspace].default-members` glob (matches Cargo semantics).
+    pub workspace_default_member_glob_raw_hits: BTreeMap<String, usize>,
+    /// Existing filesystem directories matched by each `[workspace].default-members` glob.
+    pub workspace_default_member_glob_dirs: BTreeMap<String, Vec<String>>,
+    /// Enclosing ancestor `[workspace]` definitions inside the repository root.
+    pub ancestor_workspaces: Vec<AncestorWorkspaceObserved>,
     /// Validated literal normalized `[workspace].exclude` directory paths.
     pub workspace_excludes: Vec<String>,
     pub workspace_package: WorkspacePackageFields,
@@ -406,6 +430,14 @@ pub trait WorkspaceStore {
         entries: &[OwnerEntrySpec],
     ) -> Result<String>;
     fn inspect_workspace_wiring(&self, workspace_root: &str) -> Result<WorkspaceWiringSnapshot>;
+    /// Re-inspect workspace wiring using effective post-install literal members (re-expanding
+    /// existing on-disk subtrees un-excluded by `planned_literal_members`, without flagging the
+    /// planned new member directories themselves as missing `Cargo.toml` before writes).
+    fn inspect_workspace_wiring_with_planned_members(
+        &self,
+        workspace_root: &str,
+        planned_literal_members: &[String],
+    ) -> Result<WorkspaceWiringSnapshot>;
     fn resolve_physical_path_key(&self, repo_rel_path: &str) -> Result<PhysicalPathKey>;
     fn inspect_canonical_kernel_manifest(&self) -> Result<Option<KernelManifestObserved>>;
     fn inspect_canonical_kernel_api(

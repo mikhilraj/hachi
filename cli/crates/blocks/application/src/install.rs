@@ -1,27 +1,31 @@
 //! Preview-only building-block install planner emitting operations for `hachi_apply_plan`.
 
+use crate::glob::is_excluded_path_with_literals;
 use crate::kernel::{
     KernelPortDecision, evaluate_kernel_port_for_block, relative_path_to_canonical_kernel,
 };
 use crate::ports::{
-    CatalogStore, CrateDepKind, CrateDepObserved, DigestPort, OwnerEntrySpec, WorkspaceDepObserved,
-    WorkspaceDepSpec, WorkspaceStore, WorkspaceWiringSnapshot,
+    CatalogStore, CrateDepKind, CrateDepObserved, DigestPort, OwnerEntryObserved, OwnerEntrySpec,
+    WorkspaceDepObserved, WorkspaceDepSpec, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use crate::validation::{
     ExpectedReferencePin, LockOwnership, OwnedPathEntry, canonical_infra_dep_edges,
+    extract_planned_dirs_and_files, validate_cargo_git_url,
     validate_copy_mode_no_stale_external_pin, validate_effective_workspace_msrv,
-    validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
-    validate_local_workspace_dep, validate_managed_package_name_collisions,
-    validate_managed_path_overlaps_for_install, validate_missing_workspace_dependencies,
-    validate_owner_registry_conflicts, validate_planned_workspace_glob_conflicts,
-    validate_reference_crate_edges, validate_reference_workspace_dep,
-    validate_unmatched_workspace_member_globs, validate_workspace_package_edition,
+    validate_enclosing_ancestor_workspace_captures, validate_incompatible_external_owners,
+    validate_kernel_reuse_no_duplicate_local_domain, validate_local_workspace_dep,
+    validate_managed_package_name_collisions, validate_managed_path_overlaps_for_install,
+    validate_missing_workspace_dependencies, validate_owner_registry_conflicts,
+    validate_planned_workspace_glob_conflicts, validate_reference_crate_edges,
+    validate_reference_workspace_dep, validate_unmatched_workspace_member_globs,
+    validate_workspace_default_members, validate_workspace_package_edition,
 };
 use crate::verify::verify_workspace_dependency_cycles;
 use blocks_domain::closure::resolve_closure;
 use blocks_domain::model::{
-    BlockAvailability, BlockManifest, BlocksLock, CopySource, InstallMode, LockedBlock, LockedFile,
-    join_workspace_rel_path, normalize_repo_rel_path, normalize_workspace_root,
+    BlockAvailability, BlockManifest, BlocksLock, CopySource, InstallMode, LocalOwner, LockedBlock,
+    LockedFile, check_path_component_hygiene, join_workspace_rel_path, normalize_repo_rel_path,
+    normalize_workspace_root,
 };
 use blocks_domain::plan::{
     BlockInstallPlan, InstallConflict, PlanAction, PlannedOp, ResolvedPackagePin,
@@ -74,23 +78,74 @@ pub fn default_workspace_root(target: &str) -> Result<&'static str> {
 }
 
 fn validate_and_normalize_workspace_root(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.contains('\0') || trimmed.contains('\\') {
+    if raw.is_empty() {
+        return Err(HachiError::InvalidArgument(
+            "invalid workspace_root '': path must not be empty".into(),
+        ));
+    }
+    if let Err(reason) = check_path_component_hygiene(raw) {
         return Err(HachiError::InvalidArgument(format!(
-            "invalid workspace_root '{raw}': NUL or backslash is not allowed"
+            "invalid workspace_root '{raw}': {reason}"
         )));
     }
-    if trimmed.starts_with('/') {
+    if raw.contains('\\') {
+        return Err(HachiError::InvalidArgument(format!(
+            "invalid workspace_root '{raw}': backslash is not allowed"
+        )));
+    }
+    if raw.starts_with('/') {
         return Err(HachiError::InvalidArgument(format!(
             "invalid workspace_root '{raw}': absolute path is not allowed"
         )));
     }
-    if trimmed.split('/').any(|seg| seg == "..") {
+    if raw.split('/').any(|seg| seg == "..") {
         return Err(HachiError::InvalidArgument(format!(
             "invalid workspace_root '{raw}': parent '..' traversal is not allowed"
         )));
     }
-    Ok(normalize_workspace_root(trimmed))
+    Ok(normalize_workspace_root(raw))
+}
+
+fn validate_locked_paths_hygiene(lock_key: &str, locked: &LockedBlock) -> Vec<InstallConflict> {
+    let mut issues = Vec::new();
+    let check = |field: &str, raw: &str, out: &mut Vec<InstallConflict>| {
+        if let Err(reason) = check_path_component_hygiene(raw) {
+            out.push(InstallConflict {
+                path: LOCK_REL_PATH.into(),
+                code: "invalid_lock_path".into(),
+                message: format!(
+                    "blocks.lock.toml entry '{lock_key}' field '{field}' ('{raw}') is invalid: {reason}"
+                ),
+            });
+        } else if raw.contains('\\') || raw.starts_with('/') || raw.split('/').any(|s| s == "..") {
+            out.push(InstallConflict {
+                path: LOCK_REL_PATH.into(),
+                code: "invalid_lock_path".into(),
+                message: format!(
+                    "blocks.lock.toml entry '{lock_key}' field '{field}' ('{raw}') contains disallowed backslash, absolute root, or '..' traversal"
+                ),
+            });
+        }
+    };
+    if locked.workspace_root.is_empty() {
+        issues.push(InstallConflict {
+            path: LOCK_REL_PATH.into(),
+            code: "invalid_lock_path".into(),
+            message: format!("blocks.lock.toml entry '{lock_key}' has empty workspace_root"),
+        });
+    } else {
+        check("workspace_root", &locked.workspace_root, &mut issues);
+    }
+    if !locked.owner_crate_path.is_empty() {
+        check("owner_crate_path", &locked.owner_crate_path, &mut issues);
+    }
+    for member in &locked.installed_members {
+        check("installed_members", member, &mut issues);
+    }
+    for file in &locked.files {
+        check("files.path", &file.path, &mut issues);
+    }
+    issues
 }
 
 /// Build a preview-only `BlockInstallPlan` bound to the active catalog snapshot and live files.
@@ -102,12 +157,17 @@ pub fn plan_install(
     digest: &impl DigestPort,
     request: &InstallRequest,
 ) -> Result<BlockInstallPlan> {
+    if let Some(override_url) = request.reference_git_override.as_deref()
+        && let Err(reason) = validate_cargo_git_url(override_url)
+    {
+        return Err(HachiError::InvalidArgument(format!(
+            "invalid --reference-git-url '{override_url}': {reason}"
+        )));
+    }
     let index = catalog.load_index()?;
     let ws_root = match &request.workspace_root {
-        Some(explicit) if !explicit.trim().is_empty() => {
-            validate_and_normalize_workspace_root(explicit)?
-        }
-        _ => default_workspace_root(&request.target)?.to_string(),
+        Some(explicit) => validate_and_normalize_workspace_root(explicit)?,
+        None => default_workspace_root(&request.target)?.to_string(),
     };
     let ws_cargo_path = join_workspace_rel_path(&ws_root, "Cargo.toml");
 
@@ -142,14 +202,51 @@ pub fn plan_install(
     let mut new_members: Vec<String> = Vec::new();
     let mut new_ws_deps: Vec<WorkspaceDepSpec> = Vec::new();
     let mut new_owners: Vec<OwnerEntrySpec> = Vec::new();
+    let mut new_owner_slots: Vec<(String, String, String)> = Vec::new();
     let mut resolved_packages: Vec<ResolvedPackagePin> = Vec::new();
     let mut planned_crate_dep_edges: BTreeMap<String, Vec<CrateDepObserved>> = BTreeMap::new();
+    struct PlannedBlockManagedCrates {
+        block_id: String,
+        crates: Vec<(String, String)>,
+        use_kernel_port: bool,
+    }
+    let mut planned_managed_crates_by_block: Vec<PlannedBlockManagedCrates> = Vec::new();
     let mut any_preflight_blocked = false;
 
-    // Pre-normalize and resolve physical filesystem identities ONCE per existing lock entry
-    // so pairwise overlap checks catch case-insensitive / symlink aliases without re-normalizing.
+    // Validate path hygiene of all existing lock entries AND ensure every existing lock row
+    // affecting the same physical `workspace_root` has its catalog manifest available BEFORE
+    // planning or writing (never silently swallowing missing `--extra-catalog` manifests!).
+    let ws_physical_key = workspace.resolve_physical_path_key(&ws_root)?;
+    let mut affected_lock_manifests: BTreeMap<String, BlockManifest> = BTreeMap::new();
     let mut ownership_by_key: BTreeMap<String, LockOwnership> = BTreeMap::new();
     for (k, locked) in &existing_lock.blocks {
+        let hygiene_issues = validate_locked_paths_hygiene(k, locked);
+        if !hygiene_issues.is_empty() {
+            conflicts.extend(hygiene_issues);
+            continue;
+        }
+        let row_ws_root = normalize_workspace_root(&locked.workspace_root);
+        let row_ws_phys = workspace.resolve_physical_path_key(&row_ws_root)?;
+        if row_ws_phys.same_target(&ws_physical_key)
+            && !loaded.contains_key(&locked.id)
+            && !affected_lock_manifests.contains_key(&locked.id)
+        {
+            match catalog.load_manifest(&locked.id) {
+                Ok(manifest) => {
+                    affected_lock_manifests.insert(locked.id.clone(), manifest);
+                }
+                Err(err) => {
+                    conflicts.push(InstallConflict {
+                        path: LOCK_REL_PATH.into(),
+                        code: "missing_lock_block_manifest".into(),
+                        message: format!(
+                            "existing locked block '{}' in workspace '{}' cannot be loaded from active catalogs ({err}); supply the required --extra-catalog before modifying this workspace",
+                            locked.id, locked.workspace_root
+                        ),
+                    });
+                }
+            }
+        }
         ownership_by_key.insert(
             k.clone(),
             LockOwnership::from_raw_with_workspace(
@@ -158,6 +255,22 @@ pub fn plan_install(
                 workspace,
             )?,
         );
+    }
+
+    if !conflicts.is_empty() {
+        let mut plan = BlockInstallPlan {
+            target: request.target.clone(),
+            workspace_root: ws_root,
+            requested_block: request.block_id.clone(),
+            catalog_snapshot: index.index_sha256,
+            resolved_packages,
+            summary: Default::default(),
+            operations,
+            conflicts,
+            warnings,
+        };
+        plan.finalize();
+        return Ok(plan);
     }
 
     if !existing_wiring.malformed_manifests.is_empty() {
@@ -561,6 +674,11 @@ pub fn plan_install(
                 message,
             });
         }
+        planned_managed_crates_by_block.push(PlannedBlockManagedCrates {
+            block_id: block.id.clone(),
+            crates: managed_crates,
+            use_kernel_port,
+        });
 
         new_members.push(infra_member.clone());
         block_installed_members.push(infra_member.clone());
@@ -685,6 +803,12 @@ pub fn plan_install(
                         } else {
                             block.provenance.repo.clone()
                         };
+                        if let Err(reason) = validate_cargo_git_url(&effective_git) {
+                            return Err(HachiError::InvalidArgument(format!(
+                                "invalid reference git URL '{effective_git}' for block '{}': {reason}",
+                                block.id
+                            )));
+                        }
                         if let Some(prev) = prev_ref {
                             let prev_kind =
                                 prev.reference_source_kind.as_deref().unwrap_or("git-rev");
@@ -967,6 +1091,67 @@ pub fn plan_install(
             .keys()
             .map(|p| normalize_repo_rel_path(p))
             .collect();
+
+        // Refuse upgrades/reinstalls that would drop or orphan ANY previously locked managed
+        // file path, workspace member, or owner registry key (do NOT silently leave stale files,
+        // members, or `[owners.<key>]` entries behind without explicit migration).
+        if let Some(prev) = existing_lock.blocks.get(&lock_key) {
+            if (!prev.owner_key.is_empty() && prev.owner_key != owner_key)
+                || (!prev.slot.is_empty() && prev.slot != slot)
+                || (!prev.owner_crate_path.is_empty() && prev.owner_crate_path != infra_member)
+            {
+                conflicts.push(InstallConflict {
+                    path: LOCK_REL_PATH.into(),
+                    code: "orphaned_managed_artifacts".into(),
+                    message: format!(
+                        "upgrading/reinstalling block '{}' on '{}' would orphan previous owner '{}' (slot '{}', crate '{}') in favor of '{}' (slot '{}', crate '{}'); refuse dropping managed owners without explicit migration",
+                        block.id,
+                        request.target,
+                        prev.owner_key,
+                        prev.slot,
+                        prev.owner_crate_path,
+                        owner_key,
+                        slot,
+                        infra_member
+                    ),
+                });
+            }
+            let prev_members: BTreeSet<String> = prev
+                .installed_members
+                .iter()
+                .filter(|m| !m.is_empty())
+                .map(|m| normalize_repo_rel_path(m))
+                .collect();
+            let planned_members: BTreeSet<String> = block_installed_members
+                .iter()
+                .filter(|m| !m.is_empty())
+                .map(|m| normalize_repo_rel_path(m))
+                .collect();
+            let dropped_members: Vec<&String> = prev_members.difference(&planned_members).collect();
+            if !dropped_members.is_empty() {
+                conflicts.push(InstallConflict {
+                    path: ws_cargo_path.clone(),
+                    code: "orphaned_managed_artifacts".into(),
+                    message: format!(
+                        "upgrading/reinstalling block '{}' on '{}' would orphan previously installed workspace member(s) {dropped_members:?}; refuse dropping managed workspace members without explicit migration",
+                        block.id, request.target
+                    ),
+                });
+            }
+            let prev_files = prev.normalized_file_paths();
+            let dropped_files: Vec<&String> = prev_files.difference(&planned_file_paths).collect();
+            if !dropped_files.is_empty() {
+                conflicts.push(InstallConflict {
+                    path: LOCK_REL_PATH.into(),
+                    code: "orphaned_managed_artifacts".into(),
+                    message: format!(
+                        "upgrading/reinstalling block '{}' on '{}' would orphan previously locked managed file(s) {dropped_files:?}; refuse dropping managed files without explicit migration",
+                        block.id, request.target
+                    ),
+                });
+            }
+        }
+
         let planned_full_ownership = LockOwnership::from_raw_with_workspace(
             &planned_crate_paths,
             &planned_file_paths,
@@ -1061,6 +1246,7 @@ pub fn plan_install(
             owns_external,
             notice_sha256: notice_sha256.clone(),
         });
+        new_owner_slots.push((owner_key.clone(), slot.clone(), block.layer.clone()));
 
         resolved_packages.push(ResolvedPackagePin {
             block_id: block.id.clone(),
@@ -1115,69 +1301,12 @@ pub fn plan_install(
         );
     }
 
-    // Fail closed BEFORE any writes if any pre-existing workspace member declares a
-    // `workspace = true` dependency absent from `[workspace.dependencies]` (or invalid
-    // `workspace = false`), matching `cargo metadata` and `verify`.
+    // Re-expand existing on-disk subtrees under any newly planned literal member that was
+    // previously excluded by `[workspace].exclude` (Cargo literal-member-overrides-exclude
+    // semantics), then validate ALL final proposed wiring, globs, `default-members`, enclosing
+    // ancestor workspaces, missing workspace dependencies, cycles, MSRV, package collisions,
+    // owner registry entries, and cross-row lock constraints BEFORE ANY WRITES!
     if !any_preflight_blocked {
-        for (conflict_path, message) in
-            validate_missing_workspace_dependencies(&ws_root, &existing_wiring)
-        {
-            conflicts.push(InstallConflict {
-                path: conflict_path,
-                code: "missing_workspace_dependency".into(),
-                message,
-            });
-        }
-    }
-
-    // Fail closed if ANY planned directory (including intermediate ancestors like `crates/shared`,
-    // and planned subdirectories un-excluded by adding planned literal members!) would match a
-    // `[workspace].members` glob without a `Cargo.toml`, OR if any `[workspace].members` glob
-    // matches zero existing AND zero planned members (matching Cargo's unmatched-glob failure).
-    if !existing_wiring.workspace_member_globs.is_empty() && !any_preflight_blocked {
-        if !operations.is_empty() {
-            let planned_paths: Vec<&str> = operations.iter().map(|op| op.path.as_str()).collect();
-            for (conflict_path, message) in validate_planned_workspace_glob_conflicts(
-                &ws_root,
-                &planned_paths,
-                &new_members,
-                |dir_rel| {
-                    let rel = join_workspace_rel_path(&ws_root, &format!("{dir_rel}/Cargo.toml"));
-                    Ok(workspace.read_file(&rel)?.is_some())
-                },
-                &request.block_id,
-                &existing_wiring,
-            )? {
-                conflicts.push(InstallConflict {
-                    path: conflict_path,
-                    code: "workspace_glob_conflict".into(),
-                    message,
-                });
-            }
-        }
-        for (conflict_path, message) in
-            validate_unmatched_workspace_member_globs(&ws_root, &existing_wiring, &new_members)
-        {
-            conflicts.push(InstallConflict {
-                path: conflict_path,
-                code: "workspace_glob_conflict".into(),
-                message,
-            });
-        }
-    }
-
-    // Validate the proposed final `[workspace.dependencies]`, `[workspace].members`, and
-    // planned crate edges against EVERY affected lock row (existing AND incoming) in the same
-    // physical `workspace_root`, catching cross-slot stale pins (e.g. copy in slot `clock` +
-    // reference in slot `time` inside the same workspace) BEFORE any writes.
-    if !any_preflight_blocked && !resolved_packages.is_empty() {
-        let ws_physical_key = workspace.resolve_physical_path_key(&ws_root)?;
-        let proposed_wiring = build_proposed_wiring(
-            &existing_wiring,
-            &new_members,
-            &new_ws_deps,
-            &planned_crate_dep_edges,
-        );
         let mut seen_conflicts: BTreeSet<(String, String, String)> = conflicts
             .iter()
             .map(|c| (c.path.clone(), c.code.clone(), c.message.clone()))
@@ -1193,139 +1322,348 @@ pub fn plan_install(
             }
         };
 
-        for row_locked in updated_lock.blocks.values() {
-            let row_ws_root = normalize_workspace_root(&row_locked.workspace_root);
-            let row_ws_phys = workspace.resolve_physical_path_key(&row_ws_root)?;
-            if !row_ws_phys.same_target(&ws_physical_key) {
-                continue;
-            }
-            let row_manifest_opt = catalog.load_manifest(&row_locked.id).ok();
-            let row_ref_pkg = row_manifest_opt
-                .as_ref()
-                .and_then(|m| m.reference.as_ref().map(|r| r.package_name.clone()))
-                .or_else(|| row_locked.reference_package.clone());
-            let row_owner_path = row_locked.owner_crate_path.as_str();
+        let unexcludes_existing_subtree = !new_members.is_empty()
+            && !existing_wiring.workspace_excludes.is_empty()
+            && new_members.iter().any(|m| {
+                is_excluded_path_with_literals(
+                    m,
+                    &existing_wiring.workspace_excludes,
+                    &existing_wiring.workspace_literal_members,
+                )
+            });
 
-            match row_locked.mode {
-                InstallMode::Copy => {
-                    if let Some(ref_pkg) = row_ref_pkg.as_deref() {
-                        for (conflict_path, message) in validate_copy_mode_no_stale_external_pin(
-                            &ws_root,
-                            row_owner_path,
-                            ref_pkg,
-                            &row_locked.id,
-                            &proposed_wiring,
-                        ) {
-                            push_unique(conflict_path, "stale_external_pin", message);
-                        }
-                    }
+        let reexpanded_wiring_opt = if unexcludes_existing_subtree {
+            let reexpanded =
+                workspace.inspect_workspace_wiring_with_planned_members(&ws_root, &new_members)?;
+            for malformed in &reexpanded.malformed_manifests {
+                push_unique(
+                    ws_cargo_path.clone(),
+                    "malformed_manifest",
+                    format!(
+                        "adding planned literal member(s) un-excludes malformed workspace manifest/member: {malformed}"
+                    ),
+                );
+            }
+            Some(reexpanded)
+        } else {
+            None
+        };
+        let base_wiring = reexpanded_wiring_opt.as_ref().unwrap_or(&existing_wiring);
+
+        // Reject duplicate owner keys within the same install closure before overlaying.
+        let mut closure_owner_keys: BTreeMap<&str, &str> = BTreeMap::new();
+        for spec in &new_owners {
+            if let Some(&prev_block) = closure_owner_keys.get(spec.owner_key.as_str())
+                && prev_block != spec.block_id.as_str()
+            {
+                let owners_path = join_workspace_rel_path(&ws_root, "dependency-owners.toml");
+                push_unique(
+                    owners_path,
+                    "owner_registry_conflict",
+                    format!(
+                        "blocks '{prev_block}' and '{}' in the same install closure both claim owner key '{}'",
+                        spec.block_id, spec.owner_key
+                    ),
+                );
+            } else {
+                closure_owner_keys.insert(spec.owner_key.as_str(), spec.block_id.as_str());
+            }
+        }
+
+        let proposed_wiring = build_proposed_wiring(
+            base_wiring,
+            &new_members,
+            &new_ws_deps,
+            &planned_crate_dep_edges,
+            &new_owners,
+        );
+
+        let mut proposed_local_owners = local_view.owners.clone();
+        for (spec, (_, slot, layer)) in new_owners.iter().zip(new_owner_slots.iter()) {
+            proposed_local_owners.push(LocalOwner {
+                target: request.target.clone(),
+                workspace_root: ws_root.clone(),
+                slot: slot.clone(),
+                layer: layer.clone(),
+                crate_path: join_workspace_rel_path(&ws_root, &spec.crate_path),
+                package_name: spec.package_name.clone(),
+                owns_external: spec.owns_external.clone(),
+                source: "planned".into(),
+                is_kernel_port: false,
+            });
+        }
+
+        // Validate ALL final proposed crate dependency edges (existing, newly un-excluded, AND
+        // all generated managed crate `Cargo.toml` files!) against the FINAL proposed
+        // `[workspace.dependencies]` BEFORE any writes.
+        for (conflict_path, message) in
+            validate_missing_workspace_dependencies(&ws_root, &proposed_wiring)
+        {
+            push_unique(conflict_path, "missing_workspace_dependency", message);
+        }
+
+        if unexcludes_existing_subtree {
+            let mut post_cycles = Vec::new();
+            verify_workspace_dependency_cycles(&ws_root, &proposed_wiring, &mut post_cycles);
+            for message in post_cycles {
+                push_unique(ws_cargo_path.clone(), "dependency_cycle", message);
+            }
+            for &block in &closure {
+                for message in validate_effective_workspace_msrv(
+                    &ws_root,
+                    &block.id,
+                    &block.msrv,
+                    &proposed_wiring,
+                ) {
+                    push_unique(ws_cargo_path.clone(), "msrv_incompatible", message);
                 }
-                InstallMode::Reference => {
-                    if let Some(ref_pkg) = row_ref_pkg.as_deref() {
-                        if let Some(obs) = proposed_wiring.workspace_dep_keys.get(ref_pkg) {
-                            let expect_default_false =
-                                row_locked.reference_default_features == Some(false);
-                            let expected_ver_owned: Option<String>;
-                            let expected_pin = match row_locked.reference_source_kind.as_deref() {
-                                Some("version") => {
-                                    expected_ver_owned = row_locked
-                                        .reference_version
-                                        .as_deref()
-                                        .map(|v| format!("={v}"));
-                                    ExpectedReferencePin::Version {
-                                        version: expected_ver_owned.as_deref().unwrap_or(""),
-                                    }
-                                }
-                                _ => {
-                                    let expected_git = row_locked
-                                        .reference_git_url
-                                        .as_deref()
-                                        .unwrap_or(row_locked.repo.as_str());
-                                    ExpectedReferencePin::GitRev {
-                                        git: expected_git,
-                                        rev: row_locked.rev.as_str(),
-                                    }
-                                }
-                            };
-                            for message in validate_reference_workspace_dep(
+            }
+            for entry in &planned_managed_crates_by_block {
+                let managed_refs: Vec<(&str, &str)> = entry
+                    .crates
+                    .iter()
+                    .map(|(m, p)| (m.as_str(), p.as_str()))
+                    .collect();
+                for (conflict_path, message) in validate_managed_package_name_collisions(
+                    &ws_root,
+                    &managed_refs,
+                    entry.use_kernel_port,
+                    &entry.block_id,
+                    &proposed_wiring,
+                ) {
+                    push_unique(conflict_path, "duplicate_package_name", message);
+                }
+            }
+        }
+
+        let planned_paths: Vec<&str> = operations.iter().map(|op| op.path.as_str()).collect();
+
+        // Fail closed if ANY planned directory (including intermediate ancestors like
+        // `crates/shared`) would match a `[workspace].members` glob without a `Cargo.toml`, OR
+        // if any `[workspace].members` glob matches zero existing AND zero planned members.
+        if !base_wiring.workspace_member_globs.is_empty() {
+            if !planned_paths.is_empty() {
+                for (conflict_path, message) in validate_planned_workspace_glob_conflicts(
+                    &ws_root,
+                    &planned_paths,
+                    &new_members,
+                    |dir_rel| {
+                        let rel =
+                            join_workspace_rel_path(&ws_root, &format!("{dir_rel}/Cargo.toml"));
+                        Ok(workspace.read_file(&rel)?.is_some())
+                    },
+                    &request.block_id,
+                    base_wiring,
+                )? {
+                    push_unique(conflict_path, "workspace_glob_conflict", message);
+                }
+            }
+            for (conflict_path, message) in
+                validate_unmatched_workspace_member_globs(&ws_root, base_wiring, &new_members)
+            {
+                push_unique(conflict_path, "workspace_glob_conflict", message);
+            }
+        }
+
+        // Fail closed if `[workspace].default-members` (literals or globs) matches any existing
+        // or planned non-member directory or matches zero paths.
+        for (conflict_path, message) in validate_workspace_default_members(
+            &ws_root,
+            &proposed_wiring,
+            &planned_paths,
+            &new_members,
+        ) {
+            push_unique(conflict_path, "workspace_default_member_conflict", message);
+        }
+
+        // Fail closed if ANY planned directory or planned crate under independent child `ws_root`
+        // would be matched/captured by an enclosing ancestor `[workspace].members` or
+        // `[workspace].default-members`.
+        let (planned_dirs_in_ws, _) =
+            extract_planned_dirs_and_files(&ws_root, &planned_paths, &new_members);
+        for (conflict_path, message) in validate_enclosing_ancestor_workspace_captures(
+            &ws_root,
+            &proposed_wiring,
+            &planned_dirs_in_ws,
+            &request.block_id,
+        ) {
+            push_unique(conflict_path, "ancestor_workspace_conflict", message);
+        }
+
+        // Validate the proposed final `[workspace.dependencies]`, `[workspace].members`,
+        // `[owners.*]`, and planned crate edges against EVERY affected lock row (existing AND
+        // newly installed in closure) in the same physical `workspace_root` BEFORE any writes.
+        if !resolved_packages.is_empty() {
+            let closure_keys: BTreeSet<String> = closure
+                .iter()
+                .map(|b| BlocksLock::key(&request.target, &b.id))
+                .collect();
+
+            for (row_key, row_locked) in &updated_lock.blocks {
+                let row_ws_root = normalize_workspace_root(&row_locked.workspace_root);
+                let row_ws_phys = workspace.resolve_physical_path_key(&row_ws_root)?;
+                if !row_ws_phys.same_target(&ws_physical_key) {
+                    continue;
+                }
+                let row_manifest_opt = loaded
+                    .get(&row_locked.id)
+                    .or_else(|| affected_lock_manifests.get(&row_locked.id));
+                let row_ref_pkg = row_manifest_opt
+                    .and_then(|m| m.reference.as_ref().map(|r| r.package_name.clone()))
+                    .or_else(|| row_locked.reference_package.clone());
+                let row_owner_path = row_locked.owner_crate_path.as_str();
+                let is_in_closure = closure_keys.contains(row_key);
+
+                match row_locked.mode {
+                    InstallMode::Copy => {
+                        if let Some(ref_pkg) = row_ref_pkg.as_deref() {
+                            for (conflict_path, message) in validate_copy_mode_no_stale_external_pin(
                                 &ws_root,
+                                row_owner_path,
                                 ref_pkg,
                                 &row_locked.id,
-                                expected_pin,
-                                None,
-                                expect_default_false,
-                                obs,
+                                &proposed_wiring,
                             ) {
-                                push_unique(
-                                    ws_cargo_path.clone(),
-                                    "workspace_dep_conflict",
-                                    message,
-                                );
+                                push_unique(conflict_path, "stale_external_pin", message);
                             }
                         }
+                    }
+                    InstallMode::Reference => {
+                        if let Some(ref_pkg) = row_ref_pkg.as_deref() {
+                            if let Some(obs) = proposed_wiring.workspace_dep_keys.get(ref_pkg) {
+                                let expect_default_false =
+                                    row_locked.reference_default_features == Some(false);
+                                let expected_ver_owned: Option<String>;
+                                let expected_pin = match row_locked.reference_source_kind.as_deref()
+                                {
+                                    Some("version") => {
+                                        expected_ver_owned = row_locked
+                                            .reference_version
+                                            .as_deref()
+                                            .map(|v| format!("={v}"));
+                                        ExpectedReferencePin::Version {
+                                            version: expected_ver_owned.as_deref().unwrap_or(""),
+                                        }
+                                    }
+                                    _ => {
+                                        let expected_git = row_locked
+                                            .reference_git_url
+                                            .as_deref()
+                                            .unwrap_or(row_locked.repo.as_str());
+                                        ExpectedReferencePin::GitRev {
+                                            git: expected_git,
+                                            rev: row_locked.rev.as_str(),
+                                        }
+                                    }
+                                };
+                                for message in validate_reference_workspace_dep(
+                                    &ws_root,
+                                    ref_pkg,
+                                    &row_locked.id,
+                                    expected_pin,
+                                    None,
+                                    expect_default_false,
+                                    obs,
+                                ) {
+                                    push_unique(
+                                        ws_cargo_path.clone(),
+                                        "workspace_dep_conflict",
+                                        message,
+                                    );
+                                }
+                            }
 
-                        let expected_normal: BTreeSet<String> = row_locked
-                            .reference_features
-                            .iter()
-                            .filter(|f| !row_locked.target_gated_features.contains_key(*f))
-                            .cloned()
-                            .collect();
-                        let mut expected_by_cfg: BTreeMap<String, BTreeSet<String>> =
-                            BTreeMap::new();
-                        for (feat, cfg) in &row_locked.target_gated_features {
-                            expected_by_cfg
-                                .entry(cfg.clone())
-                                .or_default()
-                                .insert(feat.clone());
-                        }
-                        for (conflict_path, message) in validate_reference_crate_edges(
-                            &ws_root,
-                            row_owner_path,
-                            ref_pkg,
-                            &expected_normal,
-                            &expected_by_cfg,
-                            true,
-                            &proposed_wiring,
-                        ) {
-                            push_unique(conflict_path, "reference_edge_conflict", message);
+                            let expected_normal: BTreeSet<String> = row_locked
+                                .reference_features
+                                .iter()
+                                .filter(|f| !row_locked.target_gated_features.contains_key(*f))
+                                .cloned()
+                                .collect();
+                            let mut expected_by_cfg: BTreeMap<String, BTreeSet<String>> =
+                                BTreeMap::new();
+                            for (feat, cfg) in &row_locked.target_gated_features {
+                                expected_by_cfg
+                                    .entry(cfg.clone())
+                                    .or_default()
+                                    .insert(feat.clone());
+                            }
+                            for (conflict_path, message) in validate_reference_crate_edges(
+                                &ws_root,
+                                row_owner_path,
+                                ref_pkg,
+                                &expected_normal,
+                                &expected_by_cfg,
+                                true,
+                                &proposed_wiring,
+                            ) {
+                                push_unique(conflict_path, "reference_edge_conflict", message);
+                            }
                         }
                     }
+                    InstallMode::Create => {}
                 }
-                InstallMode::Create => {}
-            }
 
-            if row_locked.used_kernel_port {
-                let row_slot = row_manifest_opt
-                    .as_ref()
-                    .map(|m| m.slot_for_target(&row_locked.target))
-                    .unwrap_or_else(|| row_locked.slot.clone());
-                let dom_member = format!("crates/shared/{row_slot}/domain");
-                let dom_pkg = BlockManifest::rust_package_name(&row_slot, "domain");
-                for (conflict_path, message) in validate_kernel_reuse_no_duplicate_local_domain(
-                    &ws_root,
-                    &dom_member,
-                    &dom_pkg,
-                    &row_locked.id,
-                    &proposed_wiring,
-                ) {
-                    push_unique(conflict_path, "duplicate_local_domain", message);
+                if row_locked.used_kernel_port {
+                    let row_slot = row_manifest_opt
+                        .map(|m| m.slot_for_target(&row_locked.target))
+                        .unwrap_or_else(|| row_locked.slot.clone());
+                    let dom_member = format!("crates/shared/{row_slot}/domain");
+                    let dom_pkg = BlockManifest::rust_package_name(&row_slot, "domain");
+                    for (conflict_path, message) in validate_kernel_reuse_no_duplicate_local_domain(
+                        &ws_root,
+                        &dom_member,
+                        &dom_pkg,
+                        &row_locked.id,
+                        &proposed_wiring,
+                    ) {
+                        push_unique(conflict_path, "duplicate_local_domain", message);
+                    }
                 }
-            }
 
-            if let Some(row_manifest) = row_manifest_opt.as_ref()
-                && !row_manifest.incompatible_external_owners.is_empty()
-            {
-                for (conflict_path, message) in validate_incompatible_external_owners(
-                    &ws_root,
-                    &row_locked.target,
-                    &row_locked.slot,
-                    row_owner_path,
-                    &row_locked.id,
-                    &row_manifest.incompatible_external_owners,
-                    &local_view.owners,
-                    &proposed_wiring,
-                ) {
-                    push_unique(conflict_path, "incompatible_owner", message);
+                if let Some(row_manifest) = row_manifest_opt {
+                    let mut expected_owns: BTreeSet<String> =
+                        row_manifest.wraps_external.iter().cloned().collect();
+                    if row_locked.mode == InstallMode::Reference
+                        && let Some(ref_pkg) = row_ref_pkg.as_deref()
+                    {
+                        expected_owns.insert(ref_pkg.to_string());
+                    }
+                    let owner_ref_pkg = if row_locked.mode == InstallMode::Reference {
+                        row_ref_pkg.as_deref()
+                    } else {
+                        None
+                    };
+                    for (conflict_path, code, message) in validate_owner_registry_conflicts(
+                        &ws_root,
+                        &row_locked.id,
+                        &row_locked.owner_key,
+                        row_owner_path,
+                        &row_locked.owner_package,
+                        row_locked.mode.as_str(),
+                        &expected_owns,
+                        &row_manifest.incompatible_external_owners,
+                        owner_ref_pkg,
+                        row_locked.notice_sha256.as_deref(),
+                        &proposed_wiring,
+                        is_in_closure,
+                    ) {
+                        push_unique(conflict_path, &code, message);
+                    }
+
+                    if !row_manifest.incompatible_external_owners.is_empty() {
+                        for (conflict_path, message) in validate_incompatible_external_owners(
+                            &ws_root,
+                            &row_locked.target,
+                            &row_locked.slot,
+                            row_owner_path,
+                            &row_locked.id,
+                            &row_manifest.incompatible_external_owners,
+                            &proposed_local_owners,
+                            &proposed_wiring,
+                        ) {
+                            push_unique(conflict_path, "incompatible_owner", message);
+                        }
+                    }
                 }
             }
         }
@@ -1626,6 +1964,7 @@ fn build_proposed_wiring(
     new_members: &[String],
     new_ws_deps: &[WorkspaceDepSpec],
     planned_crate_dep_edges: &BTreeMap<String, Vec<CrateDepObserved>>,
+    new_owners: &[OwnerEntrySpec],
 ) -> WorkspaceWiringSnapshot {
     let mut proposed = existing.clone();
     for member in new_members {
@@ -1675,6 +2014,47 @@ fn build_proposed_wiring(
         proposed
             .crate_dep_edges
             .insert(member.clone(), edges.clone());
+    }
+    for spec in new_owners {
+        let mut merged_owns: BTreeSet<String> = spec.owns_external.iter().cloned().collect();
+        if let Some(prev) = proposed.owner_entries.get(&spec.owner_key) {
+            if prev.is_legacy_array {
+                // Preserve legacy-array conflict state rather than masking it.
+                continue;
+            }
+            for item in &prev.owns_external {
+                merged_owns.insert(item.clone());
+            }
+            proposed.owner_entries.insert(
+                spec.owner_key.clone(),
+                OwnerEntryObserved {
+                    is_legacy_array: false,
+                    crate_path: Some(spec.crate_path.clone()),
+                    package: Some(spec.package_name.clone()),
+                    block_id: Some(spec.block_id.clone()),
+                    mode: Some(spec.mode.clone()),
+                    notice_sha256: spec.notice_sha256.clone(),
+                    owns_external: merged_owns.into_iter().collect(),
+                    legacy_external: prev.legacy_external.clone(),
+                    has_legacy_external_key: prev.has_legacy_external_key,
+                },
+            );
+        } else {
+            proposed.owner_entries.insert(
+                spec.owner_key.clone(),
+                OwnerEntryObserved {
+                    is_legacy_array: false,
+                    crate_path: Some(spec.crate_path.clone()),
+                    package: Some(spec.package_name.clone()),
+                    block_id: Some(spec.block_id.clone()),
+                    mode: Some(spec.mode.clone()),
+                    notice_sha256: spec.notice_sha256.clone(),
+                    owns_external: merged_owns.into_iter().collect(),
+                    legacy_external: Vec::new(),
+                    has_legacy_external_key: false,
+                },
+            );
+        }
     }
     proposed
 }

@@ -15,19 +15,21 @@ use crate::ports::{
     WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use crate::validation::{
-    ExpectedReferencePin, LockOwnership, canonical_infra_dep_edges, format_dep_edge,
-    is_canonical_local_workspace_dep, is_supported_generated_edition,
-    validate_copy_mode_no_stale_external_pin, validate_effective_workspace_msrv,
+    ExpectedReferencePin, LockOwnership, canonical_infra_dep_edges, extract_planned_dirs_and_files,
+    format_dep_edge, is_canonical_local_workspace_dep, is_supported_generated_edition,
+    validate_cargo_git_url, validate_copy_mode_no_stale_external_pin,
+    validate_effective_workspace_msrv, validate_enclosing_ancestor_workspace_captures,
     validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
     validate_local_workspace_dep, validate_lock_managed_path_overlaps,
     validate_managed_package_name_collisions, validate_missing_workspace_dependencies,
     validate_owner_registry_conflicts, validate_reference_crate_edges,
     validate_reference_workspace_dep, validate_unmatched_workspace_member_globs,
-    validate_workspace_package_edition,
+    validate_workspace_default_members, validate_workspace_package_edition,
 };
 use blocks_domain::model::{
     BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, WorkspaceLocalView,
-    join_workspace_rel_path, normalize_repo_rel_path, normalize_workspace_root,
+    check_path_component_hygiene, join_workspace_rel_path, normalize_repo_rel_path,
+    normalize_workspace_root,
 };
 use shared_kernel_domain::error::Result;
 use std::borrow::Cow;
@@ -116,6 +118,7 @@ pub fn verify_workspace_with_options(
     let mut lock_ownership_map: BTreeMap<String, LockOwnership> = BTreeMap::new();
     let mut wiring_cache: BTreeMap<PhysicalPathKey, (String, WorkspaceWiringSnapshot)> =
         BTreeMap::new();
+    let mut malformed_emitted_roots: BTreeSet<PhysicalPathKey> = BTreeSet::new();
     let mut local_owners_cache: BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView> =
         BTreeMap::new();
     let mut ok = true;
@@ -124,6 +127,53 @@ pub fn verify_workspace_with_options(
         let mut wiring_issues = Vec::new();
         let mut owned_crates = locked.normalized_crate_paths();
         let mut owned_files = locked.normalized_file_paths();
+
+        // Fail closed on ambiguous whitespace / control characters / traversal in ANY locked path!
+        let mut ws_root_valid = true;
+        if locked.workspace_root.is_empty() {
+            ws_root_valid = false;
+            wiring_issues.push(format!(
+                "blocks.lock.toml entry '{lock_key}' has empty workspace_root"
+            ));
+        } else if let Err(reason) = check_path_component_hygiene(&locked.workspace_root) {
+            ws_root_valid = false;
+            wiring_issues.push(format!(
+                "blocks.lock.toml entry '{lock_key}' workspace_root '{}' is invalid: {reason}",
+                locked.workspace_root
+            ));
+        } else if locked.workspace_root.contains('\\')
+            || locked.workspace_root.starts_with('/')
+            || locked.workspace_root.split('/').any(|s| s == "..")
+        {
+            ws_root_valid = false;
+            wiring_issues.push(format!(
+                "blocks.lock.toml entry '{lock_key}' workspace_root '{}' contains disallowed backslash, absolute root, or '..' traversal",
+                locked.workspace_root
+            ));
+        }
+        if !locked.owner_crate_path.is_empty()
+            && let Err(reason) = check_path_component_hygiene(&locked.owner_crate_path)
+        {
+            wiring_issues.push(format!(
+                "blocks.lock.toml entry '{lock_key}' owner_crate_path '{}' is invalid: {reason}",
+                locked.owner_crate_path
+            ));
+        }
+        for member in &locked.installed_members {
+            if let Err(reason) = check_path_component_hygiene(member) {
+                wiring_issues.push(format!(
+                    "blocks.lock.toml entry '{lock_key}' installed_members entry '{member}' is invalid: {reason}"
+                ));
+            }
+        }
+        for f in &locked.files {
+            if let Err(reason) = check_path_component_hygiene(&f.path) {
+                wiring_issues.push(format!(
+                    "blocks.lock.toml entry '{lock_key}' file path '{}' is invalid: {reason}",
+                    f.path
+                ));
+            }
+        }
 
         // 1. Load authoritative catalog manifest & verify bundle integrity + lock identity parity.
         let require_dist = require_cached_distribution
@@ -153,7 +203,11 @@ pub fn verify_workspace_with_options(
         let ws_root = normalize_workspace_root(&locked.workspace_root);
         let ws_phys = workspace.resolve_physical_path_key(&ws_root)?;
         if !wiring_cache.contains_key(&ws_phys) {
-            let scanned = workspace.inspect_workspace_wiring(&ws_root)?;
+            let scanned = if ws_root_valid {
+                workspace.inspect_workspace_wiring(&ws_root)?
+            } else {
+                WorkspaceWiringSnapshot::default()
+            };
             wiring_cache.insert(ws_phys.clone(), (ws_root.clone(), scanned));
         }
         let (scanned_ws_root, wiring) = wiring_cache
@@ -212,7 +266,16 @@ pub fn verify_workspace_with_options(
                             expected_path, manifest.id
                         ));
                         // Still inspect disk so missing files are also surfaced in file reports.
-                        match workspace.read_file(expected_path)? {
+                        let disk_content = if check_path_component_hygiene(expected_path).is_ok()
+                            && !expected_path.contains('\\')
+                            && !expected_path.starts_with('/')
+                            && !expected_path.split('/').any(|s| s == "..")
+                        {
+                            workspace.read_file(expected_path)?
+                        } else {
+                            None
+                        };
+                        match disk_content {
                             None => {
                                 missing_files += 1;
                                 ok = false;
@@ -288,6 +351,7 @@ pub fn verify_workspace_with_options(
             scanned_ws_root,
             &ws_phys,
             wiring,
+            &mut malformed_emitted_roots,
             &mut local_owners_cache,
             &mut wiring_issues,
         )?;
@@ -363,7 +427,16 @@ fn check_locked_file_on_disk(
     ok: &mut bool,
     file_reports: &mut Vec<VerifyFileReport>,
 ) -> Result<()> {
-    match workspace.read_file(path)? {
+    let disk_content = if check_path_component_hygiene(path).is_ok()
+        && !path.contains('\\')
+        && !path.starts_with('/')
+        && !path.split('/').any(|s| s == "..")
+    {
+        workspace.read_file(path)?
+    } else {
+        None
+    };
+    match disk_content {
         None => {
             *missing_files += 1;
             *ok = false;
@@ -584,6 +657,28 @@ fn verify_lock_identity_against_manifest(
                         locked.reference_source_kind
                     ));
                 }
+                match locked.reference_source_kind.as_deref() {
+                    Some("version") => {
+                        if let Some(stale_git) = locked.reference_git_url.as_deref() {
+                            errs.push(format!(
+                                "lock reference_git_url '{stale_git}' is unexpected for version-pinned block '{}'",
+                                manifest.id
+                            ));
+                        }
+                    }
+                    _ => {
+                        let effective_git = locked
+                            .reference_git_url
+                            .as_deref()
+                            .unwrap_or(manifest.provenance.repo.as_str());
+                        if let Err(reason) = validate_cargo_git_url(effective_git) {
+                            errs.push(format!(
+                                "lock reference_git_url '{effective_git}' for '{}' is not a valid Cargo Git URL: {reason}",
+                                manifest.id
+                            ));
+                        }
+                    }
+                }
                 let mut seen_feats = BTreeSet::new();
                 let mut expected_gated = BTreeMap::new();
                 for feat in &locked.reference_features {
@@ -792,6 +887,7 @@ fn verify_live_workspace_wiring(
     scanned_ws_root: &str,
     ws_phys: &PhysicalPathKey,
     wiring: &WorkspaceWiringSnapshot,
+    malformed_emitted_roots: &mut BTreeSet<PhysicalPathKey>,
     local_owners_cache: &mut BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView>,
     wiring_issues: &mut Vec<String>,
 ) -> Result<()> {
@@ -805,8 +901,18 @@ fn verify_live_workspace_wiring(
         .map(|m| m.layer.as_str())
         .unwrap_or("infrastructure");
 
-    for malformed in &wiring.malformed_manifests {
-        wiring_issues.push(format!("malformed Cargo manifest: {malformed}"));
+    if !wiring.malformed_manifests.is_empty() {
+        if malformed_emitted_roots.insert(ws_phys.clone()) {
+            for malformed in &wiring.malformed_manifests {
+                wiring_issues.push(format!("malformed Cargo manifest: {malformed}"));
+            }
+        } else {
+            let first = truncate_utf8_label(&wiring.malformed_manifests[0], 160);
+            wiring_issues.push(format!(
+                "malformed Cargo manifest in shared workspace '{ws_root}' ({} diagnostic(s) reported above; first: {first})",
+                wiring.malformed_manifests.len()
+            ));
+        }
     }
     for (_, message) in validate_missing_workspace_dependencies(ws_root, wiring) {
         wiring_issues.push(message);
@@ -815,6 +921,9 @@ fn verify_live_workspace_wiring(
         ws_root, &locked.id, wiring,
     ));
     for (_, message) in validate_unmatched_workspace_member_globs(ws_root, wiring, &[]) {
+        wiring_issues.push(message);
+    }
+    for (_, message) in validate_workspace_default_members(ws_root, wiring, &[], &[]) {
         wiring_issues.push(message);
     }
 
@@ -837,6 +946,29 @@ fn verify_live_workspace_wiring(
     } else {
         vec![(owner_path.clone(), owner_pkg.clone())]
     };
+
+    // Fail closed if any managed directory or generated crate under independent child `ws_root`
+    // is captured by an enclosing ancestor `[workspace].members` or `[workspace].default-members`.
+    if !wiring.ancestor_workspaces.is_empty() {
+        let mut managed_member_paths: Vec<String> = expected_members
+            .iter()
+            .map(|(m, _)| m.clone())
+            .chain(locked.installed_members.iter().cloned())
+            .collect();
+        if !locked.owner_crate_path.is_empty() {
+            managed_member_paths.push(locked.owner_crate_path.clone());
+        }
+        let (managed_dirs_in_ws, _) =
+            extract_planned_dirs_and_files(ws_root, &[], &managed_member_paths);
+        for (_, message) in validate_enclosing_ancestor_workspace_captures(
+            ws_root,
+            wiring,
+            &managed_dirs_in_ws,
+            &locked.id,
+        ) {
+            wiring_issues.push(message);
+        }
+    }
 
     // 1. Verify `[workspace].members`, local `[workspace.dependencies]` keys & exact paths,
     //    and `[package]` name + workspace inheritance validity for every generated crate!
@@ -1091,6 +1223,14 @@ fn verify_live_workspace_wiring(
         .or_else(|| locked.reference_package.clone());
 
     if locked.mode == InstallMode::Reference {
+        if let Some(lock_git) = locked.reference_git_url.as_deref()
+            && let Err(reason) = validate_cargo_git_url(lock_git)
+        {
+            wiring_issues.push(format!(
+                "blocks.lock.toml reference_git_url '{lock_git}' for '{}' is not a valid Cargo Git URL: {reason}",
+                locked.id
+            ));
+        }
         if let Some(ref_pkg) = &manifest_ref_pkg {
             match wiring.workspace_dep_keys.get(ref_pkg) {
                 None => {
