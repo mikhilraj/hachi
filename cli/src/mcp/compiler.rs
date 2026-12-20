@@ -1,9 +1,11 @@
 //! One inventory drives discovery, argument checks and protocol negotiation.
 use super::*;
 use crate::graph::compile::{path, scaffold};
+use mcp_infrastructure::encoding::{BoundedBuffer, encode_within};
 use shared_serialization_infrastructure::serde_json;
 
 use catalog_presentation::compiler::{self as catalog, Tool};
+
 const HOST_TOOLS: &[Tool] = &[
     Tool {
         name: "hachi_export_clean",
@@ -62,9 +64,11 @@ fn choices(name: &str, key: &str) -> Option<&'static [&'static str]> {
 fn tools() -> impl Iterator<Item = &'static Tool> {
     catalog::TOOLS.iter().chain(HOST_TOOLS)
 }
+
 pub(super) fn keys(name: &str) -> Option<&'static [&'static str]> {
     tools().find(|t| t.name == name).map(|t| t.keys)
 }
+
 pub(super) fn validate(name: &str, args: &Map<String, Value>) -> std::result::Result<(), String> {
     let tool = tools().find(|t| t.name == name).unwrap();
     catalog::validate_selectors(
@@ -407,12 +411,15 @@ pub(super) fn body(value: &mut Value) -> std::result::Result<ToolBody, ToolCallE
             "preview exceeds response budget, narrow the request".into(),
         ))
     })?;
-    Ok(ToolBody::ok(String::from_utf8(output.bytes).unwrap()))
+    Ok(ToolBody::ok(
+        String::from_utf8(output.into_bytes()).unwrap(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mcp_infrastructure::Endpoint;
     use shared_text_infrastructure::regex;
 
     #[test]
@@ -481,7 +488,8 @@ mod tests {
     fn cancellation_suppresses_every_compiler_reply() {
         let mut server = McpServer::new(true);
         server.protocol_version = Some(DEFAULT_PROTOCOL_VERSION);
-        let hub = InFlight::default();
+        let mut batch_server = McpServer::new(true);
+        batch_server.protocol_version = Some("2025-03-26");
         for tool in tools() {
             let mut args = json!({});
             for &key in tool.required {
@@ -503,14 +511,16 @@ mod tests {
                 args["target"] = json!("rust-backend");
             }
             let msg = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":tool.name,"arguments":args}});
-            let guard = server.admit(&msg, &hub).unwrap().unwrap();
-            let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
-            server.admit(&cancel, &hub).unwrap();
+            assert!(server.accepts_tool(&json!(7), msg["params"].as_object().unwrap()));
+            let cancelled = Arc::new(AtomicBool::new(true));
             assert!(
                 server
-                    .handle_single(&msg, false, guard.flags.get(&json!(7)), &|_| {})
+                    .handle_request("tools/call", json!(7), &msg, Some(&cancelled), &|_| {})
                     .is_none()
             );
+            // A batch registers its IDs before applying cancellation notifications.
+            let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
+            assert!(batch_server.handle_message(&json!([msg, cancel])).is_none());
         }
     }
 }

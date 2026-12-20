@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(test)]
+use mcp_infrastructure::encoding::encode_response;
+use mcp_infrastructure::encoding::{encode_within, serialized_len};
 
 const PREFIX: &str = "hachi://snapshot/";
 const JSON: &str = "application/json";
