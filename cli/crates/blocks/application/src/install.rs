@@ -8,8 +8,9 @@ use crate::ports::{
 };
 use crate::validation::{
     ExpectedReferencePin, validate_effective_workspace_msrv, validate_incompatible_external_owners,
-    validate_owner_registry_conflicts, validate_reference_crate_edges,
-    validate_reference_workspace_dep,
+    validate_local_workspace_dep, validate_managed_package_name_collisions,
+    validate_owner_registry_conflicts, validate_planned_workspace_glob_conflicts,
+    validate_reference_crate_edges, validate_reference_workspace_dep,
 };
 use blocks_domain::closure::resolve_closure;
 use blocks_domain::model::{
@@ -63,6 +64,18 @@ pub fn default_workspace_root(target: &str) -> Result<&'static str> {
     }
 }
 
+fn normalize_workspace_root(raw: &str) -> String {
+    let mut trimmed = raw.trim().trim_end_matches('/');
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() {
+        ".".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Build a preview-only `BlockInstallPlan` bound to the active catalog snapshot and live files.
 ///
 /// Never mutates disk; callers execute approved plans exclusively through `hachi_apply_plan`.
@@ -74,9 +87,7 @@ pub fn plan_install(
 ) -> Result<BlockInstallPlan> {
     let index = catalog.load_index()?;
     let ws_root = match &request.workspace_root {
-        Some(explicit) if !explicit.trim().is_empty() => {
-            explicit.trim().trim_end_matches('/').to_string()
-        }
+        Some(explicit) if !explicit.trim().is_empty() => normalize_workspace_root(explicit),
         _ => default_workspace_root(&request.target)?.to_string(),
     };
 
@@ -158,24 +169,36 @@ pub fn plan_install(
         let owner_key = format!("{slot}-{}", block.layer);
         let lock_key = BlocksLock::key(&request.target, &block.id);
 
-        // Fail closed on in-place mode changes (`reference <-> copy`) so stale external deps /
-        // workspace edges / owns_external entries are never orphaned silently.
+        // Fail closed on in-place `workspace_root` reassignment OR mode changes
+        // (`reference <-> copy`) so previously locked workspaces, stale external deps,
+        // workspace edges, and owns_external entries are never orphaned silently.
         let mut preflight_blocked = false;
-        if let Some(prev) = existing_lock.blocks.get(&lock_key)
-            && prev.mode != mode
-        {
-            preflight_blocked = true;
-            conflicts.push(InstallConflict {
-                path: LOCK_REL_PATH.into(),
-                code: "mode_mismatch".into(),
-                message: format!(
-                    "block '{}' is already installed on '{}' in '{}' mode; refusing silent switch to '{}' mode without explicit removal/migration",
-                    block.id,
-                    request.target,
-                    prev.mode.as_str(),
-                    mode.as_str()
-                ),
-            });
+        if let Some(prev) = existing_lock.blocks.get(&lock_key) {
+            if normalize_workspace_root(&prev.workspace_root) != ws_root {
+                preflight_blocked = true;
+                conflicts.push(InstallConflict {
+                    path: LOCK_REL_PATH.into(),
+                    code: "workspace_root_conflict".into(),
+                    message: format!(
+                        "block '{}' for target '{}' is already installed under workspace_root '{}'; refusing silent reassignment to '{}' (remove or migrate '{}' first rather than orphaning its generated files and Cargo wiring)",
+                        block.id, request.target, prev.workspace_root, ws_root, prev.workspace_root
+                    ),
+                });
+            }
+            if prev.mode != mode {
+                preflight_blocked = true;
+                conflicts.push(InstallConflict {
+                    path: LOCK_REL_PATH.into(),
+                    code: "mode_mismatch".into(),
+                    message: format!(
+                        "block '{}' is already installed on '{}' in '{}' mode; refusing silent switch to '{}' mode without explicit removal/migration",
+                        block.id,
+                        request.target,
+                        prev.mode.as_str(),
+                        mode.as_str()
+                    ),
+                });
+            }
         }
 
         // Reuse existing `shared-kernel-domain` ONLY after exact canonical package, path, and
@@ -315,6 +338,7 @@ pub fn plan_install(
         let mut planned_files: BTreeMap<String, String> = BTreeMap::new();
 
         // 1. If NOT reusing an existing kernel port, install the pure zero-dep `domain` port in `copy` mode!
+        let mut managed_crates: Vec<(String, String)> = Vec::new();
         let domain_pkg_name = if use_kernel_port {
             if !existing_wiring
                 .workspace_dep_keys
@@ -333,6 +357,23 @@ pub fn plan_install(
             let domain_lib = BlockManifest::rust_lib_name(&slot, "domain");
 
             if !block.port_copy_files.is_empty() {
+                if let Some(existing_ws_dep) = existing_wiring.workspace_dep_keys.get(&domain_pkg) {
+                    for message in validate_local_workspace_dep(
+                        &ws_root,
+                        &domain_pkg,
+                        &domain_member,
+                        &block.id,
+                        existing_ws_dep,
+                    ) {
+                        conflicts.push(InstallConflict {
+                            path: format!("{ws_root}/Cargo.toml"),
+                            code: "workspace_dep_conflict".into(),
+                            message,
+                        });
+                    }
+                }
+                managed_crates.push((domain_member.clone(), domain_pkg.clone()));
+
                 for mapping in &block.port_copy_files {
                     let bytes = read_verified_mapped_source(catalog, digest, block, mapping)?;
                     let text = String::from_utf8(bytes).map_err(|_| {
@@ -371,6 +412,41 @@ pub fn plan_install(
         let infra_dir = block.rust_crate_rel_dir(&ws_root, &slot, &block.layer);
         let infra_pkg = BlockManifest::rust_package_name(&slot, &block.layer);
         let infra_lib = BlockManifest::rust_lib_name(&slot, &block.layer);
+
+        if let Some(existing_ws_dep) = existing_wiring.workspace_dep_keys.get(&infra_pkg) {
+            for message in validate_local_workspace_dep(
+                &ws_root,
+                &infra_pkg,
+                &infra_member,
+                &block.id,
+                existing_ws_dep,
+            ) {
+                conflicts.push(InstallConflict {
+                    path: format!("{ws_root}/Cargo.toml"),
+                    code: "workspace_dep_conflict".into(),
+                    message,
+                });
+            }
+        }
+        managed_crates.push((infra_member.clone(), infra_pkg.clone()));
+
+        let managed_refs: Vec<(&str, &str)> = managed_crates
+            .iter()
+            .map(|(m, p)| (m.as_str(), p.as_str()))
+            .collect();
+        for (conflict_path, message) in validate_managed_package_name_collisions(
+            &ws_root,
+            &managed_refs,
+            use_kernel_port,
+            &block.id,
+            &existing_wiring,
+        ) {
+            conflicts.push(InstallConflict {
+                path: conflict_path,
+                code: "duplicate_package_name".into(),
+                message,
+            });
+        }
 
         new_members.push(infra_member.clone());
         block_installed_members.push(infra_member.clone());
@@ -806,12 +882,38 @@ pub fn plan_install(
         );
     }
 
+    // Fail closed if ANY planned directory (including intermediate ancestors like `crates/shared`)
+    // would match a `[workspace].members` glob without a `Cargo.toml`.
+    if !operations.is_empty() && !existing_wiring.workspace_member_globs.is_empty() {
+        let planned_paths: Vec<&str> = operations.iter().map(|op| op.path.as_str()).collect();
+        for (conflict_path, message) in validate_planned_workspace_glob_conflicts(
+            &ws_root,
+            &planned_paths,
+            |dir_rel| {
+                let rel = if ws_root == "." {
+                    format!("{dir_rel}/Cargo.toml")
+                } else {
+                    format!("{ws_root}/{dir_rel}/Cargo.toml")
+                };
+                Ok(workspace.read_file(&rel)?.is_some())
+            },
+            &request.block_id,
+            &existing_wiring,
+        )? {
+            conflicts.push(InstallConflict {
+                path: conflict_path,
+                code: "workspace_glob_conflict".into(),
+                message,
+            });
+        }
+    }
+
     let resolved_ids: Vec<String> = resolved_packages
         .iter()
         .map(|p| p.block_id.clone())
         .collect();
 
-    if !resolved_packages.is_empty() {
+    if !resolved_packages.is_empty() && conflicts.is_empty() {
         // Non-destructive patch of <ws_root>/Cargo.toml
         let ws_cargo_path = format!("{ws_root}/Cargo.toml");
         let old_ws_cargo = workspace.read_file(&ws_cargo_path)?.ok_or_else(|| {

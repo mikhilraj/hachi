@@ -1,5 +1,6 @@
 //! Application use cases and hexagonal ports for Hachi's building-block catalog.
 
+pub mod glob;
 pub mod install;
 pub mod kernel;
 pub mod ports;

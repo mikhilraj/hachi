@@ -252,6 +252,10 @@ pub struct KernelCrateApi {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
     pub workspace_members: Vec<String>,
+    /// Validated raw `[workspace].members` glob patterns (e.g. `"crates/*"`).
+    pub workspace_member_globs: Vec<String>,
+    /// Validated raw `[workspace].exclude` patterns.
+    pub workspace_excludes: Vec<String>,
     pub workspace_package: WorkspacePackageFields,
     pub workspace_dep_keys: BTreeMap<String, WorkspaceDepObserved>,
     pub crate_packages: BTreeMap<String, CratePackageObserved>,

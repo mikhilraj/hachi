@@ -1854,13 +1854,7 @@ impl TelemetryPort for RecordingTelemetry {
                     .retained_event_bytes
                     .saturating_sub(oldest.estimated_bytes());
                 guard.evicted_events = guard.evicted_events.saturating_add(1);
-            } else if guard
-                .retained_event_bytes
-                .saturating_add(guard.retained_span_bytes)
-                .saturating_add(incoming_bytes)
-                > max_bytes
-                && let Some(oldest_span) = guard.span_names.pop_front()
-            {
+            } else if let Some(oldest_span) = guard.span_names.pop_front() {
                 guard.retained_span_bytes = guard
                     .retained_span_bytes
                     .saturating_sub(span_name_estimated_bytes(&oldest_span));
@@ -2001,13 +1995,7 @@ impl TelemetryPort for RecordingTelemetry {
                             .retained_span_bytes
                             .saturating_sub(span_name_estimated_bytes(&oldest_span));
                         state.evicted_spans = state.evicted_spans.saturating_add(1);
-                    } else if state
-                        .retained_event_bytes
-                        .saturating_add(state.retained_span_bytes)
-                        .saturating_add(incoming_bytes)
-                        > max_bytes
-                        && let Some(oldest_event) = state.events.pop_front()
-                    {
+                    } else if let Some(oldest_event) = state.events.pop_front() {
                         state.retained_event_bytes = state
                             .retained_event_bytes
                             .saturating_sub(oldest_event.estimated_bytes());

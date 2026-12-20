@@ -16,11 +16,13 @@ use crate::ports::{
 };
 use crate::validation::{
     ExpectedReferencePin, format_dep_edge, validate_effective_workspace_msrv,
-    validate_incompatible_external_owners, validate_owner_registry_conflicts,
+    validate_incompatible_external_owners, validate_local_workspace_dep,
+    validate_managed_package_name_collisions, validate_owner_registry_conflicts,
     validate_reference_crate_edges, validate_reference_workspace_dep,
 };
 use blocks_domain::model::{BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock};
 use shared_kernel_domain::error::Result;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -813,28 +815,9 @@ fn verify_live_workspace_wiring(
                 ));
             }
             Some(obs) => {
-                if obs.path.as_deref() != Some(member.as_str()) {
-                    wiring_issues.push(format!(
-                        "{ws_root}/Cargo.toml [workspace.dependencies].{pkg_name} path '{:?}' != expected '{member}'",
-                        obs.path
-                    ));
-                }
-                if obs.git.is_some()
-                    || obs.rev.is_some()
-                    || obs.branch.is_some()
-                    || obs.tag.is_some()
-                    || obs.version.is_some()
-                    || obs.registry.is_some()
-                    || obs.registry_index.is_some()
-                    || obs.package_alias.is_some()
-                    || !obs.features.is_empty()
-                    || obs.default_features.is_some()
-                    || !obs.invalid_keys.is_empty()
-                {
-                    wiring_issues.push(format!(
-                        "{ws_root}/Cargo.toml [workspace.dependencies].{pkg_name} has unexpected source/alias/feature override ({obs:?})"
-                    ));
-                }
+                wiring_issues.extend(validate_local_workspace_dep(
+                    ws_root, pkg_name, member, &locked.id, obs,
+                ));
             }
         }
 
@@ -846,10 +829,9 @@ fn verify_live_workspace_wiring(
                 ));
             }
             Some(pkg) => {
-                if pkg.name.as_deref() != Some(pkg_name.as_str()) {
+                if pkg.name.is_none() {
                     wiring_issues.push(format!(
-                        "{ws_root}/{member}/Cargo.toml [package].name '{:?}' != expected '{pkg_name}'",
-                        pkg.name
+                        "{ws_root}/{member}/Cargo.toml [package].name 'None' != expected '{pkg_name}'"
                     ));
                 }
                 if pkg.version_workspace && !wiring.workspace_package.has_version {
@@ -874,6 +856,22 @@ fn verify_live_workspace_wiring(
                 }
             }
         }
+    }
+
+    // Reject duplicate managed package names across ALL effective workspace members (and
+    // wrong `[package].name` on the managed crates themselves).
+    let managed_refs: Vec<(&str, &str)> = expected_members
+        .iter()
+        .map(|(m, p)| (m.as_str(), p.as_str()))
+        .collect();
+    for (_, message) in validate_managed_package_name_collisions(
+        ws_root,
+        &managed_refs,
+        locked.used_kernel_port,
+        &locked.id,
+        wiring,
+    ) {
+        wiring_issues.push(message);
     }
 
     // 2. Verify reused `shared-kernel-domain` wiring when `used_kernel_port == true`, OR pure
@@ -934,6 +932,7 @@ fn verify_live_workspace_wiring(
                     || obs.registry.is_some()
                     || obs.registry_index.is_some()
                     || obs.package_alias.is_some()
+                    || obs.default_features.is_some()
                     || !obs.features.is_empty()
                     || !obs.invalid_keys.is_empty()
                 {
@@ -1250,76 +1249,98 @@ fn verify_live_workspace_wiring(
 /// Checks the workspace + referenced local path crate graph for any directed cycle across
 /// `dependencies` and `build-dependencies` (including all `[target.<cfg>.*]` sections),
 /// matching Cargo's acyclic Normal+Build metadata invariant.
+///
+/// Graph nodes are keyed strictly by actual normalized local crate directory path (`norm_dir`),
+/// and adjacency edges come ONLY from resolved local `path` dependencies (direct `path = "..."`
+/// or inherited `workspace = true` pointing to a `[workspace.dependencies]` entry with a `path`),
+/// so registry/git dependencies sharing a name with a local crate never trigger false cycles.
 fn verify_workspace_dependency_cycles(
     ws_root: &str,
     wiring: &WorkspaceWiringSnapshot,
     wiring_issues: &mut Vec<String>,
 ) {
-    let mut pkg_by_dir: BTreeMap<String, String> = BTreeMap::new();
-    let mut dir_by_pkg: BTreeMap<String, String> = BTreeMap::new();
-    let mut raw_crates: Vec<(String, String, &[CrateDepObserved])> = Vec::new();
+    let mut name_by_dir: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut raw_crates: Vec<(String, bool, &[CrateDepObserved])> = Vec::new();
+    let mut ws_members_seen: BTreeSet<String> = BTreeSet::new();
 
-    for (member, pkg) in &wiring.crate_packages {
-        if let Some(name) = pkg.name.as_deref()
-            && let Some(norm_dir) = normalize_joined_rel_path(ws_root, member)
-        {
-            pkg_by_dir.insert(norm_dir.clone(), name.to_string());
-            dir_by_pkg.insert(name.to_string(), norm_dir.clone());
-            let edges = wiring
-                .crate_dep_edges
-                .get(member)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            raw_crates.push((norm_dir, name.to_string(), edges));
+    for member in wiring
+        .crate_packages
+        .keys()
+        .chain(wiring.crate_dep_edges.keys())
+    {
+        if !ws_members_seen.insert(member.clone()) {
+            continue;
         }
+        let Some(norm_dir) = normalize_joined_rel_path(ws_root, member) else {
+            continue;
+        };
+        let pkg_name = wiring
+            .crate_packages
+            .get(member)
+            .and_then(|p| p.name.clone());
+        name_by_dir.insert(norm_dir.clone(), pkg_name);
+        let edges = wiring
+            .crate_dep_edges
+            .get(member)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        raw_crates.push((norm_dir, true, edges));
     }
     for (norm_dir, local) in &wiring.path_dep_crates {
-        if let Some(name) = local.package.name.as_deref() {
-            pkg_by_dir.insert(norm_dir.clone(), name.to_string());
-            dir_by_pkg.insert(name.to_string(), norm_dir.clone());
-            raw_crates.push((norm_dir.clone(), name.to_string(), local.edges.as_slice()));
+        if !name_by_dir.contains_key(norm_dir) {
+            name_by_dir.insert(norm_dir.clone(), local.package.name.clone());
+            raw_crates.push((norm_dir.clone(), false, local.edges.as_slice()));
         }
+    }
+
+    let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in name_by_dir.values().flatten() {
+        *name_counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+    let mut display_by_dir: BTreeMap<String, String> = BTreeMap::new();
+    for (dir, name_opt) in &name_by_dir {
+        let label = match name_opt.as_deref() {
+            Some(name) if name_counts.get(name).copied().unwrap_or(0) == 1 => name.to_string(),
+            Some(name) => format!("{name} ({dir})"),
+            None => dir.clone(),
+        };
+        display_by_dir.insert(dir.clone(), label);
     }
 
     let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (src_dir, src_pkg, edges) in raw_crates {
-        let entry = adj.entry(src_pkg).or_default();
+    for (src_dir, is_ws_member, edges) in raw_crates {
+        let entry = adj.entry(src_dir.clone()).or_default();
         for edge in edges {
             if !matches!(edge.kind, CrateDepKind::Normal | CrateDepKind::Build) {
                 continue;
             }
-            let target_pkg = if let Some(rel) = edge.path.as_deref() {
-                normalize_joined_rel_path(&src_dir, rel)
-                    .and_then(|dir| pkg_by_dir.get(&dir).cloned())
-            } else if edge.workspace {
-                wiring.workspace_dep_keys.get(&edge.key).and_then(|obs| {
-                    if let Some(rel) = obs.path.as_deref() {
-                        normalize_joined_rel_path(ws_root, rel)
-                            .and_then(|dir| pkg_by_dir.get(&dir).cloned())
-                    } else if let Some(alias) = obs.package_alias.as_deref() {
-                        dir_by_pkg.contains_key(alias).then(|| alias.to_string())
-                    } else {
-                        dir_by_pkg.contains_key(&edge.key).then(|| edge.key.clone())
-                    }
-                })
+            let target_dir = if let Some(rel) = edge.path.as_deref() {
+                normalize_joined_rel_path(&src_dir, rel).filter(|dir| name_by_dir.contains_key(dir))
+            } else if edge.workspace && is_ws_member {
+                wiring
+                    .workspace_dep_keys
+                    .get(&edge.key)
+                    .and_then(|obs| obs.path.as_deref())
+                    .and_then(|rel| normalize_joined_rel_path(ws_root, rel))
+                    .filter(|dir| name_by_dir.contains_key(dir))
             } else {
-                let candidate = edge.package_alias.as_deref().unwrap_or(edge.key.as_str());
-                dir_by_pkg
-                    .contains_key(candidate)
-                    .then(|| candidate.to_string())
+                None
             };
 
-            if let Some(dst_pkg) = target_pkg {
-                entry.push((dst_pkg, format_dep_edge(edge)));
+            if let Some(dst_dir) = target_dir {
+                entry.push((dst_dir, format_dep_edge(edge)));
             }
         }
     }
 
-    detect_dependency_cycles(&adj, wiring_issues);
+    detect_dependency_cycles_with_labels(&adj, Some(&display_by_dir), wiring_issues);
 }
 
 const MAX_REPORTED_CYCLES: usize = 64;
 const MAX_CYCLE_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+const MAX_CYCLE_LABEL_BYTES: usize = 256;
+const TRUNCATION_NOTICE_RESERVE: usize = 256;
+const CYCLE_BODY_BUDGET: usize = MAX_CYCLE_DIAGNOSTIC_BYTES - TRUNCATION_NOTICE_RESERVE;
 const MAX_OVERSIZED_CYCLE_PREVIEW_NODES: usize = 4;
 
 struct DfsFrame<'a> {
@@ -1329,11 +1350,49 @@ struct DfsFrame<'a> {
     next_idx: usize,
 }
 
+fn truncate_utf8_label(label: &str, max_bytes: usize) -> Cow<'_, str> {
+    if label.len() <= max_bytes {
+        return Cow::Borrowed(label);
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes;
+        while end > 0 && !label.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Cow::Borrowed(&label[..end]);
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}...", &label[..end]))
+}
+
+fn bounded_node_label<'a>(
+    node: &'a str,
+    labels: Option<&'a BTreeMap<String, String>>,
+) -> Cow<'a, str> {
+    let raw = labels
+        .and_then(|map| map.get(node).map(String::as_str))
+        .unwrap_or(node);
+    truncate_utf8_label(raw, MAX_CYCLE_LABEL_BYTES)
+}
+
+#[cfg(test)]
+fn detect_dependency_cycles(
+    adj: &BTreeMap<String, Vec<(String, String)>>,
+    issues: &mut Vec<String>,
+) {
+    detect_dependency_cycles_with_labels(adj, None, issues);
+}
+
 /// Iterative 3-color DFS (0 = unvisited, 1 = on stack, 2 = visited) over borrowed `&'a str`
 /// frames with zero per-edge string clones, preserving exact ordered cycle diagnostics while
-/// bounding total emitted cycle count and diagnostic bytes against pathological dense graphs.
-fn detect_dependency_cycles<'a>(
+/// bounding individual labels, total emitted cycle count, and aggregate diagnostic bytes
+/// strictly `<= MAX_CYCLE_DIAGNOSTIC_BYTES` against pathological dense or oversized graphs.
+fn detect_dependency_cycles_with_labels<'a>(
     adj: &'a BTreeMap<String, Vec<(String, String)>>,
+    labels: Option<&'a BTreeMap<String, String>>,
     issues: &mut Vec<String>,
 ) {
     let mut state: BTreeMap<&'a str, u8> = BTreeMap::new();
@@ -1366,39 +1425,48 @@ fn detect_dependency_cycles<'a>(
 
                 match state.get(next).copied().unwrap_or(0) {
                     1 => {
+                        if emitted_cycles >= MAX_REPORTED_CYCLES
+                            || emitted_bytes >= CYCLE_BODY_BUDGET
+                        {
+                            truncated_cycles = truncated_cycles.saturating_add(1);
+                            continue;
+                        }
                         if let Some(pos) = stack.iter().position(|f| f.node == next) {
-                            if emitted_cycles >= MAX_REPORTED_CYCLES
-                                || emitted_bytes >= MAX_CYCLE_DIAGNOSTIC_BYTES
-                            {
-                                truncated_cycles = truncated_cycles.saturating_add(1);
-                                continue;
-                            }
-
                             let cycle_slice = &stack[pos..];
-                            let est_len = estimate_cycle_message_len(cycle_slice, edge_label, next);
-                            if emitted_bytes.saturating_add(est_len) <= MAX_CYCLE_DIAGNOSTIC_BYTES {
-                                let cycle_desc = format_cycle_desc(cycle_slice, edge_label, next);
+                            let est_len =
+                                estimate_cycle_message_len(cycle_slice, edge_label, next, labels);
+                            if emitted_bytes.saturating_add(est_len) <= CYCLE_BODY_BUDGET {
+                                let cycle_desc =
+                                    format_cycle_desc(cycle_slice, edge_label, next, labels);
                                 if reported.insert(cycle_desc.clone()) {
                                     let msg = format!(
                                         "Cargo workspace dependency cycle detected: {cycle_desc}"
                                     );
-                                    emitted_bytes = emitted_bytes.saturating_add(msg.len());
+                                    let remaining = CYCLE_BODY_BUDGET.saturating_sub(emitted_bytes);
+                                    let bounded = truncate_utf8_label(&msg, remaining).into_owned();
+                                    emitted_bytes = emitted_bytes.saturating_add(bounded.len());
                                     emitted_cycles += 1;
-                                    issues.push(msg);
+                                    issues.push(bounded);
                                 }
                             } else if emitted_cycles == 0 {
                                 // Even a single very long cycle (e.g. 16,384 nodes) must emit a
-                                // bounded diagnostic summary without allocating megabytes.
-                                let summary =
-                                    format_bounded_long_cycle(cycle_slice, edge_label, next);
+                                // bounded diagnostic summary strictly within the byte budget.
+                                let summary = format_bounded_long_cycle(
+                                    cycle_slice,
+                                    edge_label,
+                                    next,
+                                    labels,
+                                );
                                 let msg =
                                     format!("Cargo workspace dependency cycle detected: {summary}");
-                                emitted_bytes = MAX_CYCLE_DIAGNOSTIC_BYTES;
+                                let bounded =
+                                    truncate_utf8_label(&msg, CYCLE_BODY_BUDGET).into_owned();
+                                emitted_bytes = CYCLE_BODY_BUDGET;
                                 emitted_cycles = 1;
-                                issues.push(msg);
+                                issues.push(bounded);
                             } else {
                                 truncated_cycles = truncated_cycles.saturating_add(1);
-                                emitted_bytes = MAX_CYCLE_DIAGNOSTIC_BYTES;
+                                emitted_bytes = CYCLE_BODY_BUDGET;
                             }
                         }
                     }
@@ -1422,49 +1490,78 @@ fn detect_dependency_cycles<'a>(
     }
 
     if truncated_cycles > 0 {
-        issues.push(format!(
+        let notice = format!(
             "Cargo workspace dependency cycle diagnostics truncated after {emitted_cycles} cycle(s) ({truncated_cycles} additional cycle edge(s) omitted; byte budget {MAX_CYCLE_DIAGNOSTIC_BYTES})"
-        ));
+        );
+        let remaining = MAX_CYCLE_DIAGNOSTIC_BYTES.saturating_sub(emitted_bytes);
+        issues.push(truncate_utf8_label(&notice, remaining).into_owned());
     }
 }
 
-fn estimate_cycle_message_len(cycle_slice: &[DfsFrame<'_>], edge_label: &str, next: &str) -> usize {
+fn estimate_cycle_message_len(
+    cycle_slice: &[DfsFrame<'_>],
+    edge_label: &str,
+    next: &str,
+    labels: Option<&BTreeMap<String, String>>,
+) -> usize {
     let mut len = "Cargo workspace dependency cycle detected: ".len();
     for (idx, frame) in cycle_slice.iter().enumerate() {
         if idx > 0 {
             len = len.saturating_add(1);
             if let Some(lbl) = frame.incoming {
-                len = len.saturating_add(8).saturating_add(lbl.len());
+                len = len
+                    .saturating_add(8)
+                    .saturating_add(lbl.len().min(MAX_CYCLE_LABEL_BYTES));
             }
         }
-        len = len.saturating_add(frame.node.len());
+        let raw_node_len = labels
+            .and_then(|map| map.get(frame.node).map(String::len))
+            .unwrap_or(frame.node.len());
+        len = len.saturating_add(raw_node_len.min(MAX_CYCLE_LABEL_BYTES));
     }
+    let raw_next_len = labels
+        .and_then(|map| map.get(next).map(String::len))
+        .unwrap_or(next.len());
     len.saturating_add(9)
-        .saturating_add(edge_label.len())
-        .saturating_add(next.len())
+        .saturating_add(edge_label.len().min(MAX_CYCLE_LABEL_BYTES))
+        .saturating_add(raw_next_len.min(MAX_CYCLE_LABEL_BYTES))
 }
 
-fn format_cycle_desc(cycle_slice: &[DfsFrame<'_>], edge_label: &str, next: &str) -> String {
+fn format_cycle_desc(
+    cycle_slice: &[DfsFrame<'_>],
+    edge_label: &str,
+    next: &str,
+    labels: Option<&BTreeMap<String, String>>,
+) -> String {
     let mut out = String::new();
     for (idx, frame) in cycle_slice.iter().enumerate() {
         if idx > 0 {
             out.push(' ');
             if let Some(lbl) = frame.incoming {
+                let bounded_lbl = truncate_utf8_label(lbl, MAX_CYCLE_LABEL_BYTES);
                 out.push_str("--[");
-                out.push_str(lbl);
+                out.push_str(&bounded_lbl);
                 out.push_str("]--> ");
             }
         }
-        out.push_str(frame.node);
+        let bounded_node = bounded_node_label(frame.node, labels);
+        out.push_str(&bounded_node);
     }
+    let bounded_edge = truncate_utf8_label(edge_label, MAX_CYCLE_LABEL_BYTES);
+    let bounded_next = bounded_node_label(next, labels);
     out.push_str(" --[");
-    out.push_str(edge_label);
+    out.push_str(&bounded_edge);
     out.push_str("]--> ");
-    out.push_str(next);
+    out.push_str(&bounded_next);
     out
 }
 
-fn format_bounded_long_cycle(cycle_slice: &[DfsFrame<'_>], edge_label: &str, next: &str) -> String {
+fn format_bounded_long_cycle(
+    cycle_slice: &[DfsFrame<'_>],
+    edge_label: &str,
+    next: &str,
+    labels: Option<&BTreeMap<String, String>>,
+) -> String {
     let total_nodes = cycle_slice.len();
     let head_count = total_nodes.min(MAX_OVERSIZED_CYCLE_PREVIEW_NODES);
     let mut out = String::new();
@@ -1472,23 +1569,38 @@ fn format_bounded_long_cycle(cycle_slice: &[DfsFrame<'_>], edge_label: &str, nex
         if idx > 0 {
             out.push(' ');
             if let Some(lbl) = frame.incoming {
+                let bounded_lbl = truncate_utf8_label(lbl, MAX_CYCLE_LABEL_BYTES);
                 out.push_str("--[");
-                out.push_str(lbl);
+                out.push_str(&bounded_lbl);
                 out.push_str("]--> ");
             }
         }
-        out.push_str(frame.node);
+        let bounded_node = bounded_node_label(frame.node, labels);
+        out.push_str(&bounded_node);
     }
-    if total_nodes > head_count {
-        let omitted = total_nodes - head_count;
+    if total_nodes > head_count + 1 {
+        let omitted = total_nodes - head_count - 1;
         let last = &cycle_slice[total_nodes - 1];
-        out.push_str(&format!(" ... ({omitted} nodes omitted) ... "));
-        out.push_str(last.node);
+        let noun = if omitted == 1 { "node" } else { "nodes" };
+        out.push_str(&format!(" ... ({omitted} {noun} omitted) ... "));
+        out.push_str(&bounded_node_label(last.node, labels));
+    } else if total_nodes == head_count + 1 {
+        let last = &cycle_slice[total_nodes - 1];
+        out.push(' ');
+        if let Some(lbl) = last.incoming {
+            let bounded_lbl = truncate_utf8_label(lbl, MAX_CYCLE_LABEL_BYTES);
+            out.push_str("--[");
+            out.push_str(&bounded_lbl);
+            out.push_str("]--> ");
+        }
+        out.push_str(&bounded_node_label(last.node, labels));
     }
+    let bounded_edge = truncate_utf8_label(edge_label, MAX_CYCLE_LABEL_BYTES);
+    let bounded_next = bounded_node_label(next, labels);
     out.push_str(" --[");
-    out.push_str(edge_label);
+    out.push_str(&bounded_edge);
     out.push_str("]--> ");
-    out.push_str(next);
+    out.push_str(&bounded_next);
     out
 }
 
@@ -1649,6 +1761,13 @@ mod tests {
                     "{}",
                     cycle_issues[0]
                 );
+                // 4 preview head nodes (n00000..n00003) + 1 displayed tail node (n16383)
+                // => exactly 16384 - 4 - 1 = 16379 nodes omitted (never double-counting n16383!).
+                assert!(
+                    cycle_issues[0].contains("(16379 nodes omitted)"),
+                    "expected exact omitted count 16379 (excluding displayed closing tail node), got: {}",
+                    cycle_issues[0]
+                );
                 assert!(
                     cycle_issues[0].len() <= 1024,
                     "oversized cycle diagnostic must stay bounded, got {} bytes",
@@ -1681,8 +1800,8 @@ mod tests {
         );
         let total_bytes: usize = issues.iter().map(String::len).sum();
         assert!(
-            total_bytes <= MAX_CYCLE_DIAGNOSTIC_BYTES + 256,
-            "cycle diagnostic bytes exceeded cap: {total_bytes}"
+            total_bytes <= MAX_CYCLE_DIAGNOSTIC_BYTES,
+            "aggregate cycle diagnostic bytes must stay strictly <= 16 KiB, got {total_bytes}"
         );
         assert!(
             issues
@@ -1691,6 +1810,141 @@ mod tests {
                 .contains("cycle diagnostics truncated"),
             "expected truncation summary, got: {:?}",
             issues.last()
+        );
+    }
+
+    #[test]
+    fn self_cycle_with_32768_byte_edge_label_stays_within_16kib_and_utf8_safe() {
+        for (label, huge_edge) in [
+            ("ascii-32k", "x".repeat(32_768)),
+            ("utf8-32k", "🔥".repeat(8_192)),
+        ] {
+            let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+            adj.insert(
+                "self_node".into(),
+                vec![("self_node".into(), format!("dependencies:{huge_edge}"))],
+            );
+            let mut issues = Vec::new();
+            detect_dependency_cycles(&adj, &mut issues);
+            assert_eq!(issues.len(), 1, "{label}: {issues:?}");
+            let total_bytes: usize = issues.iter().map(String::len).sum();
+            assert!(
+                total_bytes <= MAX_CYCLE_DIAGNOSTIC_BYTES,
+                "{label}: emitted {total_bytes} bytes > MAX_CYCLE_DIAGNOSTIC_BYTES ({MAX_CYCLE_DIAGNOSTIC_BYTES})"
+            );
+            assert!(
+                issues[0].contains("..."),
+                "{label}: expected truncated edge label marker: {}",
+                issues[0]
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_long_cycle_omitted_node_count_never_double_counts_tail_node() {
+        // Build a 10-node cycle (`n0..n9` -> `n0`): head displays 4 (`n0..n3`), tail displays `n9` (1),
+        // so omitted nodes are `n4, n5, n6, n7, n8` = exactly 5 (NOT 6!).
+        let nodes: Vec<String> = (0..10).map(|i| format!("n{i}")).collect();
+        let edges: Vec<String> = (0..10).map(|i| format!("dep:n{i}")).collect();
+        let empty: Vec<(String, String)> = Vec::new();
+        let frames: Vec<DfsFrame<'_>> = (0..10)
+            .map(|i| DfsFrame {
+                node: nodes[i].as_str(),
+                incoming: if i == 0 {
+                    None
+                } else {
+                    Some(edges[i].as_str())
+                },
+                neighbors: empty.as_slice(),
+                next_idx: 0,
+            })
+            .collect();
+        let summary_10 = format_bounded_long_cycle(&frames, "dep:n0", "n0", None);
+        assert!(
+            summary_10.contains("(5 nodes omitted)"),
+            "10-node cycle must omit exactly 5 nodes, got: {summary_10}"
+        );
+        assert!(summary_10.contains("n9 --[dep:n0]--> n0"), "{summary_10}");
+
+        // 6-node cycle (`n0..n5`): head displays `n0..n3` (4), tail displays `n5` (1) -> 1 node omitted (`n4`).
+        let summary_6 = format_bounded_long_cycle(&frames[..6], "dep:n0", "n0", None);
+        assert!(
+            summary_6.contains("(1 node omitted)"),
+            "6-node cycle must omit exactly 1 node, got: {summary_6}"
+        );
+
+        // 5-node cycle (`n0..n4`): head displays `n0..n3` (4), tail displays `n4` (1) -> 0 omitted!
+        let summary_5 = format_bounded_long_cycle(&frames[..5], "dep:n0", "n0", None);
+        assert!(
+            !summary_5.contains("omitted"),
+            "5-node cycle displays all 5 nodes with 0 omitted, got: {summary_5}"
+        );
+        assert!(summary_5.contains("n4 --[dep:n0]--> n0"), "{summary_5}");
+    }
+
+    #[test]
+    fn path_based_cycle_check_ignores_registry_dep_sharing_local_crate_name() {
+        use crate::ports::{CratePackageObserved, WorkspaceDepObserved};
+
+        let mut wiring = WorkspaceWiringSnapshot::default();
+        wiring.workspace_members.push("crates/log".into());
+        wiring.crate_packages.insert(
+            "crates/log".into(),
+            CratePackageObserved {
+                name: Some("log".into()),
+                ..Default::default()
+            },
+        );
+        wiring.workspace_dep_keys.insert(
+            "ws-log".into(),
+            WorkspaceDepObserved {
+                version: Some("0.4".into()),
+                package_alias: Some("log".into()),
+                ..Default::default()
+            },
+        );
+        wiring.crate_dep_edges.insert(
+            "crates/log".into(),
+            vec![
+                CrateDepObserved {
+                    key: "real-log".into(),
+                    kind: CrateDepKind::Normal,
+                    version: Some("0.4".into()),
+                    package_alias: Some("log".into()),
+                    ..Default::default()
+                },
+                CrateDepObserved {
+                    key: "ws-log".into(),
+                    kind: CrateDepKind::Normal,
+                    workspace: true,
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let mut issues = Vec::new();
+        verify_workspace_dependency_cycles("runtime", &wiring, &mut issues);
+        assert!(
+            issues.is_empty(),
+            "registry/workspace non-path deps named 'log' must NOT cause false self-cycle: {issues:?}"
+        );
+
+        // Adding an actual local path self-edge MUST still detect the cycle!
+        wiring
+            .crate_dep_edges
+            .get_mut("crates/log")
+            .unwrap()
+            .push(CrateDepObserved {
+                key: "self-log".into(),
+                kind: CrateDepKind::Normal,
+                path: Some(".".into()),
+                ..Default::default()
+            });
+        verify_workspace_dependency_cycles("runtime", &wiring, &mut issues);
+        assert_eq!(
+            issues.len(),
+            1,
+            "real local path self-cycle must be caught: {issues:?}"
         );
     }
 }

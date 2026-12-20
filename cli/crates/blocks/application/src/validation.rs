@@ -2,9 +2,12 @@
 //! identically by `install.rs` (`preview`/`apply`) and `verify.rs` so preview and verify
 //! never disagree.
 
+use crate::glob::{CargoGlob, is_excluded_path};
+use crate::kernel::{CANONICAL_KERNEL_DIR, CANONICAL_KERNEL_PKG, normalize_joined_rel_path};
 use crate::ports::{CrateDepKind, CrateDepObserved, WorkspaceDepObserved, WorkspaceWiringSnapshot};
 use blocks_domain::model::LocalOwner;
 use blocks_domain::semver::msrv_compatible;
+use shared_kernel_domain::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expected pinned external source coordinates for a `reference`-mode block dependency.
@@ -550,4 +553,207 @@ pub(crate) fn validate_incompatible_external_owners(
     }
 
     issues
+}
+
+/// Validates an existing `[workspace.dependencies].<dep_key>` entry for a catalog-managed local
+/// workspace crate (`shared-<slot>-domain` or `shared-<slot>-<layer>`).
+///
+/// The entry must match the exact canonical `{ path = "<expected_rel_path>" }` with NO
+/// conflicting keys (`version`, `git`, `rev`, `branch`, `tag`, `package`, `registry`,
+/// `registry-index`, `features`, `default-features`, `optional`, or malformed/duplicate keys).
+pub(crate) fn validate_local_workspace_dep(
+    ws_root: &str,
+    dep_key: &str,
+    expected_rel_path: &str,
+    block_id: &str,
+    obs: &WorkspaceDepObserved,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    let prefix = format!("{ws_root}/Cargo.toml [workspace.dependencies].{dep_key}");
+
+    if obs.path.as_deref() != Some(expected_rel_path) {
+        issues.push(format!(
+            "{prefix} path '{:?}' != expected '{expected_rel_path}' for managed crate of '{block_id}'",
+            obs.path
+        ));
+    }
+    if !obs.invalid_keys.is_empty() {
+        issues.push(format!(
+            "{prefix} has invalid selector/configuration key(s) ({:?}) conflicting with managed local crate for '{block_id}'",
+            obs.invalid_keys
+        ));
+    }
+    if obs.version.is_some()
+        || obs.git.is_some()
+        || obs.rev.is_some()
+        || obs.branch.is_some()
+        || obs.tag.is_some()
+        || obs.registry.is_some()
+        || obs.registry_index.is_some()
+        || obs.package_alias.is_some()
+        || !obs.features.is_empty()
+        || obs.default_features.is_some()
+    {
+        issues.push(format!(
+            "{prefix} has unexpected source/alias/feature override ({obs:?}) conflicting with canonical local path '{expected_rel_path}' for '{block_id}'"
+        ));
+    }
+
+    issues
+}
+
+/// Validates that no unrelated effective workspace member (root `[package]`, explicit member,
+/// glob-expanded member, or implicit path-dep member) declares any managed package name
+/// (`shared-<slot>-domain`, `shared-<slot>-<layer>`, or reused `shared-kernel-domain`) at a
+/// different path, and that an existing crate at the managed path does not declare a different
+/// `[package].name`.
+pub(crate) fn validate_managed_package_name_collisions(
+    ws_root: &str,
+    managed_crates: &[(&str, &str)],
+    check_reused_kernel: bool,
+    block_id: &str,
+    wiring: &WorkspaceWiringSnapshot,
+) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+
+    for &(expected_member, managed_pkg) in managed_crates {
+        let managed_norm = managed_pkg.replace('_', "-");
+        for (member, pkg) in &wiring.crate_packages {
+            let Some(actual_name) = pkg.name.as_deref() else {
+                continue;
+            };
+            let member_manifest = if member == "." {
+                format!("{ws_root}/Cargo.toml")
+            } else {
+                format!("{ws_root}/{member}/Cargo.toml")
+            };
+            if member == expected_member {
+                if actual_name != managed_pkg {
+                    issues.push((
+                        member_manifest.clone(),
+                        format!(
+                            "{member_manifest} [package].name '{actual_name}' != expected managed package '{managed_pkg}' for block '{block_id}'"
+                        ),
+                    ));
+                }
+            } else if actual_name.replace('_', "-") == managed_norm {
+                issues.push((
+                    member_manifest.clone(),
+                    format!(
+                        "duplicate workspace package name '{actual_name}': unrelated member '{member_manifest}' already declares managed package '{managed_pkg}' required by block '{block_id}'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if check_reused_kernel {
+        let kernel_norm = CANONICAL_KERNEL_PKG.replace('_', "-");
+        for (member, pkg) in &wiring.crate_packages {
+            let Some(actual_name) = pkg.name.as_deref() else {
+                continue;
+            };
+            if actual_name.replace('_', "-") == kernel_norm {
+                let norm_dir = normalize_joined_rel_path(ws_root, member);
+                if norm_dir.as_deref() != Some(CANONICAL_KERNEL_DIR) {
+                    let member_manifest = if member == "." {
+                        format!("{ws_root}/Cargo.toml")
+                    } else {
+                        format!("{ws_root}/{member}/Cargo.toml")
+                    };
+                    issues.push((
+                        member_manifest.clone(),
+                        format!(
+                            "duplicate workspace package name '{actual_name}': workspace member '{member_manifest}' collides with reused canonical '{CANONICAL_KERNEL_PKG}' at '{CANONICAL_KERNEL_DIR}' for block '{block_id}'"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    issues
+}
+
+/// Validates that no planned directory (including every intermediate ancestor directory created
+/// under `ws_root`, e.g. `crates/shared`) will match a `[workspace].members` glob (respecting
+/// `[workspace].exclude`) without receiving or already having a `Cargo.toml`.
+pub(crate) fn validate_planned_workspace_glob_conflicts(
+    ws_root: &str,
+    planned_repo_paths: &[&str],
+    has_existing_cargo: impl Fn(&str) -> Result<bool>,
+    block_id: &str,
+    wiring: &WorkspaceWiringSnapshot,
+) -> Result<Vec<(String, String)>> {
+    if wiring.workspace_member_globs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let member_globs: Vec<CargoGlob> = wiring
+        .workspace_member_globs
+        .iter()
+        .filter_map(|p| CargoGlob::parse(p).ok())
+        .collect();
+    if member_globs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let exclude_globs: Vec<CargoGlob> = wiring
+        .workspace_excludes
+        .iter()
+        .filter_map(|p| CargoGlob::parse(p).ok())
+        .collect();
+
+    let ws_prefix = if ws_root == "." {
+        String::new()
+    } else {
+        format!("{ws_root}/")
+    };
+    let mut planned_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut planned_cargo_dirs: BTreeSet<String> = BTreeSet::new();
+
+    for &repo_path in planned_repo_paths {
+        let rel_file = if ws_prefix.is_empty() {
+            if repo_path.starts_with(".hachi/") {
+                continue;
+            }
+            repo_path
+        } else {
+            let Some(stripped) = repo_path.strip_prefix(&ws_prefix) else {
+                continue;
+            };
+            stripped
+        };
+        let segs: Vec<&str> = rel_file.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        let dir_count = segs.len() - 1;
+        for depth in 1..=dir_count {
+            planned_dirs.insert(segs[..depth].join("/"));
+        }
+        if segs[dir_count] == "Cargo.toml" {
+            planned_cargo_dirs.insert(segs[..dir_count].join("/"));
+        }
+    }
+
+    let mut issues = Vec::new();
+    let ws_cargo_path = format!("{ws_root}/Cargo.toml");
+    for dir_rel in planned_dirs {
+        let seg_refs: Vec<&str> = dir_rel.split('/').collect();
+        if is_excluded_path(&seg_refs, &exclude_globs) {
+            continue;
+        }
+        if member_globs.iter().any(|g| g.matches_segments(&seg_refs))
+            && !planned_cargo_dirs.contains(&dir_rel)
+            && !has_existing_cargo(&dir_rel)?
+        {
+            issues.push((
+                ws_cargo_path.clone(),
+                format!(
+                    "planned directory '{dir_rel}' under '{ws_root}' matches [workspace].members glob without a Cargo.toml (which breaks Cargo); narrow [workspace].members before installing '{block_id}'"
+                ),
+            ));
+        }
+    }
+
+    Ok(issues)
 }

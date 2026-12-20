@@ -194,6 +194,7 @@ pub fn evaluate_kernel_port(
             || obs.registry.is_some()
             || obs.registry_index.is_some()
             || obs.package_alias.is_some()
+            || obs.default_features.is_some()
             || !obs.features.is_empty()
             || !obs.invalid_keys.is_empty()
         {

@@ -2,6 +2,7 @@
 
 use crate::catalog_fs::read_dir_string_optional;
 use crate::kernel_syntax::{BoundedSourceRead, extract_canonical_kernel_api};
+use blocks_application::glob::{CargoGlob, contains_glob_meta, is_excluded_path};
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
     CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, KernelCrateApi,
@@ -24,6 +25,19 @@ const MAX_GLOB_DEPTH: usize = 32;
 const MAX_GLOB_ENTRIES: usize = 16_384;
 const MAX_IMPLICIT_MEMBERS: usize = 4_096;
 const MAX_PATH_DEP_DEPTH: usize = 64;
+
+enum PathWorkItem {
+    /// Member of the inspected workspace (keyed by workspace-relative path, e.g. `"."` or `"crates/app"`).
+    WorkspaceMember(String),
+    /// External, excluded, or nested-workspace local path crate (keyed by repo-relative normalized dir).
+    ExternalPathCrate(String),
+}
+
+#[derive(Debug)]
+struct GlobExpansion {
+    matched: Vec<String>,
+    missing_manifest_dirs: Vec<String>,
+}
 
 /// Read-only workspace adapter (never writes files directly; all writes flow through `hachi_apply_plan`).
 #[derive(Clone, Debug)]
@@ -189,12 +203,12 @@ impl FsWorkspaceStore {
         workspace_root: &str,
         norm_dir: &str,
         next_depth: usize,
+        parent_is_ws_member: bool,
         excludes: &[CargoGlob],
         discovered_members: &mut BTreeSet<String>,
         seen_repo_dirs: &mut BTreeSet<String>,
-        worklist: &mut VecDeque<(String, usize)>,
+        worklist: &mut VecDeque<(PathWorkItem, usize)>,
         snap: &mut WorkspaceWiringSnapshot,
-        strict_missing_inside_ws: bool,
     ) -> Result<()> {
         if !seen_repo_dirs.insert(norm_dir.to_string()) {
             return Ok(());
@@ -205,7 +219,9 @@ impl FsWorkspaceStore {
             format!("{norm_dir}/Cargo.toml")
         };
 
-        if let Some(rel_in_ws) = relative_to_workspace(workspace_root, norm_dir) {
+        if parent_is_ws_member
+            && let Some(rel_in_ws) = relative_to_workspace(workspace_root, norm_dir)
+        {
             if rel_in_ws == "." {
                 return Ok(());
             }
@@ -219,10 +235,20 @@ impl FsWorkspaceStore {
                         if excluded || table.contains_key("workspace") {
                             // Excluded path or independent nested workspace: retain for cycle check
                             // without promoting into outer workspace membership.
+                            if snap.path_dep_crates.len() >= MAX_IMPLICIT_MEMBERS {
+                                snap.malformed_manifests.push(format!(
+                                    "{workspace_root}/Cargo.toml: local path-dependency crate discovery exceeded cap ({MAX_IMPLICIT_MEMBERS}) at '{norm_dir}'"
+                                ));
+                                return Ok(());
+                            }
                             snap.path_dep_crates.insert(
                                 norm_dir.to_string(),
                                 LocalCrateObserved { package, edges },
                             );
+                            worklist.push_back((
+                                PathWorkItem::ExternalPathCrate(norm_dir.to_string()),
+                                next_depth,
+                            ));
                         } else {
                             if discovered_members.len() >= MAX_IMPLICIT_MEMBERS {
                                 snap.malformed_manifests.push(format!(
@@ -241,7 +267,8 @@ impl FsWorkspaceStore {
                             }
                             snap.crate_dep_edges.insert(rel_in_ws.clone(), edges);
                             discovered_members.insert(rel_in_ws.clone());
-                            worklist.push_back((rel_in_ws, next_depth));
+                            worklist
+                                .push_back((PathWorkItem::WorkspaceMember(rel_in_ws), next_depth));
                         }
                     }
                     Err(err) => {
@@ -250,26 +277,42 @@ impl FsWorkspaceStore {
                     }
                 },
                 None => {
-                    if strict_missing_inside_ws && !excluded {
-                        snap.malformed_manifests.push(format!(
-                            "{crate_cargo_rel}: implicit local path-dependency member Cargo.toml not found"
-                        ));
-                    }
+                    snap.malformed_manifests.push(format!(
+                        "{crate_cargo_rel}: local path-dependency Cargo.toml not found"
+                    ));
                 }
             }
-        } else if let Some(raw) = self.read_file(&crate_cargo_rel)? {
-            // Path outside `workspace_root` (e.g. `../contracts/crates/shared/kernel/domain`):
-            // retain in `path_dep_crates` for cycle detection (missing external kernel manifests
-            // are classified specifically by `evaluate_kernel_port_for_block`).
-            match raw.parse::<toml::Table>() {
-                Ok(table) => {
-                    let (package, edges) = parse_crate_package_and_edges(&table);
-                    snap.path_dep_crates
-                        .insert(norm_dir.to_string(), LocalCrateObserved { package, edges });
-                }
-                Err(err) => {
-                    snap.malformed_manifests
-                        .push(format!("{crate_cargo_rel}: {err}"));
+        } else {
+            // Path outside `workspace_root` (e.g. `../contracts/crates/shared/kernel/domain`) or
+            // reached transitively from an external/excluded crate: retain in `path_dep_crates`
+            // for cycle detection without promoting into outer workspace membership, and fail
+            // closed if the referenced Cargo.toml is missing or malformed.
+            match self.read_file(&crate_cargo_rel)? {
+                Some(raw) => match raw.parse::<toml::Table>() {
+                    Ok(table) => {
+                        if snap.path_dep_crates.len() >= MAX_IMPLICIT_MEMBERS {
+                            snap.malformed_manifests.push(format!(
+                                "{workspace_root}/Cargo.toml: local path-dependency crate discovery exceeded cap ({MAX_IMPLICIT_MEMBERS}) at '{norm_dir}'"
+                            ));
+                            return Ok(());
+                        }
+                        let (package, edges) = parse_crate_package_and_edges(&table);
+                        snap.path_dep_crates
+                            .insert(norm_dir.to_string(), LocalCrateObserved { package, edges });
+                        worklist.push_back((
+                            PathWorkItem::ExternalPathCrate(norm_dir.to_string()),
+                            next_depth,
+                        ));
+                    }
+                    Err(err) => {
+                        snap.malformed_manifests
+                            .push(format!("{crate_cargo_rel}: {err}"));
+                    }
+                },
+                None => {
+                    snap.malformed_manifests.push(format!(
+                        "{crate_cargo_rel}: local path-dependency Cargo.toml not found"
+                    ));
                 }
             }
         }
@@ -363,11 +406,18 @@ impl WorkspaceStore for FsWorkspaceStore {
         for spec in workspace_deps {
             match spec {
                 WorkspaceDepSpec::LocalPath { name, rel_path } => {
-                    if let Some(existing) = deps_table.get_mut(name.as_str())
-                        && let Some(tbl) = existing.as_inline_table_mut()
-                    {
-                        tbl.insert("path", toml_edit::Value::from(rel_path.as_str()));
-                        continue;
+                    if let Some(existing) = deps_table.get(name.as_str()) {
+                        let already_exact = existing.as_table_like().is_some_and(|tbl| {
+                            tbl.len() == 1
+                                && tbl.get("path").and_then(|v| v.as_str())
+                                    == Some(rel_path.as_str())
+                        });
+                        if already_exact {
+                            continue;
+                        }
+                        return Err(HachiError::InvalidManifest(format!(
+                            "[workspace.dependencies].{name} already exists with non-canonical definition; refusing to overwrite or rebind local crate path '{rel_path}'"
+                        )));
                     }
                     let mut inline = toml_edit::InlineTable::new();
                     inline.insert("path", toml_edit::Value::from(rel_path.as_str()));
@@ -381,7 +431,8 @@ impl WorkspaceStore for FsWorkspaceStore {
                     default_features,
                 } => {
                     // Non-destructive upsert: preserve existing `package = "..."` alias,
-                    // `default-features = false`, and any custom user keys!
+                    // normalize legacy `default_features` to `default-features = false`, and
+                    // preserve any custom user keys without emitting duplicate spellings.
                     let mut inline = match deps_table.get(name.as_str()) {
                         Some(item) if item.is_inline_table() => {
                             item.as_inline_table().unwrap().clone()
@@ -420,9 +471,10 @@ impl WorkspaceStore for FsWorkspaceStore {
                         inline.remove("registry-index");
                         inline.remove("registry_index");
                     }
-                    // Keep `default-features = false` unless user explicitly configured otherwise
-                    // (and never turn features on workspace-wide).
+                    // Keep `default-features = false` (removing any legacy underscore spelling so
+                    // both spellings are never emitted simultaneously).
                     if !default_features {
+                        inline.remove("default_features");
                         inline.insert("default-features", toml_edit::Value::from(false));
                     }
                     deps_table[name.as_str()] = toml_edit::value(inline);
@@ -679,7 +731,10 @@ impl WorkspaceStore for FsWorkspaceStore {
         let mut exclude_patterns: Vec<CargoGlob> = Vec::new();
         for pat in &raw_excludes {
             match CargoGlob::parse(pat) {
-                Ok(parsed) => exclude_patterns.push(parsed),
+                Ok(parsed) => {
+                    snap.workspace_excludes.push(pat.clone());
+                    exclude_patterns.push(parsed);
+                }
                 Err(err) => snap.malformed_manifests.push(format!(
                     "{ws_cargo_rel}: invalid [workspace].exclude pattern '{pat}': {err}"
                 )),
@@ -687,13 +742,17 @@ impl WorkspaceStore for FsWorkspaceStore {
         }
 
         // Expand literal AND glob `[workspace].members` deterministically while respecting
-        // `[workspace].exclude` on glob matches (fail closed on malformed globs or missing members).
+        // `[workspace].exclude` on glob matches (fail closed on malformed globs, missing members,
+        // OR matched directories lacking a `Cargo.toml`).
         let mut discovered_members: BTreeSet<String> = BTreeSet::new();
         let mut member_globs: Vec<CargoGlob> = Vec::new();
         for entry in &raw_members {
             if contains_glob_meta(entry) {
                 match CargoGlob::parse(entry) {
-                    Ok(parsed) => member_globs.push(parsed),
+                    Ok(parsed) => {
+                        snap.workspace_member_globs.push(entry.clone());
+                        member_globs.push(parsed);
+                    }
                     Err(err) => snap.malformed_manifests.push(format!(
                         "{ws_cargo_rel}: invalid [workspace].members glob '{entry}': {err}"
                     )),
@@ -715,7 +774,14 @@ impl WorkspaceStore for FsWorkspaceStore {
         if !member_globs.is_empty() {
             let ws_dir = self.repo_root.join(workspace_root);
             match expand_workspace_member_globs(&ws_dir, &member_globs, &exclude_patterns) {
-                Ok(matched) => discovered_members.extend(matched),
+                Ok(expansion) => {
+                    discovered_members.extend(expansion.matched);
+                    for missing_dir in expansion.missing_manifest_dirs {
+                        snap.malformed_manifests.push(format!(
+                            "{ws_cargo_rel}: [workspace].members glob matched directory '{missing_dir}' which has no Cargo.toml"
+                        ));
+                    }
+                }
                 Err(err) => snap.malformed_manifests.push(format!(
                     "{ws_cargo_rel}: failed to expand [workspace].members globs: {err}"
                 )),
@@ -723,14 +789,15 @@ impl WorkspaceStore for FsWorkspaceStore {
         }
 
         // Parse every explicit and glob-expanded workspace member manifest and seed iterative
-        // implicit local path-dependency workspace member discovery.
+        // implicit local path-dependency workspace member discovery strictly from REAL members
+        // (never promoting unused `[workspace.dependencies]` path entries).
         let mut seen_repo_dirs: BTreeSet<String> = BTreeSet::new();
-        let mut worklist: VecDeque<(String, usize)> = VecDeque::new();
+        let mut worklist: VecDeque<(PathWorkItem, usize)> = VecDeque::new();
         if let Some(root_norm) = normalize_rel_join("", workspace_root) {
             seen_repo_dirs.insert(root_norm);
         }
         if has_root_package {
-            worklist.push_back((".".to_string(), 0));
+            worklist.push_back((PathWorkItem::WorkspaceMember(".".to_string()), 0));
         }
 
         let initial_members: Vec<String> = discovered_members.iter().cloned().collect();
@@ -753,7 +820,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                             snap.crate_packages.insert(member.clone(), pkg);
                         }
                         snap.crate_dep_edges.insert(member.clone(), edges);
-                        worklist.push_back((member, 0));
+                        worklist.push_back((PathWorkItem::WorkspaceMember(member), 0));
                     }
                     Err(err) => {
                         snap.malformed_manifests
@@ -768,76 +835,81 @@ impl WorkspaceStore for FsWorkspaceStore {
             }
         }
 
-        // Seed local path dependencies declared in `[workspace.dependencies]`:
-        // - Paths inside `workspace_root` (not excluded and not independent `[workspace]`s) are
-        //   inspected as implicit workspace members.
-        // - Paths outside `workspace_root` (e.g. `../contracts/crates/shared/kernel/domain`) are
-        //   recorded in `snap.path_dep_crates` for cycle checking.
-        let ws_dep_paths: Vec<String> = snap
-            .workspace_dep_keys
-            .values()
-            .filter_map(|obs| obs.path.clone())
-            .collect();
-        for rel in ws_dep_paths {
-            let Some(norm_dir) = normalize_rel_join(workspace_root, &rel) else {
-                continue;
-            };
-            self.visit_local_path_dep_target(
-                workspace_root,
-                &norm_dir,
-                1,
-                &exclude_patterns,
-                &mut discovered_members,
-                &mut seen_repo_dirs,
-                &mut worklist,
-                &mut snap,
-                false,
-            )?;
-        }
-
-        // Transitively follow local `path = "..."` dependencies across `[dependencies]`,
-        // `[dev-dependencies]`, `[build-dependencies]`, and `[target.<cfg>.*]` of all discovered
-        // workspace members using a bounded iterative queue so implicit Cargo workspace members
-        // cannot hide from preview or verify.
-        while let Some((member, depth)) = worklist.pop_front() {
+        // Transitively follow local `path = "..."` dependencies (direct OR inherited via
+        // `workspace = true` from `[workspace.dependencies]`) across `[dependencies]`,
+        // `[dev-dependencies]`, `[build-dependencies]`, and `[target.<cfg>.*]` of all real
+        // workspace members using a bounded iterative queue.
+        while let Some((item, depth)) = worklist.pop_front() {
             if depth >= MAX_PATH_DEP_DEPTH {
+                let label = match &item {
+                    PathWorkItem::WorkspaceMember(m) => m.as_str(),
+                    PathWorkItem::ExternalPathCrate(d) => d.as_str(),
+                };
                 snap.malformed_manifests.push(format!(
-                    "{ws_cargo_rel}: local path-dependency member discovery exceeded depth limit ({MAX_PATH_DEP_DEPTH}) at '{member}'"
+                    "{ws_cargo_rel}: local path-dependency member discovery exceeded depth limit ({MAX_PATH_DEP_DEPTH}) at '{label}'"
                 ));
                 break;
             }
-            let member_base = if member == "." {
-                workspace_root.to_string()
-            } else {
-                format!("{workspace_root}/{member}")
-            };
             let mut candidate_dirs: Vec<String> = Vec::new();
-            if let Some(edges) = snap.crate_dep_edges.get(&member) {
-                for edge in edges {
-                    if let Some(rel) = edge.path.as_deref() {
-                        if let Some(norm_dir) = normalize_rel_join(&member_base, rel) {
-                            candidate_dirs.push(norm_dir);
+            let parent_is_ws_member = match &item {
+                PathWorkItem::WorkspaceMember(member) => {
+                    let member_base = if member == "." {
+                        workspace_root.to_string()
+                    } else {
+                        format!("{workspace_root}/{member}")
+                    };
+                    if let Some(edges) = snap.crate_dep_edges.get(member) {
+                        for edge in edges {
+                            if let Some(rel) = edge.path.as_deref() {
+                                match normalize_rel_join(&member_base, rel) {
+                                    Some(norm_dir) => candidate_dirs.push(norm_dir),
+                                    None => snap.malformed_manifests.push(format!(
+                                        "{member_base}/Cargo.toml: local path dependency '{rel}' escapes repository root"
+                                    )),
+                                }
+                            } else if edge.workspace
+                                && let Some(ws_dep) = snap.workspace_dep_keys.get(&edge.key)
+                                && let Some(rel) = ws_dep.path.as_deref()
+                            {
+                                match normalize_rel_join(workspace_root, rel) {
+                                    Some(norm_dir) => candidate_dirs.push(norm_dir),
+                                    None => snap.malformed_manifests.push(format!(
+                                        "{ws_cargo_rel}: [workspace.dependencies].{} path '{rel}' escapes repository root",
+                                        edge.key
+                                    )),
+                                }
+                            }
                         }
-                    } else if edge.workspace
-                        && let Some(ws_dep) = snap.workspace_dep_keys.get(&edge.key)
-                        && let Some(rel) = ws_dep.path.as_deref()
-                        && let Some(norm_dir) = normalize_rel_join(workspace_root, rel)
-                    {
-                        candidate_dirs.push(norm_dir);
                     }
+                    true
                 }
-            }
+                PathWorkItem::ExternalPathCrate(src_dir) => {
+                    if let Some(local) = snap.path_dep_crates.get(src_dir) {
+                        for edge in &local.edges {
+                            if let Some(rel) = edge.path.as_deref() {
+                                match normalize_rel_join(src_dir, rel) {
+                                    Some(norm_dir) => candidate_dirs.push(norm_dir),
+                                    None => snap.malformed_manifests.push(format!(
+                                        "{src_dir}/Cargo.toml: local path dependency '{rel}' escapes repository root"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+            };
             for norm_dir in candidate_dirs {
                 self.visit_local_path_dep_target(
                     workspace_root,
                     &norm_dir,
                     depth + 1,
+                    parent_is_ws_member,
                     &exclude_patterns,
                     &mut discovered_members,
                     &mut seen_repo_dirs,
                     &mut worklist,
                     &mut snap,
-                    true,
                 )?;
             }
         }
@@ -1130,6 +1202,12 @@ fn parse_workspace_dep_observed(v: &toml::Value) -> WorkspaceDepObserved {
                 &mut invalid_keys,
             );
             let features = opt_str_array_field(tbl, "features", &mut invalid_keys);
+            if tbl.contains_key("optional") {
+                invalid_keys.push("optional".to_string());
+            }
+            if tbl.contains_key("workspace") {
+                invalid_keys.push("workspace".to_string());
+            }
             WorkspaceDepObserved {
                 version,
                 git,
@@ -1183,12 +1261,6 @@ fn parse_string_list_field(
     }
 }
 
-fn contains_glob_meta(pattern: &str) -> bool {
-    pattern
-        .bytes()
-        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
-}
-
 fn normalize_workspace_member_literal(raw: &str) -> std::result::Result<String, String> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
         return Err("empty, NUL, or backslash path".into());
@@ -1211,229 +1283,23 @@ fn normalize_workspace_member_literal(raw: &str) -> std::result::Result<String, 
     }
 }
 
-#[derive(Clone, Debug)]
-enum SegToken {
-    Star,
-    AnyChar,
-    Literal(char),
-    CharClass {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-    },
-}
-
-#[derive(Clone, Debug)]
-enum PathSegPattern {
-    DoubleStar,
-    Literal(String),
-    Pattern(Vec<SegToken>),
-}
-
-impl PathSegPattern {
-    fn parse(seg: &str) -> std::result::Result<Self, String> {
-        if seg == "**" {
-            return Ok(Self::DoubleStar);
-        }
-        if !contains_glob_meta(seg) {
-            return Ok(Self::Literal(seg.to_string()));
-        }
-        let chars: Vec<char> = seg.chars().collect();
-        let mut tokens = Vec::new();
-        let mut i = 0usize;
-        while i < chars.len() {
-            match chars[i] {
-                '{' | '}' => {
-                    return Err("unsupported brace glob syntax '{...}'".into());
-                }
-                ']' => {
-                    return Err("unmatched closing ']' in glob pattern".into());
-                }
-                '*' => {
-                    if !matches!(tokens.last(), Some(SegToken::Star)) {
-                        tokens.push(SegToken::Star);
-                    }
-                    i += 1;
-                }
-                '?' => {
-                    tokens.push(SegToken::AnyChar);
-                    i += 1;
-                }
-                '[' => {
-                    i += 1;
-                    if i >= chars.len() {
-                        return Err("unclosed '[' character class".into());
-                    }
-                    let negated = if matches!(chars[i], '!' | '^') {
-                        i += 1;
-                        true
-                    } else {
-                        false
-                    };
-                    let mut ranges = Vec::new();
-                    let mut closed = false;
-                    while i < chars.len() {
-                        if chars[i] == ']' && !ranges.is_empty() {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        let start = chars[i];
-                        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
-                            let end = chars[i + 2];
-                            if start > end {
-                                return Err(format!("invalid character range '{start}-{end}'"));
-                            }
-                            ranges.push((start, end));
-                            i += 3;
-                        } else {
-                            ranges.push((start, start));
-                            i += 1;
-                        }
-                    }
-                    if !closed || ranges.is_empty() {
-                        return Err("unclosed or empty '[...]' character class".into());
-                    }
-                    tokens.push(SegToken::CharClass { negated, ranges });
-                }
-                ch => {
-                    tokens.push(SegToken::Literal(ch));
-                    i += 1;
-                }
-            }
-        }
-        Ok(Self::Pattern(tokens))
-    }
-
-    fn matches(&self, seg: &str) -> bool {
-        match self {
-            Self::DoubleStar => true,
-            Self::Literal(lit) => lit == seg,
-            Self::Pattern(tokens) => {
-                let chars: Vec<char> = seg.chars().collect();
-                match_segment_tokens(tokens, &chars)
-            }
-        }
-    }
-}
-
-fn match_segment_tokens(tokens: &[SegToken], text: &[char]) -> bool {
-    let (mut ti, mut si) = (0usize, 0usize);
-    let mut star_ti: Option<usize> = None;
-    let mut star_si: usize = 0;
-
-    while si < text.len() {
-        if ti < tokens.len() && matches!(tokens[ti], SegToken::Star) {
-            star_ti = Some(ti);
-            star_si = si;
-            ti += 1;
-        } else if ti < tokens.len() && token_matches_char(&tokens[ti], text[si]) {
-            ti += 1;
-            si += 1;
-        } else if let Some(st) = star_ti {
-            star_si += 1;
-            si = star_si;
-            ti = st + 1;
-        } else {
-            return false;
-        }
-    }
-    while ti < tokens.len() && matches!(tokens[ti], SegToken::Star) {
-        ti += 1;
-    }
-    ti == tokens.len()
-}
-
-fn token_matches_char(tok: &SegToken, ch: char) -> bool {
-    match tok {
-        SegToken::Star => true,
-        SegToken::AnyChar => true,
-        SegToken::Literal(c) => *c == ch,
-        SegToken::CharClass { negated, ranges } => {
-            let in_class = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
-            if *negated { !in_class } else { in_class }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct CargoGlob {
-    segments: Vec<PathSegPattern>,
-}
-
-impl CargoGlob {
-    fn parse(raw: &str) -> std::result::Result<Self, String> {
-        if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
-            return Err("empty, NUL, or backslash pattern".into());
-        }
-        if raw.starts_with('/') {
-            return Err("absolute glob path is not allowed".into());
-        }
-        let mut segments = Vec::new();
-        for seg in raw.split('/') {
-            match seg {
-                "" | "." => continue,
-                ".." => return Err("parent '..' traversal is not allowed in glob".into()),
-                other => segments.push(PathSegPattern::parse(other)?),
-            }
-        }
-        if segments.is_empty() {
-            return Err("empty glob pattern".into());
-        }
-        Ok(Self { segments })
-    }
-
-    fn matches_segments(&self, path: &[&str]) -> bool {
-        let pat = &self.segments;
-        let (mut pi, mut si) = (0usize, 0usize);
-        let mut star_pi: Option<usize> = None;
-        let mut star_si: usize = 0;
-
-        while si < path.len() {
-            if pi < pat.len() && matches!(pat[pi], PathSegPattern::DoubleStar) {
-                star_pi = Some(pi);
-                star_si = si;
-                pi += 1;
-            } else if pi < pat.len() && pat[pi].matches(path[si]) {
-                pi += 1;
-                si += 1;
-            } else if let Some(sp) = star_pi {
-                star_si += 1;
-                si = star_si;
-                pi = sp + 1;
-            } else {
-                return false;
-            }
-        }
-        while pi < pat.len() && matches!(pat[pi], PathSegPattern::DoubleStar) {
-            pi += 1;
-        }
-        pi == pat.len()
-    }
-}
-
-fn is_excluded_path(rel_segments: &[&str], excludes: &[CargoGlob]) -> bool {
-    for pat in excludes {
-        // Match exact excluded path OR any excluded ancestor directory prefix.
-        for end in 1..=rel_segments.len() {
-            if pat.matches_segments(&rel_segments[..end]) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Deterministically expands Cargo workspace member globs using a bounded iterative directory
-/// walk (skipping `.git`, `target`, and symlinks; honoring `[workspace].exclude`).
+/// walk (skipping `.git`, `target`, and symlinks; honoring `[workspace].exclude`; pruning
+/// non-matching prefix subtrees before descending; and recording matched directories that
+/// lack a `Cargo.toml` so callers fail closed).
 fn expand_workspace_member_globs(
     ws_dir: &Path,
     member_globs: &[CargoGlob],
     excludes: &[CargoGlob],
-) -> std::result::Result<Vec<String>, String> {
+) -> std::result::Result<GlobExpansion, String> {
     if !ws_dir.is_dir() {
-        return Ok(Vec::new());
+        return Ok(GlobExpansion {
+            matched: Vec::new(),
+            missing_manifest_dirs: Vec::new(),
+        });
     }
     let mut matched = BTreeSet::new();
+    let mut missing_manifest_dirs = BTreeSet::new();
     let mut stack: Vec<(PathBuf, Vec<String>, usize)> = vec![(ws_dir.to_path_buf(), Vec::new(), 0)];
     let mut visited_entries = 0usize;
 
@@ -1482,16 +1348,26 @@ fn expand_workspace_member_globs(
             if is_excluded_path(&seg_refs, excludes) {
                 continue;
             }
-            if child_path.join("Cargo.toml").is_file()
-                && member_globs.iter().any(|g| g.matches_segments(&seg_refs))
-            {
-                matched.insert(child_segs.join("/"));
+            if member_globs.iter().any(|g| g.matches_segments(&seg_refs)) {
+                if child_path.join("Cargo.toml").is_file() {
+                    matched.insert(child_segs.join("/"));
+                } else {
+                    missing_manifest_dirs.insert(child_segs.join("/"));
+                }
             }
-            stack.push((child_path, child_segs, depth + 1));
+            if member_globs
+                .iter()
+                .any(|g| g.can_match_descendant(&seg_refs))
+            {
+                stack.push((child_path, child_segs, depth + 1));
+            }
         }
     }
 
-    Ok(matched.into_iter().collect())
+    Ok(GlobExpansion {
+        matched: matched.into_iter().collect(),
+        missing_manifest_dirs: missing_manifest_dirs.into_iter().collect(),
+    })
 }
 
 fn parse_crate_package_and_edges(
@@ -2058,5 +1934,108 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn glob_expansion_prunes_deep_unrelated_prefix_and_reports_missing_manifest_dirs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::env::temp_dir().join(format!(
+            "hachi-glob-prune-unit-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(ws.join("crates/app/application")).unwrap();
+        std::fs::write(
+            ws.join("crates/app/application/Cargo.toml"),
+            "[package]\nname = \"app-application\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("crates/broken/application")).unwrap();
+
+        // Create 35-level-deep unrelated `docs/d1/d2/.../d35` (exceeds MAX_GLOB_DEPTH = 32).
+        let mut deep_docs = ws.join("docs");
+        for i in 1..=35 {
+            deep_docs = deep_docs.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep_docs).unwrap();
+
+        let globs = vec![CargoGlob::parse("crates/*/application").unwrap()];
+        let exp = expand_workspace_member_globs(&ws, &globs, &[]).unwrap();
+        assert_eq!(exp.matched, vec!["crates/app/application".to_string()]);
+        assert_eq!(
+            exp.missing_manifest_dirs,
+            vec!["crates/broken/application".to_string()]
+        );
+
+        // Matching subtree exceeding MAX_GLOB_DEPTH MUST still fail closed!
+        let mut deep_crates = ws.join("crates");
+        for i in 1..=35 {
+            deep_crates = deep_crates.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep_crates).unwrap();
+        let deep_globs = vec![CargoGlob::parse("crates/**").unwrap()];
+        let err = expand_workspace_member_globs(&ws, &deep_globs, &[]).unwrap_err();
+        assert!(err.contains("maximum depth"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn workspace_dep_parser_and_patcher_handle_legacy_default_features_optional_and_local_rebind() {
+        // 1. Legacy `default_features = false` normalizes cleanly without emitting duplicate keys.
+        let store = FsWorkspaceStore::new(std::env::temp_dir());
+        let cargo_in = "[workspace]\nmembers = []\n\n[workspace.dependencies]\nhachi-observability = { git = \"https://example.invalid/repo.git\", rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", default_features = false }\n";
+        let patched = store
+            .patch_cargo_workspace_non_destructive(
+                cargo_in,
+                &[],
+                &[WorkspaceDepSpec::ExternalPinned {
+                    name: "hachi-observability".into(),
+                    version: None,
+                    git: Some("https://example.invalid/repo.git".into()),
+                    rev: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    default_features: false,
+                }],
+            )
+            .unwrap();
+        assert!(patched.contains("default-features = false"), "{patched}");
+        assert!(
+            !patched.contains("default_features"),
+            "legacy underscore key must be removed: {patched}"
+        );
+
+        // 2. Parser rejects `optional = true`, `optional = false`, and simultaneous both spellings.
+        for (label, raw_toml) in [
+            ("optional-true", "version = \"0.1.0\"\noptional = true\n"),
+            ("optional-false", "path = \"crates/a\"\noptional = false\n"),
+            (
+                "both-default-features",
+                "version = \"0.1.0\"\ndefault-features = false\ndefault_features = false\n",
+            ),
+        ] {
+            let tbl: toml::Table = raw_toml.parse().unwrap();
+            let obs = parse_workspace_dep_observed(&toml::Value::Table(tbl));
+            assert!(
+                !obs.invalid_keys.is_empty(),
+                "{label} must record invalid_keys: {obs:?}"
+            );
+        }
+
+        // 3. LocalPath patcher refuses to rebind an existing non-canonical path or version entry.
+        let rebind_in = "[workspace]\nmembers = []\n\n[workspace.dependencies]\nshared-observability-domain = { path = \"extra/old\" }\n";
+        assert!(
+            store
+                .patch_cargo_workspace_non_destructive(
+                    rebind_in,
+                    &[],
+                    &[WorkspaceDepSpec::LocalPath {
+                        name: "shared-observability-domain".into(),
+                        rel_path: "crates/shared/observability/domain".into(),
+                    }],
+                )
+                .is_err()
+        );
     }
 }

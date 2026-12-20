@@ -15,17 +15,28 @@ version = "1.0.0"
 [rule]
 name = "Logs carry allow-listed structured fields only, after redaction"
 description = """
-A log record is structured: a level plus fields named by the observability allow-list, never a
-formatted sentence built from device text. Every value that may carry personal data travels as
-`Redacted<T>` (whose `Debug` and `Display` print `<redacted>`) or as a coarse bucket, every
-PII-bearing type has a hand-written redacting `Debug`, and the domain `DeviceToken` newtype
-prints `<redacted>` and has no `Display` at all. The sdk emits through
-`shared_observability_infrastructure::tracing` only; `println!`, `eprintln!` and `dbg!` are denied
-by clippy.
-Logs reach the host through `LogSink::emit(record)`, with the level inside `LogRecord`, and, on
-request, through `{Project}Core::export_redacted_logs()`, which returns at most
-`LOG_RING_CAPACITY` of the most recent redacted records from the one ring Rust owns. Redaction
-happens before either path; a release build contains no `debug` or `trace` call at all.
+Sensitive-field redaction is MANDATORY across ALL modes (both custom product mode and portable
+catalog capability block mode via `rust-observability`): a log record is structured, carrying a
+level plus bounded allow-listed fields, never a formatted sentence built from raw device text or
+credentials. Every value that may carry personal data travels as `Redacted<T>` (whose `Debug`
+and `Display` print `<redacted>`) or as a coarse bucket, every PII-bearing type has a
+hand-written redacting `Debug`, and the domain `DeviceToken` newtype prints `<redacted>` and has
+no `Display` at all. `println!`, `eprintln!` and `dbg!` are denied by clippy in every mode.
+
+In product mode (when `shared-observability-infrastructure` directly wraps `tracing`): the sdk
+emits through `shared_observability_infrastructure::tracing` only; logs reach the host through
+`LogSink::emit(record)`, with the level inside `LogRecord`, and, on request, through
+`{Project}Core::export_redacted_logs()`, which returns at most `LOG_RING_CAPACITY` of the most
+recent redacted records from the one ring Rust owns. Redaction happens before either path; a
+release build contains no `debug` or `trace` call at all.
+
+In portable catalog capability block mode (`rust-observability` / `hachi-observability`):
+`shared-observability-infrastructure` never exposes `::tracing`; callers emit strictly through
+`shared_observability_domain::TelemetryPort` (`TelemetryEvent`, `SpanContext`,
+`TelemetryAttribute`), whose mandatory sensitive-key redaction (`<redacted>`) and
+control-character sanitization execute in the pure domain layer before any `TracingTelemetry`
+or bounded `RecordingTelemetry` sink, alongside `Redacted<T>` and manual redacting `Debug`
+implementations.
 """
 
 # ============================================================
@@ -34,22 +45,36 @@ happens before either path; a release build contains no `debug` or `trace` call 
 
 [log_paths]
 sink = """
-`LogSink::emit(record: LogRecord)` is the live path. `LogRecord { level, fields }` carries the
-level inside the record (`_cross_target` `uniffi-contract.toml [callback_interfaces.LogSink]`);
-the sdk never passes a level beside it and never passes a preformatted message.
+Product mode: `LogSink::emit(record: LogRecord)` is the live path. `LogRecord { level, fields }`
+carries the level inside the record (`_cross_target` `uniffi-contract.toml
+[callback_interfaces.LogSink]`); the sdk never passes a level beside it and never passes a
+preformatted message.
+Portable catalog capability block mode (`rust-observability`): live structured telemetry emits
+through `shared_observability_domain::TelemetryPort` backed by `TracingTelemetry` (with
+`SubscriberOptions` initialized via `init_global_tracing` at the composition root) or
+`NoopTelemetry`, and every sensitive attribute is already redacted by `TelemetryAttribute` /
+`TelemetryEvent` before crossing into `shared-observability-infrastructure`.
 """
 export = """
-`{Project}Core::export_redacted_logs() -> Vec<LogRecord>` is the request path: at most
-`LOG_RING_CAPACITY` of the most recent redacted records, read through
+Product mode: `{Project}Core::export_redacted_logs() -> Vec<LogRecord>` is the request path: at
+most `LOG_RING_CAPACITY` of the most recent redacted records, read through
 `shared_observability_infrastructure::recent_records(max)`. It is an abandon-safe query
 (`ffi-async-runtime.toml [dispatch_classes]`).
+Portable catalog capability block mode (`rust-observability`): bounded in-memory capture for
+diagnostics or tests uses `RecordingTelemetry` (strictly capped by `TelemetryLimits` event
+count and aggregate retained bytes) or scoped `with_captured_tracing`, both receiving
+already-redacted `TelemetryEvent` records; if a host also exposes an export query, it adapts
+on top of the already-redacted domain events without adding an unredacted second buffer.
 """
 ring_ownership = """
-Rust owns exactly one exportable, already-redacted ring. `shared-observability-infrastructure`
-holds it beside
-the `LogSink` forwarding, and the root sizes it by the capacity it passes to
-`init_with_sink(level, sink, ring_capacity)`; the capacity constant is `LOG_RING_CAPACITY` in
-`crates/shared/common/application/src/constants/`. No second ring, buffer or file exists.
+Product mode: Rust owns exactly one exportable, already-redacted ring.
+`shared-observability-infrastructure` holds it beside the `LogSink` forwarding, and the root
+sizes it by the capacity it passes to `init_with_sink(level, sink, ring_capacity)`; the capacity
+constant is `LOG_RING_CAPACITY` in `crates/shared/common/application/src/constants/`. No second
+ring, buffer or file exists.
+Portable catalog capability block mode (`rust-observability`): no product ring buffer or
+`init_with_sink` is required unless composed on top; `RecordingTelemetry` enforces bounded
+in-memory FIFO eviction via `TelemetryLimits`, and neither mode writes log files to disk.
 """
 host_ownership = """
 The host owns logcat and its own "Report a problem" bundle and merges the export into it. The
@@ -98,11 +123,16 @@ A text length is not an allow-listed field and never ships. It is measured only 
 the redacted value or nothing, never a length beside it.
 """
 levels = """
-`error`, `warn` and `info` are the shipping levels. the root `sdk/Cargo.toml
-[workspace.dependencies]` enables tracing's
-`release_max_level_info` and the observability owner inherits that entry, so `debug!` and `trace!`
-are compiled out of a release build: no
-call-site `cfg(debug_assertions)` guard and no runtime level check is needed.
+`error`, `warn` and `info` are the shipping levels across ALL modes.
+In product mode (when directly wrapping `tracing`), the root `sdk/Cargo.toml
+[workspace.dependencies]` enables tracing's `release_max_level_info` and the observability owner
+inherits that entry, so `debug!` and `trace!` are compiled out of a release build: no call-site
+`cfg(debug_assertions)` guard and no runtime level check is needed.
+In portable catalog capability block mode (`rust-observability`), `hachi-observability` is
+pinned with `default-features = false` (no direct `tracing` dependency outside the block), and
+shipping verbosity is bounded via `SubscriberOptions::with_default_level(TelemetryLevel::Info)`
+and `TelemetryPort::is_enabled(level)` while domain `TelemetryAttribute` redaction remains
+unconditionally enforced at every severity level.
 """
 messages = """
 A log message is a `LOG_{ACTION}_{CONTEXT}` constant (`no-inline-literals.toml`), never a
@@ -239,9 +269,14 @@ must_match = [
 "grep -rn 'device_token' sdk/crates/shared/common/presentation/src/records/core_config_record.rs",
 ]
 counts = """
-Exactly one `init_with_sink` call, in `src/bootstrap/observability.rs`; one ring, read by the one
-export; zero `println!`/`eprintln!`/`dbg!` outside test code; zero `DeviceToken` mention outside
-`SqliteDeviceTokenRepository`, `CoreConfigRecord`'s conversion and the newtype's own module.
+Product mode: exactly one `init_with_sink` call, in `src/bootstrap/observability.rs`; one ring,
+read by the one export. Portable catalog mode (`rust-observability`): exactly one
+`init_global_tracing` bootstrap in the composition root, zero `hachi-observability` / `tracing`
+/ `tracing-subscriber` edges outside `shared-observability-infrastructure`, and mandatory
+sensitive-field redaction enforced via `shared-observability-domain::TelemetryAttribute`.
+All modes: zero `println!`/`eprintln!`/`dbg!` outside test code; zero `DeviceToken` mention
+outside `SqliteDeviceTokenRepository`, `CoreConfigRecord`'s conversion and the newtype's own
+module.
 """
 test_code = """
 The `[test_code]` exemption of `formatting.toml` applies to `sdk/tests/` and `#[cfg(test)]`
@@ -328,9 +363,15 @@ must_read = [
 
 [local_notes]
 where = """
-`shared-observability-infrastructure` owns the `LogEmitter` facade and the ring; the workspace
-tracing dependency sets `release_max_level_info`; `shared-common-presentation` owns `LogRecord`;
-`src/bootstrap/observability.rs` calls
-`init_with_sink`; `src/core.rs` exports `export_redacted_logs()`; `shared-gateway-domain` owns
-`DeviceToken`'s manual `Debug`.
+Product mode: `shared-observability-infrastructure` owns the `LogEmitter` facade and the ring;
+the workspace tracing dependency sets `release_max_level_info`; `shared-common-presentation`
+owns `LogRecord`; `src/bootstrap/observability.rs` calls `init_with_sink`; `src/core.rs` exports
+`export_redacted_logs()`.
+Portable catalog capability block mode (`rust-observability`): `shared-observability-domain`
+owns `TelemetryPort` and mandatory sensitive-key redaction in `TelemetryAttribute` /
+`TelemetryEvent`, and `shared-observability-infrastructure` is the sole owner of
+`hachi-observability` (`TracingTelemetry`, `RecordingTelemetry`, `NoopTelemetry`,
+`init_global_tracing`).
+All modes: `shared-gateway-domain` owns `DeviceToken`'s manual `Debug` and sensitive-field
+redaction is mandatory before any sink or ring.
 """
