@@ -1,5 +1,8 @@
 //! Every shipped target must accept a representative legal edge and reject
 //! its nearest illegal counterpart at the actual importing file.
+#[path = "support/layouts.rs"]
+mod layouts;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use boundaries_infrastructure::{
@@ -245,4 +248,18 @@ fn every_registered_target_enforces_ownership() {
     }
     let rows = rules.roots.values().cloned().collect::<BTreeSet<_>>();
     assert_eq!(covered, rows);
+    assert_eq!(covered, rules.edges.keys().cloned().collect());
+    let layout = LAYOUT
+        .parse::<shared_serialization_infrastructure::toml::Table>()
+        .unwrap();
+    let bound = layout["metadata"]["binds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        covered, bound,
+        "monorepo-layout must bind every checked target"
+    );
 }
