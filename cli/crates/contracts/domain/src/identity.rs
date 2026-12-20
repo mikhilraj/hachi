@@ -2,6 +2,11 @@
 use shared_kernel_domain::error::{HachiError, Result};
 use std::path::{Component, Path, PathBuf};
 
+/// Neutral git-ignored local directory synced with verified contract artifacts.
+pub const NEUTRAL_CACHE_DIR: &str = ".contracts-cache";
+/// Neutral Hachi-free root lockfile for exported consumer CI.
+pub use shared_architecture_domain::paths::CONTRACTS_LOCK as NEUTRAL_LOCK_FILE;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SemVer {
     pub major: u64,
