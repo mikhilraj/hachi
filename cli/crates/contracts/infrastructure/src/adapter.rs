@@ -36,7 +36,7 @@ pub fn fetch_or_sync_with_options(
     allow_downgrade: bool,
 ) -> Result<SyncReport> {
     app::fetch_or_sync(
-        &Local::open(repo_dir),
+        &Local::open(repo_dir)?,
         offline,
         strict_pin,
         sync_neutral,
@@ -56,7 +56,7 @@ pub fn verify_contracts(
     allow_downgrade_flag: bool,
 ) -> Result<VerifyReport> {
     app::verify(
-        &Local::open(repo_dir),
+        &Local::open(repo_dir)?,
         offline,
         strict_pin,
         previous_version,
@@ -77,7 +77,7 @@ pub fn check_compat(baseline_path: &Path, current_path: &Path) -> Result<CompatR
 /// Verify committed generated bindings and contract projections in a consumer repo against the
 /// pinned verified contract & upstream artifact manifests (zero sibling checkout required).
 pub fn check_drift(repo_dir: &Path, offline: bool, strict_pin: bool) -> Result<DriftReport> {
-    app::check_drift(&Local::open(repo_dir), offline, strict_pin).map(Into::into)
+    app::check_drift(&Local::open(repo_dir)?, offline, strict_pin).map(Into::into)
 }
 
 /// Verify that a consumer conformance receipt covers 100% of applicable shared fixtures for the
@@ -101,7 +101,7 @@ pub fn check_fixtures_with_options(
     caller_suites: &[String],
 ) -> Result<FixturesReport> {
     app::check_fixtures(
-        &Local::open(repo_dir),
+        &Local::open(repo_dir)?,
         receipt_path,
         offline,
         strict_pin,

@@ -195,6 +195,20 @@ impl Dir {
         }
     }
 
+    /// For optional metadata where absence selects a default, only a missing
+    /// entry may return false. A directory or special file is a configuration error.
+    pub fn require_file_if_present(&self, name: &str) -> Result<bool> {
+        match self.kind(name)? {
+            None => Ok(false),
+            Some(EntryKind::File) => Ok(true),
+            Some(EntryKind::Symlink) => Err(symlink_refused(&self.path.join(name))),
+            Some(EntryKind::Dir | EntryKind::Other) => Err(HachiError::InvalidManifest(format!(
+                "not a regular file: {}",
+                self.path.join(name).display()
+            ))),
+        }
+    }
+
     /// Hand the name of every entry (without `.` and `..`) to `visit` as soon as it is read, in no
     /// particular order. An error from `visit` ends the listing at once and is returned, so a
     /// caller that charges every name against a limit never holds more than that limit.

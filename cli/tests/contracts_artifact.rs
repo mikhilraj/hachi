@@ -177,6 +177,71 @@ fn workspace_mode_default_when_no_pin_exists() {
 }
 
 #[test]
+fn contract_commands_read_only_the_selected_configuration_root() {
+    let repo = temp_dir("config-root");
+    let legacy = repo.join(".code-generation-config");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(
+        legacy.join("contracts.toml"),
+        "schema_version=1\nmode='artifact'\n",
+    )
+    .unwrap();
+    let summary = summarize_repo_contracts(&repo).unwrap();
+    assert_eq!(summary.mode, ContractMode::Artifact);
+    assert!(summary.pin_file.is_some());
+    fs::create_dir(repo.join(".hachi")).unwrap();
+    let summary = summarize_repo_contracts(&repo).unwrap();
+    assert_eq!(summary.mode, ContractMode::Workspace);
+    assert_eq!(summary.pin_file, None);
+    let report = verify_contracts(&repo, true, true, None, false).unwrap();
+    assert!(report.ok);
+    assert_eq!(report.mode, ContractMode::Workspace);
+    fs::write(legacy.join("contracts.toml"), "invalid TOML").unwrap();
+    fs::write(repo.join(".hachi/contracts.toml"), "schema_version=1\n").unwrap();
+    assert!(verify_contracts(&repo, true, true, None, false).unwrap().ok);
+    fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
+fn invalid_contract_entries_cannot_select_workspace_mode() {
+    let repo = temp_dir("contract-entry-type");
+    fs::create_dir(repo.join(".hachi")).unwrap();
+    for relative in [".hachi/contracts.toml", "contracts.lock.json"] {
+        let path = repo.join(relative);
+        fs::create_dir(&path).unwrap();
+        assert!(summarize_repo_contracts(&repo).is_err(), "{relative}");
+        assert!(
+            verify_contracts(&repo, true, true, None, false).is_err(),
+            "{relative}"
+        );
+        fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &path).unwrap();
+            assert!(summarize_repo_contracts(&repo).is_err(), "{relative}");
+            assert!(
+                verify_contracts(&repo, true, true, None, false).is_err(),
+                "{relative}"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    fs::remove_dir_all(repo).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn contract_commands_propagate_parent_configuration_errors() {
+    let repo = temp_dir("contract-config-link");
+    let child = repo.join("crates");
+    fs::create_dir(&child).unwrap();
+    std::os::unix::fs::symlink("missing", repo.join(".hachi")).unwrap();
+    assert!(summarize_repo_contracts(&child).is_err());
+    assert!(verify_contracts(&child, true, true, None, false).is_err());
+    fs::remove_dir_all(repo).unwrap();
+}
+
+#[test]
 fn contract_summary_and_verification_reject_workspace_pins_beside_a_lock() {
     let repo = temp_dir("workspace-conflict");
     fs::create_dir_all(repo.join(".git")).unwrap();
@@ -1281,7 +1346,7 @@ manifest_sha256 = "{digest}"
         assert!(run(&source).contains("refusing symlink"));
         fs::remove_file(source.join("link")).unwrap();
     }
-    // Force lock publication to fail after staging and installing the new cache.
+    // Reject an invalid destination during preflight, before staging.
     fs::create_dir(repo.join("contracts.lock.json")).unwrap();
     assert!(run(&source).contains("contracts.lock.json"));
     fs::remove_dir_all(work).unwrap();

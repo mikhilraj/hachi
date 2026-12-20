@@ -131,12 +131,11 @@ pub fn run_with_index(
     let mut paths = worktree.paths().clone();
     let mut sources = BTreeMap::new();
     let mut missing = BTreeSet::new();
-    let cfg = if dir.kind(".hachi")?.is_some() {
-        ".hachi/"
-    } else {
-        ".code-generation-config/"
+    let config = shared_stack_infrastructure::pin::open_config_dir(&dir)?;
+    let (cfg, descriptor) = match config {
+        Some((".code-generation-config", _)) => (".code-generation-config/", LEGACY),
+        _ => (".hachi/", CONTRACTS),
     };
-    let descriptor = if cfg == ".hachi/" { CONTRACTS } else { LEGACY };
     let selected = |path: &str| {
         (!is_configuration(path) || path.starts_with(cfg))
             && inspect::selected(path, rules.module_policy == ModulePolicy::DddV1)
@@ -175,7 +174,7 @@ pub fn run_with_index(
         }
     }
     use shared_architecture_domain::paths::CONTRACTS_LOCK as LOCK;
-    if !paths.contains(LOCK) && worktree.present(LOCK)? {
+    if dir.require_file_if_present(LOCK)? {
         paths.insert(LOCK.to_owned());
     }
     let links = LocalLinks {

@@ -14,16 +14,21 @@ pub(super) struct Watch {
 }
 
 impl Watch {
+    fn neutral_lock(resolved: &ResolvedStack) -> Result<bool> {
+        Dir::open(&resolved.repo_root)?.require_file_if_present(CONTRACTS_LOCK)
+    }
+
     pub(super) fn new(resolved: &ResolvedStack) -> Result<Self> {
         let mut watch = Self {
             stack: resolved.stack_dir().identity()?,
             app: resolved.app_dir().map(|d| d.identity()).transpose()?,
             directories: BTreeSet::new(),
             changes: ChangeWatch::default(),
-            has_neutral_lock: resolved.repo_root.join("contracts.lock.json").is_file(),
+            has_neutral_lock: Self::neutral_lock(resolved)?,
         };
         watch.track_dir(resolved.stack_dir())?;
         if let Some(app) = resolved.app_dir() {
+            app.require_file_if_present(CONTRACTS_PIN)?;
             watch.track_dir(app)?;
         }
         Ok(watch)
@@ -35,7 +40,7 @@ impl Watch {
         {
             return Ok(false);
         }
-        if self.has_neutral_lock != resolved.repo_root.join("contracts.lock.json").is_file() {
+        if self.has_neutral_lock != Self::neutral_lock(resolved)? {
             return Ok(false);
         }
         self.changes.current()

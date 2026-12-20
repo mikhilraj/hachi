@@ -135,7 +135,7 @@ impl Inventory {
         let lock = shared_architecture_domain::paths::CONTRACTS_LOCK;
         for (dir, name, path) in names.chain(std::iter::once((&repo, lock, lock.to_owned()))) {
             match dir.kind(name)? {
-                Some(EntryKind::Symlink) => {
+                Some(EntryKind::Symlink) if name != lock => {
                     self.repo_links.insert(path);
                 }
                 Some(EntryKind::File) => {

@@ -36,6 +36,21 @@ pub fn resolve_config_dir(repo_root: &Path) -> PathBuf {
     repo_root.join(config_dir_name(repo_root))
 }
 
+/// Select the configuration root once. An invalid preferred entry must not
+/// select defaults or activate a stale descriptor in the other directory.
+pub fn open_config_dir(repo: &Dir) -> Result<Option<(&'static str, Dir)>> {
+    let name = config_dir_name(repo.path());
+    if let Some(dir) = repo.open_dir(name)? {
+        return Ok(Some((name, dir)));
+    }
+    if repo.kind(name)?.is_some() {
+        return Err(HachiError::InvalidManifest(format!(
+            "not a directory: {name}"
+        )));
+    }
+    Ok(None)
+}
+
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Parsed `hachi.toml`.
@@ -209,6 +224,10 @@ pub fn discover_repo_root(start: &Path) -> Result<PathBuf> {
             if meta.is_dir() {
                 return Ok(cur);
             }
+            return Err(HachiError::InvalidManifest(format!(
+                "not a directory: {}",
+                cfg_candidate.display()
+            )));
         }
         if fs::symlink_metadata(cur.join(".git")).is_ok() {
             return Ok(cur);
@@ -646,6 +665,24 @@ mod tests {
         let dir = env::temp_dir().join(temp_name(label));
         fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    #[test]
+    fn a_non_directory_cannot_hide_the_selected_configuration() {
+        let dir = scratch("config-entry");
+        let child = dir.join("nested");
+        fs::create_dir(&child).unwrap();
+        let repo = Dir::open(&dir).unwrap();
+        assert!(open_config_dir(&repo).unwrap().is_none());
+        fs::create_dir(dir.join(LEGACY_CONFIG_DIR_NAME)).unwrap();
+        assert_eq!(
+            open_config_dir(&repo).unwrap().unwrap().0,
+            LEGACY_CONFIG_DIR_NAME
+        );
+        fs::write(dir.join(CONFIG_DIR_NAME), "invalid").unwrap();
+        assert!(open_config_dir(&repo).is_err());
+        assert!(discover_repo_root(&child).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,10 @@
 use super::*;
 use contracts::{FEATURES, FeatureScope, PRODUCT};
 use regex::Regex;
+use shared_architecture_domain::{
+    contracts::ContractMode,
+    paths::{CONTRACTS_LOCK, CONTRACTS_PIN},
+};
 use shared_serialization_infrastructure::toml_edit;
 use shared_text_infrastructure::regex;
 use std::ops::Range;
@@ -1886,6 +1890,27 @@ impl Compiler {
             .map(|(_, _, folder, code)| (folder, code)))
     }
 
+    /// Planning a repository and publishing its build instructions must
+    /// agree on the contract owner, including lock-only consumer checkouts.
+    fn contract_mode(&mut self) -> Result<(ContractMode, bool)> {
+        let pin = match &self.ctx.app {
+            Some(app) if app.dir.require_file_if_present(CONTRACTS_PIN)? => {
+                let text = app.read(CONTRACTS_PIN)?;
+                self.charge_read(&text)?;
+                Some(parse(&text, CONTRACTS_PIN)?)
+            }
+            _ => None,
+        };
+        let locked = self.repo.dir.require_file_if_present(CONTRACTS_LOCK)?;
+        let mode = pin
+            .as_ref()
+            .map(|pin| ContractMode::declared(pin.get("mode").map(Toml::as_str)))
+            .transpose()
+            .and_then(|mode| ContractMode::resolve(mode, locked))
+            .map_err(|message| HachiError::InvalidManifest(format!("contracts.toml: {message}")))?;
+        Ok((mode, locked))
+    }
+
     pub(super) fn scaffold(mut self, args: &Args) -> Result<Value> {
         if args.kind.as_deref().unwrap_or_default() == "oss" {
             return self.oss(args.license.as_deref().unwrap_or_default());
@@ -2063,18 +2088,7 @@ impl Compiler {
             };
             if t == ARBITER {
                 // Artifact consumers own the pin, never the producer workspace.
-                use shared_architecture_domain::{contracts::ContractMode, paths::CONTRACTS_LOCK};
-                let pin = self.optional_metadata("contracts.toml")?;
-                let locked = self.repo.dir.is_file(CONTRACTS_LOCK)?;
-                let mode = pin
-                    .as_ref()
-                    .map(|pin| ContractMode::declared(pin.get("mode").map(Toml::as_str)))
-                    .transpose()
-                    .and_then(|mode| ContractMode::resolve(mode, locked))
-                    .map_err(|message| {
-                        HachiError::InvalidManifest(format!("contracts.toml: {message}"))
-                    })?;
-                if mode == ContractMode::Artifact {
+                if self.contract_mode()?.0 == ContractMode::Artifact {
                     continue;
                 }
                 let folder = "_cross_target/folder-structures/contracts/api_domain.toml";

@@ -2,6 +2,7 @@
 //! resolves against the index, never by opening a path supplied by a rule.
 use super::*;
 use catalog_domain::search::{in_markdown_code, is_markdown_separator_row};
+use shared_architecture_domain::paths::{CONTRACTS_LOCK, CONTRACTS_PIN};
 use shared_digest_infrastructure::{Digest, DigestWriter, Sha256, finalize_hex, sha256_hex};
 use shared_graph_infrastructure::{self as directed, DiGraph, EdgeRef, NodeIndex};
 use shared_platform_infrastructure::proc::check_cancelled;
@@ -565,8 +566,8 @@ impl ArchGraph {
             }
         }
         let repo = QueryRoot::open(&ctx.resolved.repo_root)?;
-        if let Some(text) = watch.read(&repo, "contracts.lock.json")? {
-            fingerprints.insert("contracts.lock.json".into(), Sha256::digest(text).into());
+        if let Some(text) = watch.read(&repo, CONTRACTS_LOCK)? {
+            fingerprints.insert(CONTRACTS_LOCK.into(), Sha256::digest(text).into());
         }
         // Domain and layout inputs participate in the same stale-token check
         // as the contracts they qualify, including creation of a missing file.
@@ -577,7 +578,7 @@ impl ArchGraph {
             "product/features/feature-scope.toml",
             "config/project.toml",
             "config/developer.toml",
-            "contracts.toml",
+            CONTRACTS_PIN,
         ] {
             if let Some(root) = ctx.app.as_ref()
                 && let Some(text) = watch.read(root, path)?

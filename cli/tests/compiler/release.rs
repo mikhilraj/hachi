@@ -91,12 +91,15 @@ fn export_preview_matches_publication_and_isolates_history() {
     for path in [
         ".hachi/config/project.toml",
         ".code-generation-config/product/product.toml",
+        ".contracts-cache/contract/payload.bin",
+        ".contracts-sync.tmp/previous/contract/payload.bin",
         "sub/target/debug/bin",
         "target/file",
     ] {
         write_file(&repo.join(path), "hachi");
     }
     review_revision(&repo, None);
+    write_file(&repo.join("contracts.lock.json"), "{}\n");
     write_file(
         &repo.join("run.py"),
         "URL = 'demo://'\t# hachi:identity-literal",
@@ -109,7 +112,13 @@ fn export_preview_matches_publication_and_isolates_history() {
     assert!(!out.parent().unwrap().exists());
     assert_eq!(
         preview["files_to_export"],
-        json!([".gitignore", "image.bin", "run.py", "src/lib.rs"])
+        json!([
+            ".gitignore",
+            "contracts.lock.json",
+            "image.bin",
+            "run.py",
+            "src/lib.rs"
+        ])
     );
     assert_eq!(preview["markers_stripped"].as_array().unwrap().len(), 2);
     assert!(
@@ -123,6 +132,9 @@ fn export_preview_matches_publication_and_isolates_history() {
     let actual = tool_payload(&s.call("hachi_export_clean", args.clone()));
     preview["dry_run"] = json!(false);
     assert_eq!(preview, actual);
+    assert!(!out.join(".contracts-cache").exists());
+    assert!(!out.join(".contracts-sync.tmp").exists());
+    assert_eq!(fs::read(out.join("contracts.lock.json")).unwrap(), b"{}\n");
     assert_eq!(
         fs::read_to_string(out.join("src/lib.rs")).unwrap(),
         "const URI: &str = \"demo://\";\r\n"
@@ -530,6 +542,67 @@ fn commit_history_checks_range_count_and_author() {
         )["result"]["isError"],
         true
     );
+    s.finish();
+}
+
+#[test]
+fn oss_release_selects_the_same_contract_owner_as_the_repository_scaffold() {
+    let tmp = TempDir::new("oss-contract-mode");
+    let repo = tmp.path();
+    copy_dir_recursive(
+        &real_stack_root().join("examples/library"),
+        &repo.join(".hachi"),
+    );
+    let mut s = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", real_stack_root());
+    });
+    let pin = repo.join(".hachi/contracts.toml");
+    let lock = repo.join("contracts.lock.json");
+    let args = json!({"repo_dir":repo,"kind":"oss"});
+    for entry in [&pin, &lock] {
+        fs::create_dir(entry).unwrap();
+        let response = s.call("hachi_scaffold", args.clone());
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(
+            tool_text(&response).contains("not a regular file"),
+            "{response}"
+        );
+        fs::remove_dir(entry).unwrap();
+    }
+    for (declaration, locked, error) in [
+        ("mode='unknown'", false, "unknown contracts mode"),
+        ("mode=42", false, "unknown contracts mode"),
+        ("mode='artifact'", false, "contracts.lock.json"),
+        ("mode='workspace'", true, "workspace mode conflicts"),
+        ("", true, "workspace mode conflicts"),
+    ] {
+        write_file(&pin, &format!("schema_version=1\n{declaration}\n"));
+        if locked {
+            write_file(&lock, "{}");
+        }
+        let response = s.call("hachi_scaffold", args.clone());
+        assert_eq!(response["result"]["isError"], true, "{declaration}");
+        assert!(tool_text(&response).contains(error), "{response}");
+        assert!(!repo.join(".github").exists());
+    }
+    write_file(&repo.join("contracts/Cargo.toml"), "[workspace]\n");
+    write_file(&pin, "schema_version=1\nmode='artifact'\n");
+    for with_pin in [true, false] {
+        if !with_pin {
+            fs::remove_file(&pin).unwrap();
+        }
+        let plan = tool_payload(&s.call("hachi_scaffold", args.clone()));
+        let ci = plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["path"] == ".github/workflows/ci.yml")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(ci.contains(".github/contract-verifier/Cargo.toml"), "{ci}");
+        assert!(!ci.contains("working-directory: contracts"), "{ci}");
+    }
     s.finish();
 }
 

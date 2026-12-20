@@ -1,10 +1,13 @@
 //! Selection, author constraints and transformations for a clean product tree.
+use shared_architecture_domain::paths::{CONTRACTS_CACHE, CONTRACTS_STAGE};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_stack_domain::pin;
 
-pub const EXCLUDED: [&str; 4] = [
+pub const EXCLUDED: [&str; 6] = [
     pin::CONFIG_DIR_NAME,
     pin::LEGACY_CONFIG_DIR_NAME,
+    CONTRACTS_CACHE,
+    CONTRACTS_STAGE,
     ".git",
     "target",
 ];

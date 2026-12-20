@@ -171,6 +171,20 @@ fn selected_config_only_and_untracked_contract_mode_are_authoritative() {
     assert_eq!(issue.status.code(), Some(1), "{issue:?}");
     assert!(String::from_utf8_lossy(&issue.stdout).contains("unknown contracts mode"));
     fs::remove_file(app.join(".hachi/contracts.toml")).unwrap();
+    for name in [".hachi/contracts.toml", "contracts.lock.json"] {
+        let entry = app.join(name);
+        fs::create_dir(&entry).unwrap();
+        let refused = run();
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(name),
+            "{refused:?}"
+        );
+        fs::remove_dir(&entry).unwrap();
+    }
+    write_file(&app.join("contracts.lock.json"), "{}");
+    assert!(run().status.success());
+    fs::remove_file(app.join("contracts.lock.json")).unwrap();
     fs::remove_file(app.join("sdk/src/mod.rs")).unwrap();
     symlink(
         "../../.hachi/config/project.toml",

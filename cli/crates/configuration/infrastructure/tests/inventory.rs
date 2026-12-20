@@ -35,6 +35,25 @@ impl Drop for Tree {
 }
 
 #[test]
+fn contract_selectors_must_be_regular_files_even_when_optional() {
+    let tree = Tree::new();
+    let open = || Inventory::open(&tree.0.join("stack"), &tree.0.join("app"));
+    assert!(open().is_ok());
+    for name in ["app/contracts.toml", "contracts.lock.json"] {
+        let file = tree.0.join(name);
+        fs::create_dir(&file).unwrap();
+        assert!(open().is_err(), "{name}");
+        fs::remove_dir(&file).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &file).unwrap();
+            assert!(open().is_err(), "{name}");
+            fs::remove_file(&file).unwrap();
+        }
+    }
+}
+
+#[test]
 fn exact_templates_share_syntax_only_for_the_current_layer_and_snapshot() {
     let tree = Tree::new();
     for file in ["a", "b"] {

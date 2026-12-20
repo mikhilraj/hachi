@@ -1,5 +1,5 @@
 //! Stage both the neutral lock and cache, then publish together with rollback.
-use contracts_domain::{NEUTRAL_CACHE_DIR, NEUTRAL_LOCK_FILE};
+use contracts_domain::{CONTRACTS_STAGE, NEUTRAL_CACHE_DIR, NEUTRAL_LOCK_FILE};
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::publication::replace_file;
 use std::{
@@ -51,7 +51,7 @@ pub(crate) fn publish_sync(
 ) -> Result<()> {
     let root = root.canonicalize().map_err(|e| HachiError::io(root, e))?;
     let cache = root.join(NEUTRAL_CACHE_DIR);
-    let stage = root.join(".contracts-sync.tmp");
+    let stage = root.join(CONTRACTS_STAGE);
     let next = stage.join("next");
     let previous = stage.join("previous");
     let staged_lock = stage.join(NEUTRAL_LOCK_FILE);
@@ -109,4 +109,30 @@ pub(crate) fn publish_sync(
     }
     let _ = fs::remove_dir_all(&stage);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_platform_infrastructure::publication::temp_name;
+
+    #[test]
+    fn lock_replacement_failure_restores_the_previous_cache() {
+        // Exercise the publisher directly as if a directory appeared after preflight.
+        let root = std::env::temp_dir().join(temp_name("lock-rollback"));
+        let cache = root.join(NEUTRAL_CACHE_DIR);
+        let source = root.join("source");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(root.join(NEUTRAL_LOCK_FILE)).unwrap();
+        fs::write(cache.join("old"), b"previous").unwrap();
+        fs::write(source.join("new"), b"replacement").unwrap();
+        let error = publish_sync(&root, &[(&source, "contract".into())], Some("{}")).unwrap_err();
+        assert!(error.to_string().contains(NEUTRAL_LOCK_FILE), "{error}");
+        assert_eq!(fs::read(cache.join("old")).unwrap(), b"previous");
+        assert!(!cache.join("contract").exists());
+        assert!(root.join(NEUTRAL_LOCK_FILE).is_dir());
+        assert!(!root.join(CONTRACTS_STAGE).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

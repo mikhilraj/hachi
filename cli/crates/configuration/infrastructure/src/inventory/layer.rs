@@ -69,6 +69,9 @@ impl Layer {
         remaining: &mut u64,
     ) -> Result<Self> {
         let root = Dir::open(root)?;
+        if app {
+            root.require_file_if_present(shared_architecture_domain::paths::CONTRACTS_PIN)?;
+        }
         let mut layer = Self {
             root: root.path().to_owned(),
             ..Self::default()

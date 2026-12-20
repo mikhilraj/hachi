@@ -209,6 +209,12 @@ impl Compiler {
         let project = self.metadata(PROJECT)?;
         let developer = self.metadata(DEVELOPER)?;
         let product = self.metadata(PRODUCT).ok();
+        let (mode, has_neutral_contracts_lock) = self.contract_mode()?;
+        if mode == ContractMode::Artifact && !has_neutral_contracts_lock {
+            return Err(invalid(
+                "artifact releases require contracts.lock.json. Run hachi contracts sync --strict-pin --write-lock before generating release files",
+            ));
+        }
         let project = project.get("project").unwrap_or(&project);
         let developer = developer.get("developer").unwrap_or(&developer);
         let name = field(project, "name");
@@ -303,11 +309,11 @@ impl Compiler {
         } else {
             format!("```mermaid\nflowchart LR\n{mermaid_nodes}{mermaid_edges}```")
         };
-        let has_neutral_contracts_lock = self.repo.dir.is_file("contracts.lock.json")?;
-        let has_local_contracts = match self.repo.dir.walk(&["contracts"])? {
-            Some(dir) => dir.is_file("Cargo.toml")?,
-            None => !has_neutral_contracts_lock,
-        };
+        let has_local_contracts = mode == ContractMode::Workspace
+            && match self.repo.dir.walk(&["contracts"])? {
+                Some(dir) => dir.is_file("Cargo.toml")?,
+                None => true,
+            };
         let (local, ci) = checks(
             targets,
             name,

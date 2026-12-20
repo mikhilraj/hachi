@@ -271,6 +271,27 @@ fn snapshot_is_content_based_and_cache_detects_creation_edit_and_removal() {
 }
 
 #[test]
+fn an_invalid_contract_entry_cannot_reuse_a_workspace_snapshot() {
+    let repo = Repo::new();
+    let cache = GraphCache::default();
+    let original = cache.snapshot(&repo.0).unwrap();
+    for name in [
+        "contracts.lock.json",
+        ".code-generation-config/contracts.toml",
+    ] {
+        let file = repo.0.join(name);
+        fs::create_dir(&file).unwrap();
+        assert!(cache.snapshot(&repo.0).is_err(), "{name}");
+        assert!(GraphCache::default().snapshot(&repo.0).is_err(), "{name}");
+        fs::remove_dir(&file).unwrap();
+        assert_eq!(
+            cache.snapshot(&repo.0).unwrap().snapshot_id,
+            original.snapshot_id
+        );
+    }
+}
+
+#[test]
 fn contract_pins_bind_snapshots_and_expansion_respects_the_repository() {
     let first = Repo::new();
     let second = Repo::new();

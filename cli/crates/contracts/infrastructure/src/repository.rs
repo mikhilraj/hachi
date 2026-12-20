@@ -1,11 +1,13 @@
 //! Local repository, codec and generated-file adapters.
 use crate::{archive, publish, wire::*};
 use contracts_application::{BundleRef, CONTRACT_MANIFEST, Repository, UPSTREAM_MANIFEST};
-use contracts_domain::{self as domain, NEUTRAL_CACHE_DIR, NEUTRAL_LOCK_FILE, drift::Observation};
+use contracts_domain::{
+    self as domain, CONTRACTS_PIN, NEUTRAL_CACHE_DIR, NEUTRAL_LOCK_FILE, drift::Observation,
+};
 use shared_kernel_domain::error::{HachiError, Result};
-use shared_platform_infrastructure::dir::component_problem;
+use shared_platform_infrastructure::dir::{Dir, component_problem};
 use shared_serialization_infrastructure::{serde::de::DeserializeOwned, serde_json, toml};
-use shared_stack_infrastructure::pin::discover_repo_root;
+use shared_stack_infrastructure::pin::{discover_repo_root, open_config_dir};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -13,8 +15,27 @@ use std::{
 
 pub(crate) struct Local(PathBuf);
 impl Local {
-    pub(crate) fn open(repo_dir: &Path) -> Self {
-        Self(discover_repo_root(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf()))
+    pub(crate) fn open(repo_dir: &Path) -> Result<Self> {
+        discover_repo_root(repo_dir).map(Self)
+    }
+
+    fn inputs(&self) -> Result<ContractInputs> {
+        let root = Dir::open(&self.0)?;
+        let pin = if let Some((config, dir)) = open_config_dir(&root)?
+            && let Some(file) = optional_file(&dir, CONTRACTS_PIN)?
+        {
+            let name = format!("{config}/{CONTRACTS_PIN}");
+            let text = std::io::read_to_string(file).map_err(|e| HachiError::io(&name, e))?;
+            let pin = toml::from_str(&text)
+                .map_err(|e| HachiError::InvalidManifest(format!("{name}: {e}")))?;
+            Some((name, pin))
+        } else {
+            None
+        };
+        Ok(ContractInputs {
+            pin,
+            lock: optional_file(&root, NEUTRAL_LOCK_FILE)?,
+        })
     }
 }
 pub(crate) fn json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
@@ -22,42 +43,37 @@ pub(crate) fn json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T> {
     serde_json::from_str(&text).map_err(|e| HachiError::InvalidManifest(format!("{label}: {e}")))
 }
 
-fn find_pin_path(repo_root: &Path) -> Option<PathBuf> {
-    for cfg in [".hachi", ".code-generation-config"] {
-        let candidate = repo_root.join(cfg).join("contracts.toml");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+struct ContractInputs {
+    pin: Option<(String, ContractsPinManifest)>,
+    lock: Option<fs::File>,
 }
 
-fn find_lock_path(repo_root: &Path) -> Option<PathBuf> {
-    let candidate = repo_root.join(NEUTRAL_LOCK_FILE);
-    candidate.is_file().then_some(candidate)
+fn optional_file(dir: &Dir, name: &str) -> Result<Option<fs::File>> {
+    if !dir.require_file_if_present(name)? {
+        return Ok(None);
+    }
+    let (file, _) = dir
+        .open_file(name)?
+        .ok_or_else(|| HachiError::NotFound(dir.path().join(name).display().to_string()))?;
+    Ok(Some(file))
+}
+
+fn load_lock_file(file: fs::File) -> Result<NeutralContractsLock> {
+    let text = std::io::read_to_string(file).map_err(|e| HachiError::io(NEUTRAL_LOCK_FILE, e))?;
+    serde_json::from_str(&text)
+        .map_err(|e| HachiError::InvalidManifest(format!("{NEUTRAL_LOCK_FILE}: {e}")))
 }
 
 /// Inspect a repository's contract mode and pin summary without network I/O.
 pub fn summarize_repo_contracts(repo_dir: &Path) -> Result<ContractSummary> {
-    let root = Local::open(repo_dir).0;
-    let pin_path = find_pin_path(&root);
-    let lock_path = find_lock_path(&root);
-    let pin_rel = pin_path
-        .as_ref()
-        .and_then(|p| p.strip_prefix(&root).ok())
-        .map(|p| p.display().to_string());
-    let lock_rel = lock_path
-        .as_ref()
-        .and_then(|p| p.strip_prefix(&root).ok())
-        .map(|p| p.display().to_string());
-
-    if let Some(pin_p) = pin_path {
-        let pin = load_pin_file(&pin_p)?;
-        let mode = domain::ContractMode::resolve(Some(pin.mode.into()), lock_path.is_some())
+    let ContractInputs { pin, lock } = Local::open(repo_dir)?.inputs()?;
+    let lock_rel = lock.as_ref().map(|_| NEUTRAL_LOCK_FILE.to_owned());
+    if let Some((name, pin)) = pin {
+        let mode = domain::ContractMode::resolve(Some(pin.mode.into()), lock.is_some())
             .map_err(|message| HachiError::InvalidManifest(message.into()))?;
         return Ok(ContractSummary {
             mode: mode.into(),
-            pin_file: pin_rel,
+            pin_file: Some(name),
             lock_file: lock_rel,
             contract_id: pin.contract.as_ref().map(|c| c.id.clone()),
             version: pin.contract.as_ref().map(|c| c.version.clone()),
@@ -65,8 +81,8 @@ pub fn summarize_repo_contracts(repo_dir: &Path) -> Result<ContractSummary> {
             upstream_count: pin.upstream_artifacts.len(),
         });
     }
-    if let Some(lock_p) = lock_path {
-        let lock = load_lock_file(&lock_p)?;
+    if let Some(file) = lock {
+        let lock = load_lock_file(file)?;
         return Ok(ContractSummary {
             mode: ContractMode::Artifact,
             pin_file: None,
@@ -88,19 +104,6 @@ pub fn summarize_repo_contracts(repo_dir: &Path) -> Result<ContractSummary> {
     })
 }
 
-fn load_pin_file(path: &Path) -> Result<ContractsPinManifest> {
-    let text = fs::read_to_string(path).map_err(|source| HachiError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    toml::from_str(&text)
-        .map_err(|e| HachiError::InvalidManifest(format!("{}: {e}", path.display())))
-}
-
-fn load_lock_file(path: &Path) -> Result<NeutralContractsLock> {
-    json(path, &path.display().to_string())
-}
-
 impl Repository for Local {
     fn root(&self) -> &Path {
         &self.0
@@ -114,13 +117,9 @@ impl Repository for Local {
         Option<domain::ContractsPinManifest>,
         Option<domain::NeutralContractsLock>,
     )> {
-        let pin = find_pin_path(&self.0)
-            .map(|p| load_pin_file(&p))
-            .transpose()?;
-        let lock = find_lock_path(&self.0)
-            .map(|p| load_lock_file(&p))
-            .transpose()?;
-        Ok((pin.map(Into::into), lock.map(Into::into)))
+        let ContractInputs { pin, lock } = self.inputs()?;
+        let lock = lock.map(load_lock_file).transpose()?;
+        Ok((pin.map(|(_, pin)| pin.into()), lock.map(Into::into)))
     }
     fn extract(&self, bundle: BundleRef<'_>, offline: bool, strict_pin: bool) -> Result<PathBuf> {
         archive::ensure_bundle_extracted(bundle, offline, strict_pin)

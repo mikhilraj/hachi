@@ -98,7 +98,7 @@ struct Repository<'a> {
 impl<'a> Repository<'a> {
     fn open(root: &'a Path) -> Result<Self> {
         let repo = Dir::open(root)?;
-        let config = repo.open_dir(pin::config_dir_name(root))?;
+        let config = pin::open_config_dir(&repo)?.map(|(_, dir)| dir);
         Ok(Self { root, config })
     }
 }
