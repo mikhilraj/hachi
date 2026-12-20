@@ -21,7 +21,7 @@ class ProductLayerTests(unittest.TestCase):
     def test_registered_owners_are_complete_and_disjoint(self):
         registry = tomllib.loads((ROOT / config.REGISTRY_FILE).read_text())["targets"]
         groups = (config.LAYERED_TARGETS, config.API_TARGETS, config.CLIENT_TARGETS,
-                  config.FIXED_TARGETS, {"desktop", "react-web"})
+                  config.FIXED_TARGETS, {"desktop", "react-web", "graphics", "python-worker"})
         covered = set.union(set(), *groups)
         self.assertEqual(sum(map(len, groups)), len(covered))
         self.assertEqual(covered, {k for k, row in registry.items() if row["status"] == "active"})
@@ -50,6 +50,26 @@ class ProductLayerTests(unittest.TestCase):
         for layer in ("features", "entities", "app"):
             self.assertFalse(failures("react-web", [layer]))
         self.assertTrue(failures("react-web", ["features", "entities"]))
+
+    def test_optional_worker_packages_and_graphics_crates(self):
+        self.assertFalse(failures("python-worker", ["api"]))
+        self.assertFalse(failures("python-worker", ["application", "infrastructure", "api"]))
+        self.assertTrue(failures("python-worker", ["domain"]))
+        self.assertTrue(failures("python-worker", ["testing"]))
+        layout = tomllib.loads((ROOT / "graphics/folder-structures/workspace.toml").read_text())
+        paths = set()
+        for owner, roles in config.GRAPHICS_OWNERS.items():
+            result = config.Result("manifest")
+            config.check_module_layers("graphics", list(roles), "test", result, owner)
+            self.assertEqual(result.failures, [])
+            paths.update(f"graphics/crates/{owner}/{role}/" for role in roles)
+        self.assertEqual(paths, {r["path"] for r in layout["members"].values()
+                                 if r["path"].startswith("graphics/crates/") and
+                                 not r["path"].startswith("graphics/crates/shared/")})
+        for owner, role in (("metal", "domain"), ("unknown", "domain"), ("graphics", "api")):
+            result = config.Result("manifest")
+            config.check_module_layers("graphics", [role], "test", result, owner)
+            self.assertTrue(result.failures)
 
     def test_shipped_module_samples_use_declared_product_roles(self):
         template = (ROOT / "templates/product/product.toml").read_text()

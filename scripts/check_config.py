@@ -3820,10 +3820,17 @@ LAYERED_TARGETS = frozenset((
 ))
 API_TARGETS = frozenset(("kotlin-sdk", "swift-sdk", "typescript-sdk", "cpp-sdk", "c-sdk", "goose-sdk"))
 CLIENT_TARGETS = frozenset(("kotlin-app", "swift-app", "macos-app", "watchos-app", "wear-app"))
-FIXED_TARGETS = frozenset((ARBITER, "graphics", "c-lib", "browser-extension", "python-worker"))
+FIXED_TARGETS = frozenset((ARBITER, "c-lib", "browser-extension"))
+GRAPHICS_OWNERS = {
+    "graphics": {"domain", "application"},
+    "android": {"presentation"},
+    "vulkan": {"infrastructure"},
+    "webgpu": {"infrastructure", "presentation"},
+    "metal": {"infrastructure"},
+}
 
 
-def check_module_layers(target, layers, label, result):
+def check_module_layers(target, layers, label, result, owner=None):
     """Enforce roles even when a target also has unrelated folder metadata."""
     values = [v for v in layers if isinstance(v, str)]
     names = set(values)
@@ -3851,6 +3858,11 @@ def check_module_layers(target, layers, label, result):
         allowed = {"domain", "application", "infrastructure", public}
         if names <= allowed:
             return
+    elif target in ("python-worker", "graphics"):
+        allowed = ({"api", "application", "infrastructure"} if target == "python-worker"
+                   else GRAPHICS_OWNERS.get(owner, set()))
+        if names and names <= allowed:
+            return
     elif target in CLIENT_TARGETS:
         allowed = {"presentation"}
     elif target == "desktop":
@@ -3871,6 +3883,9 @@ def folder_structure_layers(ctx, target):
     root = ctx.path(target + "/folder-structures")
     if not root.is_dir():
         return None
+    if target == "graphics":
+        # One file per crate instead of per-layer folders.
+        return set.union(*GRAPHICS_OWNERS.values())
     return {
         entry.name
         for entry in root.iterdir()
@@ -4173,7 +4188,7 @@ def check_manifest(ctx):
                 )
 
         if target is not None:
-            check_module_layers(target, layers, label, result)
+            check_module_layers(target, layers, label, result, name)
 
         roles = row.get("roles", [])
         if not isinstance(roles, list):

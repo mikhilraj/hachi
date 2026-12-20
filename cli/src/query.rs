@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
-use shared_architecture_domain::layers::valid_module_layers;
+use shared_architecture_domain::layers::valid_module;
 
 use crate::cache::resolve_stack;
 use crate::casefold::case_fold;
@@ -1300,7 +1300,7 @@ fn load_scope_from(
                                     unanswered_value(s) || s.trim() != s || !seen.insert(s)
                                 })
                             })
-                            || !valid_module_layers(&target, &seen)
+                            || !valid_module(&target, &name, &seen)
                     })
                 });
             let module = ModuleSummary {

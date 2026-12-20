@@ -137,6 +137,19 @@ impl Profile {
                 layers.len() == 1
                     && matches!(layers.first(), Some(&("features" | "entities" | "app")))
             }
+            // Worker ports and policies live together in application. A
+            // contract-only package may contain just API schemas.
+            Self::Worker => layers
+                .iter()
+                .all(|&layer| matches!(layer, "api" | "application" | "infrastructure")),
+            // Graphics splits the domain, renderers and mobile/web surfaces
+            // into different crates. The owner check narrows these roles.
+            Self::Graphics => layers.iter().all(|&layer| {
+                matches!(
+                    layer,
+                    "domain" | "application" | "infrastructure" | "presentation"
+                )
+            }),
             Self::Layered | Self::Sdk => unreachable!(),
             // These build targets own fixed projects. In the product manifest
             // they use a reasoned target exemption instead of a feature row.
@@ -150,6 +163,24 @@ impl Profile {
 /// names. Their registry and layouts are checked by the stack that owns them.
 pub fn valid_module_layers(target: &str, layers: &BTreeSet<&str>) -> bool {
     !layers.is_empty() && profile(target).is_none_or(|role| role.validate(layers).is_ok())
+}
+
+/// Graphics can elect to trace individual crates instead of taking the
+/// whole-workspace exemption. Shared math and test crates are not features.
+pub const GRAPHICS_OWNERS: &[(&str, &[&str])] = &[
+    ("graphics", &["domain", "application"]),
+    ("android", &["presentation"]),
+    ("vulkan", &["infrastructure"]),
+    ("webgpu", &["infrastructure", "presentation"]),
+    ("metal", &["infrastructure"]),
+];
+
+pub fn valid_module(target: &str, owner: &str, layers: &BTreeSet<&str>) -> bool {
+    valid_module_layers(target, layers)
+        && (target != "graphics"
+            || GRAPHICS_OWNERS.iter().any(|(name, allowed)| {
+                *name == owner && layers.iter().all(|layer| allowed.contains(layer))
+            }))
 }
 
 #[cfg(test)]
@@ -217,6 +248,8 @@ mod tests {
                 Profile::Client => Some("presentation"),
                 Profile::Web => Some("features"),
                 Profile::Desktop => Some("commands"),
+                Profile::Graphics => Some("infrastructure"),
+                Profile::Worker => Some("api"),
                 _ => None,
             };
             if let Some(layer) = valid {

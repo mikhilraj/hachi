@@ -1,7 +1,45 @@
 //! Cross-check the published target registry and the rules used by the CLI.
-use shared_architecture_domain::layers::{PROFILES, Profile};
+use shared_architecture_domain::layers::{GRAPHICS_OWNERS, PROFILES, Profile, valid_module};
 use std::collections::BTreeSet;
 use std::path::Path;
+
+#[test]
+fn individual_graphics_crates_only_claim_their_workspace_roles() {
+    let workspace = include_str!("../../graphics/folder-structures/workspace.toml")
+        .parse::<toml::Table>()
+        .unwrap();
+    let declared = workspace["members"]
+        .as_table()
+        .unwrap()
+        .values()
+        .filter_map(|row| row["path"].as_str()?.strip_prefix("graphics/crates/"))
+        .filter(|s| !s.starts_with("shared/"))
+        .collect::<BTreeSet<_>>();
+    let roles = GRAPHICS_OWNERS
+        .iter()
+        .flat_map(|(name, layers)| {
+            assert!(valid_module(
+                "graphics",
+                name,
+                &layers.iter().copied().collect()
+            ));
+            layers.iter().map(move |role| format!("{name}/{role}/"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(declared, roles.iter().map(String::as_str).collect());
+    assert!(!valid_module("graphics", "vulkan", &["domain"].into()));
+    assert!(!valid_module(
+        "graphics",
+        "unknown",
+        &["application"].into()
+    ));
+    assert!(valid_module(
+        "python-worker",
+        "media",
+        &["api", "application", "infrastructure"].into()
+    ));
+    assert!(!valid_module("python-worker", "media", &["domain"].into()));
+}
 
 #[test]
 fn every_active_target_has_exactly_one_ownership_profile() {
