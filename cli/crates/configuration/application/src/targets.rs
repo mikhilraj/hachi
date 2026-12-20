@@ -6,6 +6,11 @@ pub fn count(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
+/// A step or rule with no target restriction applies to every product.
+pub fn outside_selection(targets: &[&str], active: &BTreeSet<&str>) -> bool {
+    !targets.is_empty() && targets.iter().all(|id| !active.contains(id))
+}
+
 pub fn inactive_note(
     active: &Option<BTreeSet<&str>>,
     generated: &BTreeSet<String>,

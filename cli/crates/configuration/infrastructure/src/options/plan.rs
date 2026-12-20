@@ -6,6 +6,7 @@ use crate::{
         onboarding_steps,
     },
 };
+use configuration_application::targets::outside_selection;
 use configuration_domain::{
     options::{COMPANION, Todo, Work, scaffold},
     product::Step,
@@ -44,10 +45,9 @@ fn tasks(ctx: &Context<'_>, steps: &[Step<'_>]) -> Work {
     let mut work = Work::default();
     for step in steps {
         let mut entries = Vec::new();
-        let skipped = !step.needs_targets.is_empty()
-            && active
-                .as_ref()
-                .is_some_and(|selected| !step.needs_targets.iter().any(|t| selected.contains(t)));
+        let skipped = active
+            .as_ref()
+            .is_some_and(|selected| outside_selection(&step.needs_targets, selected));
         work.steps_run += usize::from(!skipped);
         for &path in &step.files {
             let optional = scaffold(path);
