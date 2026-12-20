@@ -6257,6 +6257,66 @@ class RepositoryScriptTests(unittest.TestCase):
         self.write_files({path: '{"dependencies":{"ui":"workspace:*","react":"19.0.0"}}'})
         self.check_script("check_boundaries.sh", 0)
 
+    def test_rust_contract_crates_follow_the_declared_workspace_edges(self):
+        rules = scripts_dir.parent / "_cross_target/design-rules/organization/contracts-workspace.toml"
+        entries = tomllib.loads(rules.read_text(encoding="utf-8"))["crates"].values()
+        crates = [entry for entry in entries if entry["package"] != "xtask"]
+        files, forbidden = {}, set()
+        for source in crates:
+            path = source["path"] + "Cargo.toml"
+            lines = ['[package]', f'name = "{source["package"]}"', '[dependencies]']
+            for target in crates:
+                if target == source:
+                    continue
+                relative = os.path.relpath(target["path"], source["path"])
+                lines.append(f'{target["package"]} = {{ path = "{relative}" }}')
+                if target["package"] not in source["allowed_workspace_crates"]:
+                    forbidden.add(f"{path}:{len(lines)}")
+            files[path] = "\n".join(lines) + "\n"
+        self.write_files(files)
+        output = self.check_script("check_boundaries.sh", 1)
+        actual = {line.split(": ")[1] for line in output if line.startswith("VIOLATION:")}
+        self.assertEqual(actual, forbidden)
+
+    def test_rust_contract_owners_cover_renames_and_workspace_inheritance(self):
+        kernel = "contracts/crates/shared/kernel/domain/Cargo.toml"
+        cabi = "sdk/crates/shared/cabi/presentation/Cargo.toml"
+        surface = "sdk/crates/books/presentation/Cargo.toml"
+        self.write_files({
+            "contracts/Cargo.toml": '[workspace.dependencies]\nwire = { package = "shared-api-domain", path = "crates/shared/api/domain" }\n',
+            kernel: '[dependencies]\nthiserror = "2"\n',
+            "contracts/crates/shared/serialization/presentation/Cargo.toml": '[dependencies]\nserde = "1"\n',
+            "sdk/Cargo.toml": '[workspace.dependencies]\njson = { package = "shared-serialization-presentation", path = "../contracts/crates/shared/serialization/presentation" }\n',
+            cabi: '[dependencies]\njson.workspace = true\n',
+            surface: '[dependencies]\nshared-api-application.workspace = true\n',
+        })
+        self.check_script("check_boundaries.sh", 0)
+        self.write_files({
+            kernel: '[dependencies]\nwire.workspace = true\n',
+            surface: '[dependencies]\njson.workspace = true\n',
+            "sdk/crates/orders/presentation/Cargo.toml":
+                '[dependencies]\ncodec = { package = "shared_serialization_presentation", version = "1" }\n',
+            "contracts/crates/shared/serialization/infrastructure/Cargo.toml":
+                '[build-dependencies]\nbase = { package = "shared-kernel-domain", version = "1" }\n',
+        })
+        output = self.check_script("check_boundaries.sh", 1)
+        sites = [line.split(": ")[1] for line in output if line.startswith("VIOLATION:")]
+        self.assertCountEqual(sites, [f"{kernel}:2", f"{surface}:2",
+                                     "sdk/crates/orders/presentation/Cargo.toml:2",
+                                     "contracts/crates/shared/serialization/infrastructure/Cargo.toml:2"])
+
+    def test_rust_kernel_owner_and_extra_module_segments(self):
+        files = {
+            "sdk/crates/shared/kernel/domain/Cargo.toml": '[package]\nname = "shared-kernel-domain"\n',
+            "backend/crates/shared/kernel/domain/src/lib.rs": "pub mod ids;\n",
+            "sdk/crates/orders/nested/domain/Cargo.toml": '[package]\nname = "nested-domain"\n',
+            "runtime/crates/shared/clock/extra/application/Cargo.toml": '[package]\nname = "extra-application"\n',
+        }
+        self.write_files(files)
+        output = self.check_script("check_boundaries.sh", 1)
+        paths = [line.split(": ")[1] for line in output if line.startswith("VIOLATION:")]
+        self.assertCountEqual(paths, list(files))
+
     def test_desktop_direct_sdk_path_requires_cabi(self):
         path = "desktop/crates/shell/infrastructure/Cargo.toml"
         self.write_files({path: '[dependencies]\ncore = {path = "../../../../sdk", features = ["other"]}'})

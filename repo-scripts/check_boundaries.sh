@@ -6211,6 +6211,13 @@ done < "$TMP/files"
 #    shared-api-infrastructure in backend/.
 CARGO_MANIFESTS=()
 : > "$TMP/cargo_manifests"
+# The only kernel is in contracts/, even before a duplicate crate has a manifest.
+matching_files '^(backend|sdk)/crates/shared/kernel/'
+while IFS= read -r file; do
+  if [ -f "$file" ]; then
+    violation "$file: shared kernel belongs only in contracts/crates/shared/kernel/domain (S-65)"
+  fi
+done < "$TMP/matches"
 matching_files '(^|/)Cargo\.toml$'
 while IFS= read -r manifest; do
   [ -n "$manifest" ] || continue
@@ -7085,7 +7092,11 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         } else if (m ~ /^[^\/]+\/crates\/shared\/(domain|application|infrastructure|presentation)\/Cargo\.toml$/) {
           print m ": crate under crates/shared/ has no <capability> segment before layer (must be crates/shared/<capability>/{domain, application, infrastructure, presentation}; S-65)"
         } else if (m ~ /^[^\/]+\/crates\/.+\/Cargo\.toml$/) {
-          if (m ~ /\/domain\/Cargo\.toml$/) src_layer[m] = "domain"
+          depth = split(m, parts, "/")
+          if (m ~ /^(contracts|backend|sdk|runtime|wasm|desktop|graphics)\/crates\// &&
+              depth != (parts[3] == "shared" ? 6 : 5)) {
+            print m ": crate is not strictly enclosed in crates/<module>/<layer> or crates/shared/<capability>/<layer> (S-65)"
+          } else if (m ~ /\/domain\/Cargo\.toml$/) src_layer[m] = "domain"
           else if (m ~ /\/application\/Cargo\.toml$/) src_layer[m] = "application"
           else if (m ~ /\/infrastructure\/Cargo\.toml$/) src_layer[m] = "infrastructure"
           else if (m ~ /\/presentation\/Cargo\.toml$/) src_layer[m] = "presentation"
@@ -7154,7 +7165,13 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           }
           pkg_layer = layer_from_name(eff_pkg)
 
-          if (path_layer != "") {
+          # The kernel and serialization crates have no first-party dependencies,
+          # even on otherwise legal layers (contracts-workspace.toml [crates]).
+          if (m ~ /^contracts\/crates\/shared\/(kernel\/domain|serialization\/(presentation|infrastructure))\/Cargo\.toml$/ &&
+              (eff_rel ~ /^contracts\/crates\// ||
+               eff_pkg_norm ~ /^shared-(kernel-domain|serialization-(presentation|infrastructure)|api-(domain|application|infrastructure|presentation))$/)) {
+            print m ":" ln ": contract kernel and serialization crates cannot depend on another contract crate (via \047" key "\047; S-65)"
+          } else if (path_layer != "") {
             check_layer(m, ln, sl, path_layer, label)
             if (pkg_layer != "" && pkg_layer != path_layer) {
               check_layer(m, ln, sl, pkg_layer, label)
@@ -7221,6 +7238,10 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
           is_api_infra = (eff_pkg_norm == "shared-api-infrastructure" || eff_rel == "contracts/crates/shared/api/infrastructure")
 
           if (src_target == "rust-sdk") {
+            if (kind != "ws" && m != "sdk/crates/shared/cabi/presentation/Cargo.toml" &&
+                (eff_pkg_norm == "shared-serialization-presentation" || eff_rel == "contracts/crates/shared/serialization/presentation")) {
+              print m ":" ln ": only shared-cabi-presentation may depend on shared-serialization-presentation in sdk/ (via \047" key "\047; S-66)"
+            }
             if (is_api_pres) {
               print m ":" ln ": sdk manifest references shared-api-presentation (via \047" key "\047) (forbidden everywhere in sdk/ under S-66; use shared-api-infrastructure in shared-gateway-infrastructure only) ([forbidden_edges] wire_crate_importers)"
             }
