@@ -78,6 +78,35 @@ fn check_every_layer_subset_and_duplicate() {
 }
 
 #[test]
+fn module_diagnostics_keep_all_prerequisites_and_the_declared_owner() {
+    let mut failures = Vec::new();
+    module_layers(
+        &mut failures,
+        "kotlin-sdk",
+        Some("orders"),
+        &["api", "testing"],
+        "sample",
+        "['api', 'testing']",
+    );
+    assert_eq!(failures.len(), 3);
+    assert!(failures[0].contains("must include 'domain'"));
+    assert!(failures[1].contains("'api' without 'application'"));
+    assert!(failures[2].ends_with("api, application, domain, infrastructure"));
+    for (owner, valid) in [("webgpu", true), ("vulkan", false), ("other", false)] {
+        failures.clear();
+        module_layers(
+            &mut failures,
+            "graphics",
+            Some(owner),
+            &["presentation"],
+            "sample",
+            "['presentation']",
+        );
+        assert_eq!(failures.is_empty(), valid, "{owner} {failures:?}");
+    }
+}
+
+#[test]
 fn all_shipped_module_samples_use_product_roles() {
     let template = include_str!("../../../templates/product/product.toml");
     let mut targets = BTreeSet::new();

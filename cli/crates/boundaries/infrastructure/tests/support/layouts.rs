@@ -183,9 +183,9 @@ fn shipped_layouts_resolve_to_their_owning_target_and_layer() {
                 layers.contains(surface),
                 "{target} has no {surface} templates"
             );
-            assert_eq!(
-                role.validate(&layers.iter().map(String::as_str).collect()),
-                Ok(()),
+            assert!(
+                role.module_problems("sample", &layers.iter().map(String::as_str).collect())
+                    .is_empty(),
                 "{target}: {layers:?}"
             );
         }

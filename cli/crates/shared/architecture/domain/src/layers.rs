@@ -93,9 +93,9 @@ pub fn profile(target: &str) -> Option<Profile> {
 pub enum ModuleProblem {
     Empty,
     FixedOwner,
-    UnsupportedLayer,
+    UnsupportedLayer(&'static [&'static str]),
     MissingDomain,
-    MissingApplication,
+    MissingApplication(&'static str),
 }
 
 impl Profile {
@@ -109,60 +109,46 @@ impl Profile {
         }
     }
 
-    pub fn validate(self, layers: &BTreeSet<&str>) -> Result<(), ModuleProblem> {
+    /// Report every unmet requirement in declaration order. A valid module
+    /// allocates no diagnostics. The compiler and configuration gate share
+    /// this decision even when one of them needs only a yes or no.
+    pub fn module_problems(self, owner: &str, layers: &BTreeSet<&str>) -> Vec<ModuleProblem> {
         use ModuleProblem::*;
-        if layers.is_empty() {
-            return Err(Empty);
-        }
+        let allowed: &[&str] = match self {
+            Self::Layered => &["application", "domain", "infrastructure", "presentation"],
+            Self::Sdk => &["api", "application", "domain", "infrastructure"],
+            Self::Client => &["presentation"],
+            Self::Desktop => &["commands"],
+            Self::Web => &["app", "entities", "features"],
+            // Worker ports and policies live together in application.
+            Self::Worker => &["api", "application", "infrastructure"],
+            Self::Graphics => GRAPHICS_OWNERS
+                .iter()
+                .find(|(name, _)| *name == owner)
+                .map_or(&[], |(_, roles)| *roles),
+            Self::Contracts | Self::NativeLibrary | Self::Extension => return vec![FixedOwner],
+        };
+        let mut issues = Vec::new();
         if let Some(public) = self.surface() {
+            if layers.is_empty() {
+                return vec![Empty];
+            }
             if !layers.contains("domain") {
-                return Err(MissingDomain);
+                issues.push(MissingDomain);
             }
             if layers.contains(public) && !layers.contains("application") {
-                return Err(MissingApplication);
+                issues.push(MissingApplication(public));
             }
-            if layers.iter().any(|&layer| {
-                !matches!(layer, "domain" | "application" | "infrastructure") && layer != public
-            }) {
-                return Err(UnsupportedLayer);
-            }
-            return Ok(());
         }
-        // These names are product slice roles, not the complete set of
-        // directories a build owns. Composition and tooling are never modules.
-        let valid = match self {
-            Self::Client => layers.len() == 1 && layers.contains("presentation"),
-            Self::Desktop => layers.len() == 1 && layers.contains("commands"),
-            Self::Web => {
-                layers.len() == 1
-                    && matches!(layers.first(), Some(&("features" | "entities" | "app")))
-            }
-            // Worker ports and policies live together in application. A
-            // contract-only package may contain just API schemas.
-            Self::Worker => layers
-                .iter()
-                .all(|&layer| matches!(layer, "api" | "application" | "infrastructure")),
-            // Graphics splits the domain, renderers and mobile/web surfaces
-            // into different crates. The owner check narrows these roles.
-            Self::Graphics => layers.iter().all(|&layer| {
-                matches!(
-                    layer,
-                    "domain" | "application" | "infrastructure" | "presentation"
-                )
-            }),
-            Self::Layered | Self::Sdk => unreachable!(),
-            // These build targets own fixed projects. In the product manifest
-            // they use a reasoned target exemption instead of a feature row.
-            _ => return Err(FixedOwner),
-        };
-        valid.then_some(()).ok_or(UnsupportedLayer)
+        let single = matches!(self, Self::Client | Self::Desktop | Self::Web);
+        if layers.is_empty()
+            || single && layers.len() != 1
+            || layers.iter().any(|layer| !allowed.contains(layer))
+        {
+            issues.push(UnsupportedLayer(allowed));
+        }
+        issues
     }
-}
-
-/// Locally extended and earlier pinned stacks can contain unknown target
-/// names. Their registry and layouts are checked by the stack that owns them.
-pub fn valid_module_layers(target: &str, layers: &BTreeSet<&str>) -> bool {
-    !layers.is_empty() && profile(target).is_none_or(|role| role.validate(layers).is_ok())
 }
 
 /// Graphics can elect to trace individual crates instead of taking the
@@ -175,12 +161,11 @@ pub const GRAPHICS_OWNERS: &[(&str, &[&str])] = &[
     ("metal", &["infrastructure"]),
 ];
 
+/// Locally extended and earlier pinned stacks can contain unknown target
+/// names. Their own registry and layouts govern those roles.
 pub fn valid_module(target: &str, owner: &str, layers: &BTreeSet<&str>) -> bool {
-    valid_module_layers(target, layers)
-        && (target != "graphics"
-            || GRAPHICS_OWNERS.iter().any(|(name, allowed)| {
-                *name == owner && layers.iter().all(|layer| allowed.contains(layer))
-            }))
+    !layers.is_empty()
+        && profile(target).is_none_or(|role| role.module_problems(owner, layers).is_empty())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -268,7 +253,7 @@ mod tests {
                 .collect();
                 let legal = mask & 1 != 0 && mask & 48 == 0 && (mask & 8 == 0 || mask & 2 != 0);
                 assert_eq!(
-                    valid_module_layers(target, &layers),
+                    valid_module(target, "orders", &layers),
                     legal,
                     "{target} {layers:?}"
                 );
@@ -282,6 +267,11 @@ mod tests {
             if role.surface().is_some() {
                 continue;
             }
+            let owner = if role == Profile::Graphics {
+                "vulkan"
+            } else {
+                "orders"
+            };
             let valid = match role {
                 Profile::Client => Some("presentation"),
                 Profile::Web => Some("features"),
@@ -291,25 +281,26 @@ mod tests {
                 _ => None,
             };
             if let Some(layer) = valid {
-                assert!(valid_module_layers(target, &[layer].into()), "{target}");
+                assert!(valid_module(target, owner, &[layer].into()), "{target}");
                 assert!(
-                    !valid_module_layers(target, &[layer, "testing"].into()),
+                    !valid_module(target, owner, &[layer, "testing"].into()),
                     "{target}"
                 );
             } else {
                 assert_eq!(
-                    role.validate(&["domain"].into()),
-                    Err(ModuleProblem::FixedOwner)
+                    role.module_problems(owner, &["domain"].into()),
+                    [ModuleProblem::FixedOwner]
                 );
             }
             assert!(
-                !valid_module_layers(target, &["composition_root"].into()),
+                !valid_module(target, owner, &["composition_root"].into()),
                 "{target}"
             );
         }
-        assert!(valid_module_layers("react-web", &["entities"].into()));
-        assert!(!valid_module_layers(
+        assert!(valid_module("react-web", "orders", &["entities"].into()));
+        assert!(!valid_module(
             "react-web",
+            "orders",
             &["features", "entities"].into()
         ));
     }
