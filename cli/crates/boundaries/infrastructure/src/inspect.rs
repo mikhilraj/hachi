@@ -13,7 +13,7 @@ pub struct Snapshot<'a> {
     pub missing: &'a BTreeSet<String>,
     pub reserved: &'a BTreeSet<String>,
     pub sources: &'a BTreeMap<String, String>,
-    pub links: &'a BTreeMap<String, String>,
+    pub links: &'a dyn crate::paths::Links,
 }
 
 pub(super) const CONTRACTS: &str = ".hachi/contracts.toml";

@@ -65,7 +65,7 @@ pub fn check_with_edges<'a>(
 pub fn check_with_links<'a>(
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
     edge_allowed: impl Fn(&str, &str) -> bool,
-    links: &BTreeMap<String, String>,
+    links: &dyn crate::paths::Links,
 ) -> Vec<(&'a str, Finding)> {
     let files: BTreeMap<_, _> = files
         .into_iter()
@@ -131,7 +131,7 @@ pub fn check_with_links<'a>(
 }
 
 struct Scan<'a, 'b> {
-    links: &'b BTreeMap<String, String>,
+    links: &'b dyn crate::paths::Links,
     edge_allowed: &'b dyn Fn(&str, &str) -> bool,
     packages: BTreeMap<String, &'a str>,
     sdk: BTreeSet<String>,
@@ -142,7 +142,7 @@ struct Scan<'a, 'b> {
 }
 impl<'a, 'b> Scan<'a, 'b> {
     fn new(
-        links: &'b BTreeMap<String, String>,
+        links: &'b dyn crate::paths::Links,
         edge_allowed: &'b dyn Fn(&str, &str) -> bool,
     ) -> Self {
         Self {

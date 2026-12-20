@@ -2,6 +2,7 @@
 mod kotlin;
 mod python;
 mod reader;
+pub mod repository;
 mod rust;
 mod typescript;
 mod umbrella;

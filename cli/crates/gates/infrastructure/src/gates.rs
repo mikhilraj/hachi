@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -26,6 +27,15 @@ pub const ENV_STACK_ROOT: &str = "HACHI_STACK_ROOT";
 
 /// Largest gate script (2 MiB) that is read, checked and run.
 const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Only a host whose own executable handles supervised gate invocations may
+/// register matching pins. Library consumers never accidentally run themselves.
+type NativeSupport = fn(&str, &[u8]) -> bool;
+static NATIVE: OnceLock<NativeSupport> = OnceLock::new();
+
+pub fn register_native_gates(supports: NativeSupport) {
+    NATIVE.set(supports).expect("one gate host per process");
+}
 
 /// A gate script's checked bytes, sealed for one run in a private temporary directory.
 ///
@@ -156,6 +166,10 @@ impl Runtime for PinnedScripts<'_> {
         Ok((runner, offline))
     }
 
+    fn supports_native(&self, name: &str, bytes: &[u8]) -> bool {
+        NATIVE.get().is_some_and(|supports| supports(name, bytes))
+    }
+
     fn execute(
         &self,
         script: SealedScript,
@@ -169,6 +183,27 @@ impl Runtime for PinnedScripts<'_> {
             default_timeout_secs,
         } = invocation;
         let (mut cmd, mut shown) = match interpreter {
+            Interpreter::Native { repository } => {
+                let executable =
+                    std::env::current_exe().map_err(|e| HachiError::io(&script.shown, e))?;
+                let mut cmd = Command::new(executable);
+                cmd.arg("__native-gate")
+                    .arg(
+                        script
+                            .copy
+                            .path()
+                            .file_name()
+                            .expect("a sealed script has a name"),
+                    )
+                    .arg(&resolved.stack_root);
+                isolate_gate_env(&mut cmd);
+                if repository {
+                    let top = ensure_work_tree_is_the_project(resolved, gate)?;
+                    confine_git_discovery(&mut cmd, &top, gate)?;
+                }
+                check_cancelled()?;
+                (cmd, vec![format!("hachi {gate} (native pin)")])
+            }
             Interpreter::Python((runner, offline)) => {
                 let mut cmd = runner.command_for_script(script.copy.path(), offline);
                 isolate_gate_env(&mut cmd);

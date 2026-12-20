@@ -9,6 +9,7 @@ use shared_kernel_domain::error::Result;
 pub enum Interpreter<P> {
     Python(P),
     Bash,
+    Native { repository: bool },
 }
 
 pub struct Invocation<'a, P> {
@@ -25,6 +26,9 @@ pub trait Runtime {
 
     fn layout(&self) -> StackLayout<'_>;
     fn seal(&self, folder: &str, name: &str) -> Result<(Self::Sealed, Vec<u8>)>;
+    fn supports_native(&self, _name: &str, _bytes: &[u8]) -> bool {
+        false
+    }
     fn python(&self, offline: bool) -> Result<Self::Python>;
     fn execute(
         &self,
@@ -33,8 +37,8 @@ pub trait Runtime {
     ) -> Result<Outcome>;
 }
 
-/// The pinned stack selects the script dialect. Discover Python after sealing and
-/// before reporting compatibility errors, matching the CLI's diagnostic order.
+/// The pinned bytes select the engine once. A native failure is final.
+/// For older or customized pins preserve interpreter discovery and diagnostics.
 pub fn run_script<R: Runtime>(
     runtime: &R,
     request: ScriptRequest<'_>,
@@ -44,15 +48,24 @@ pub fn run_script<R: Runtime>(
     let (script, interpreter, args) = match request {
         ScriptRequest::Check(options) => {
             let (sealed, bytes) = runtime.seal("scripts", "check_config.py")?;
-            let python = runtime.python(offline)?;
+            let interpreter = if runtime.supports_native("check_config.py", &bytes) {
+                Interpreter::Native { repository: false }
+            } else {
+                Interpreter::Python(runtime.python(offline)?)
+            };
             let args = options.arguments(runtime.layout(), &bytes)?;
-            (sealed, Interpreter::Python(python), args)
+            (sealed, interpreter, args)
         }
         ScriptRequest::Repository { script, args, .. } => {
-            let (sealed, _) = runtime.seal("repo-scripts", script)?;
+            let (sealed, bytes) = runtime.seal("repo-scripts", script)?;
+            let interpreter = if runtime.supports_native(script, &bytes) {
+                Interpreter::Native { repository: true }
+            } else {
+                Interpreter::Bash
+            };
             (
                 sealed,
-                Interpreter::Bash,
+                interpreter,
                 args.iter().map(OsString::from).collect(),
             )
         }

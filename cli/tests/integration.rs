@@ -16,6 +16,10 @@ use hachi::pin::{HachiPin, read_manifest, write_manifest};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
+#[path = "gates/native.rs"]
+mod native_gates;
+
 struct TempDir {
     path: PathBuf,
 }

@@ -4,12 +4,11 @@ use boundaries_domain::{
     cargo::{Dependency, Kind, Manifest},
 };
 use shared_serialization_infrastructure::cargo_toml::{Document, Item, TableLike};
-use std::collections::BTreeMap;
 
 struct Reader<'a> {
     dir: &'a str,
     root: &'a str,
-    links: &'a BTreeMap<String, String>,
+    links: &'a dyn crate::paths::Links,
     lines: Vec<usize>,
     out: Manifest,
 }
@@ -108,7 +107,7 @@ pub(super) fn read(
     text: &str,
     path: &str,
     root: &str,
-    links: &BTreeMap<String, String>,
+    links: &dyn crate::paths::Links,
 ) -> Result<Manifest, Finding> {
     let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
     let mut r = Reader {
