@@ -1,8 +1,8 @@
 //! Task pack, file review and diff review share one retrieval algorithm.
 use crate::graph::Graph;
 use catalog_domain::{
-    facts::{ARBITER, EdgeProvenance::*, Kind, Relation},
-    ranking::{Matches, Rank},
+    facts::{ARBITER, EdgeProvenance::*, GraphNode, Kind, Relation},
+    ranking::{Matches, Rank, Requirement, TaskRequirements},
     sections::{self, NodeBm25, SectionIndex},
 };
 use shared_kernel_domain::error::Result;
@@ -15,6 +15,15 @@ pub struct Retrieval<'a, G: Graph> {
     pub graph: &'a G,
     pub sections: &'a SectionIndex<G::Id>,
 }
+
+/// Only a task pack needs the required rules. File and diff reviews use the
+/// same search without changing their relevance order.
+pub struct Ranked<'a, Id> {
+    pub mandatory: Vec<(&'a GraphNode, Rank, Requirement)>,
+    pub matches: Matches<'a>,
+    pub sections: HashMap<Id, NodeBm25>,
+}
+
 impl<'a, G: Graph> Retrieval<'a, G> {
     fn rank_document(
         &self,
@@ -124,15 +133,17 @@ impl<'a, G: Graph> Retrieval<'a, G> {
         Ok(ranks)
     }
 
+    /// Preserve required rules even when a keyword match suppresses the target fallback.
     pub fn rank<'t>(
         &self,
         targets: &BTreeSet<&str>,
         selected_nodes: &BTreeSet<G::Id>,
         terms_for: impl Fn(&str) -> &'t [String],
-        filtered_category: bool,
-        allowed: impl Fn(G::Id) -> bool + Copy,
-        matches_category: impl Fn(G::Id) -> bool,
-    ) -> Result<(Matches<'a>, HashMap<G::Id, NodeBm25>)> {
+        category: Option<impl Fn(G::Id) -> bool>,
+        allowed: impl Fn(G::Id) -> bool,
+        requirements: Option<&TaskRequirements<'_>>,
+    ) -> Result<Ranked<'a, G::Id>> {
+        let matches_category = |id| category.as_ref().is_none_or(|matches| matches(id));
         // Precompute BM25 section scores across all eligible rules.
         let mut all_query_terms: Vec<String> = Vec::new();
         for &t in targets {
@@ -144,7 +155,7 @@ impl<'a, G: Graph> Retrieval<'a, G> {
                 }
             }
         }
-        let bm25_map = self.sections.score_nodes(&all_query_terms, allowed);
+        let bm25_map = self.sections.score_nodes(&all_query_terms, &allowed);
         let has_concrete_target = targets.iter().any(|&t| t != ARBITER);
 
         let mut seeds = Vec::new();
@@ -241,7 +252,7 @@ impl<'a, G: Graph> Retrieval<'a, G> {
             }
             if node.kind == Kind::Rule {
                 fallback.entry(node.target.as_str()).or_default().push(i);
-                if filtered_category {
+                if category.is_some() {
                     score += 8;
                 }
                 // Target-scoped rules get a slight specificity preference over generic cross-target
@@ -286,21 +297,53 @@ impl<'a, G: Graph> Retrieval<'a, G> {
             }
         }
         seeds.sort_by_key(|(i, r)| (Reverse(r.score), self.graph.slot(*i)));
-        let ranks = self.traverse(seeds, terms_for(ARBITER), allowed)?;
+        let ranks = self.traverse(seeds, terms_for(ARBITER), &allowed)?;
         let mut lists: [Vec<_>; 4] = Default::default();
+        let mut mandatory = Vec::new();
         for (i, rank) in self.graph.nodes().zip(ranks) {
+            if self.graph.slot(i) % 128 == 0 {
+                self.graph.check_cancelled()?;
+            }
             let n = self.graph.node(i);
-            let Some(rank) = rank else { continue };
+            if rank.is_none() && (requirements.is_none() || n.kind != Kind::Rule) {
+                continue;
+            }
             let list = match n.kind {
                 Kind::Target => continue,
-                Kind::Rule if matches_category(i) => 0,
+                Kind::Rule if allowed(i) && matches_category(i) => {
+                    // Only add missing requirements after traversal. They must
+                    // never seed neighbours or inflate relevance scores.
+                    if let Some(reason) = requirements.and_then(|task| task.reason(n)) {
+                        let rank = rank.unwrap_or_else(|| Rank {
+                            score: 0,
+                            hop: 0,
+                            provenance: Derived,
+                            why: Vec::new(),
+                            dep_path: vec![format!("rule:{}:{}", n.target, n.id)],
+                        });
+                        mandatory.push((n, rank, reason));
+                        continue;
+                    }
+                    0
+                }
                 Kind::Template => 1,
                 Kind::ChecklistRow if matches_category(i) => 2,
                 Kind::Contract => 3,
                 _ => continue,
             };
-            lists[list].push((n, rank));
+            if let Some(rank) = rank {
+                lists[list].push((n, rank));
+            }
         }
+        mandatory.sort_by_key(|(n, r, reason)| {
+            (
+                *reason,
+                Reverse(r.score),
+                n.target != ARBITER,
+                &n.target,
+                &n.path,
+            )
+        });
         if lists[3].iter().any(|(_, rank)| rank.score > 0) {
             lists[3].retain(|(_, rank)| rank.score > 0 || rank.provenance == Declared);
         }
@@ -341,6 +384,10 @@ impl<'a, G: Graph> Retrieval<'a, G> {
         });
         // Keep contracts deterministically ordered by score then canonical path.
         lists[3].sort_by_key(|(n, r)| (n.target != ARBITER, Reverse(r.score), &n.target, &n.path));
-        Ok((lists, bm25_map))
+        Ok(Ranked {
+            mandatory,
+            matches: lists,
+            sections: bm25_map,
+        })
     }
 }

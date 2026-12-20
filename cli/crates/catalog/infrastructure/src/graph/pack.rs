@@ -1,10 +1,8 @@
 use super::review::Selection;
 use super::*;
+use catalog_application::retrieval::{Ranked, Retrieval};
 pub(super) use catalog_domain::ranking::*;
-use catalog_domain::sections::NodeBm25;
 use shared_serialization_infrastructure::serde_json::{Value, json};
-use std::cmp::Reverse;
-use std::collections::HashMap;
 
 impl ArchGraph {
     fn select<'a>(
@@ -61,20 +59,20 @@ impl ArchGraph {
         terms_for: impl Fn(&str) -> &'t [String],
         category: Option<String>,
     ) -> Result<Matches<'_>> {
-        let (lists, _) = self.rank_with_bm25(selection, terms_for, category)?;
-        Ok(lists)
+        Ok(self.retrieve(selection, terms_for, category, None)?.matches)
     }
 
-    fn rank_with_bm25<'t>(
+    fn retrieve<'t>(
         &self,
         selection: &Selection<'_>,
         terms_for: impl Fn(&str) -> &'t [String],
         category: Option<String>,
-    ) -> Result<(Matches<'_>, HashMap<NodeIndex, NodeBm25>)> {
+        requirements: Option<&TaskRequirements<'_>>,
+    ) -> Result<Ranked<'_, NodeIndex>> {
         let allowed = |i: NodeIndex| self.applicable(i, selection, |_| true);
-        let matches_category = |i: NodeIndex| {
-            let n = &self.graph[i];
-            category.as_ref().is_none_or(|cat| {
+        let matches_category = category.as_deref().map(|cat| {
+            move |i: NodeIndex| {
+                let n = &self.graph[i];
                 let matches = |node: &GraphNode| {
                     case_fold(&node.category).contains(cat) || case_fold(&node.path).contains(cat)
                 };
@@ -84,10 +82,10 @@ impl ArchGraph {
                         && self
                             .governing_rules(i)
                             .any(|rule| allowed(rule) && matches(&self.graph[rule]))
-            })
-        };
+            }
+        });
 
-        catalog_application::retrieval::Retrieval {
+        Retrieval {
             graph: self,
             sections: &self.sections,
         }
@@ -95,9 +93,9 @@ impl ArchGraph {
             &selection.targets,
             &selection.nodes,
             terms_for,
-            category.is_some(),
-            allowed,
             matches_category,
+            allowed,
+            requirements,
         )
     }
 
@@ -108,45 +106,22 @@ impl ArchGraph {
         hit: bool,
     ) -> Result<String> {
         let (selection, terms, matched_layers) = self.select(filter, files)?;
-        let (mut lists, bm25_map) = self.rank_with_bm25(
+        let requirements =
+            TaskRequirements::new(filter.task, !files.is_empty(), &matched_layers, &terms);
+        let Ranked {
+            mandatory: mandatory_rules,
+            matches: [relevance_rules, templates, compliance, contracts],
+            sections: bm25_map,
+        } = self.retrieve(
             &selection,
             |_| &terms,
             nonblank(filter.category).map(case_fold),
+            Some(&requirements),
         )?;
         let mut ordered: Vec<_> = selection.targets.into_iter().collect();
         ordered.sort_by_key(|&t| (t != ARBITER, t));
         let max = filter.max_bytes.unwrap_or(DEFAULT_BYTES);
-        let total_matching_rules = lists[0].len();
-        let task_lc = filter.task.to_lowercase();
-
-        // Partition rules into Lane A (mandatory) and Lane B (relevance-ranked).
-        let mut mandatory_rules: Vec<(&GraphNode, Rank, &'static str)> = Vec::new();
-        let mut relevance_rules: Vec<(&GraphNode, Rank)> = Vec::new();
-        for (n, r) in std::mem::take(&mut lists[0]) {
-            if let Some(reason) = mandatory_reason(n, &matched_layers, files, &task_lc, &terms) {
-                mandatory_rules.push((n, r, reason));
-            } else {
-                relevance_rules.push((n, r));
-            }
-        }
-        // Order Lane A deterministically: layer-dependencies & direct layer index first,
-        // then overrides, then dependency ownership, then safety-critical arbiter matches.
-        mandatory_rules.sort_by_key(|(n, r, reason)| {
-            let prio = match *reason {
-                "layer_dependencies" => 0u8,
-                "direct_layer_index" => 1,
-                "active_override" => 2,
-                "dependency_ownership" => 3,
-                _ => 4,
-            };
-            (
-                prio,
-                Reverse(r.score),
-                n.target != ARBITER,
-                &n.target,
-                &n.path,
-            )
-        });
+        let total_matching_rules = mandatory_rules.len() + relevance_rules.len();
 
         let ultra_compact = max <= MIN_BYTES;
         let compact_budget = max <= 4096;
@@ -201,145 +176,149 @@ impl ArchGraph {
         }
 
         // Helper to build a rule entry + folded section hit.
-        let build_rule_and_section = |n: &GraphNode,
-                                      r: &Rank,
-                                      mandatory: bool,
-                                      m_reason: Option<&str>|
-         -> (Value, Option<Value>) {
-            let idx = self.index.get(&key(n.kind, &n.target, &n.path)).copied();
-            let precedence = usize::from(n.target != ARBITER);
-            let mut why = r.why.clone();
-            if let Some(reason) = m_reason {
-                why.insert(0, format!("mandatory:{reason}"));
-            }
-            why.truncate(if ultra_compact {
-                1
-            } else if compact_budget {
-                2
-            } else {
-                3
-            });
-            let top_sec = (!ultra_compact)
-                .then(|| {
-                    idx.and_then(|ni| {
-                        bm25_map
-                            .get(&ni)
-                            .and_then(|b| {
-                                b.top_sections
-                                    .first()
-                                    .map(|&(si, _)| &self.sections.sections[si])
-                            })
-                            .or_else(|| self.sections.primary_section(ni))
-                    })
-                })
-                .flatten();
-            let section_ids: Vec<&str> = if ultra_compact {
-                Vec::new()
-            } else {
-                idx.map(|ni| {
-                    if let Some(bm) = bm25_map.get(&ni) {
-                        bm.top_sections
-                            .iter()
-                            .take(1)
-                            .map(|&(si, _)| self.sections.sections[si].section_id.as_str())
-                            .collect()
-                    } else if let Some(sec) = self.sections.primary_section(ni) {
-                        vec![sec.section_id.as_str()]
-                    } else {
-                        Vec::new()
-                    }
-                })
-                .unwrap_or_default()
-            };
-            let summary = if ultra_compact && n.summary.len() > 48 {
-                let end = (0..=44)
-                    .rev()
-                    .find(|&i| n.summary.is_char_boundary(i))
-                    .unwrap_or(0);
-                format!("{}…", &n.summary[..end])
-            } else if compact_budget && n.summary.len() > 100 {
-                let end = (0..=96)
-                    .rev()
-                    .find(|&i| n.summary.is_char_boundary(i))
-                    .unwrap_or(0);
-                format!("{}…", &n.summary[..end])
-            } else {
-                n.summary.clone()
-            };
-            let overrides_target = n.path.strip_prefix("product/overrides/").map(str::to_owned);
-            let mut rule_obj = if ultra_compact {
-                let mut obj = json!({
-                    "rule_id": n.id,
-                    "target": n.target,
-                    "category": n.category,
-                    "path": n.path,
-                    "precedence": precedence,
-                    "provenance": evidence_label(r.provenance),
-                    "hop": r.hop,
-                    "score": r.score,
-                });
-                if mandatory {
-                    obj["mandatory"] = json!(true);
+        let build_rule_and_section =
+            |n: &GraphNode, r: &Rank, m_reason: Option<&str>| -> (Value, Option<(Value, bool)>) {
+                let mandatory = m_reason.is_some();
+                let idx = self.index.get(&key(n.kind, &n.target, &n.path)).copied();
+                let precedence = usize::from(n.target != ARBITER);
+                let mut why = r.why.clone();
+                if let Some(reason) = m_reason {
+                    why.insert(0, format!("mandatory:{reason}"));
                 }
-                if !summary.is_empty() {
-                    obj["summary"] = json!(summary);
-                }
-                obj
-            } else {
-                json!({
-                    "rule_id": n.id,
-                    "target": n.target,
-                    "category": n.category,
-                    "path": n.path,
-                    "summary": summary,
-                    "precedence": precedence,
-                    "mandatory": mandatory,
-                    "provenance": evidence_label(r.provenance),
-                    "hop": r.hop,
-                    "score": r.score,
-                    "why_matched": why,
-                })
-            };
-            if !section_ids.is_empty() {
-                rule_obj["section_ids"] = json!(section_ids);
-            }
-            if let Some(orig) = overrides_target {
-                rule_obj["overrides"] = json!(orig);
-            }
-            let sec_obj = top_sec.map(|sec| {
-                let mut dep = r.dep_path.clone();
-                dep.truncate(if compact_budget { 2 } else { 3 });
-                let snippet = if compact_budget && sec.snippet.len() > 96 {
-                    let end = (0..=92)
-                        .rev()
-                        .find(|&i| sec.snippet.is_char_boundary(i))
-                        .unwrap_or(0);
-                    format!("{}…", &sec.snippet[..end])
+                why.truncate(if ultra_compact {
+                    1
+                } else if compact_budget {
+                    2
                 } else {
-                    sec.snippet.clone()
+                    3
+                });
+                let top_sec = (!ultra_compact)
+                    .then(|| {
+                        idx.and_then(|ni| {
+                            bm25_map
+                                .get(&ni)
+                                .and_then(|b| {
+                                    b.top_sections
+                                        .first()
+                                        .map(|&(si, _)| &self.sections.sections[si])
+                                })
+                                .or_else(|| self.sections.primary_section(ni))
+                        })
+                    })
+                    .flatten();
+                let section_ids: Vec<&str> = if ultra_compact {
+                    Vec::new()
+                } else {
+                    idx.map(|ni| {
+                        if let Some(bm) = bm25_map.get(&ni) {
+                            bm.top_sections
+                                .iter()
+                                .take(1)
+                                .map(|&(si, _)| self.sections.sections[si].section_id.as_str())
+                                .collect()
+                        } else if let Some(sec) = self.sections.primary_section(ni) {
+                            vec![sec.section_id.as_str()]
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default()
                 };
-                json!({
-                    "section_id": sec.section_id,
-                    "rule_id": sec.rule_id,
-                    "target": sec.target,
-                    "path": sec.path,
-                    "table_path": sec.table_path,
-                    "precedence": precedence,
-                    "mandatory": mandatory,
-                    "snippet": snippet,
-                    "approx_tokens": sec.approx_tokens,
-                    "dependency_path": dep,
-                })
-            });
-            (rule_obj, sec_obj)
-        };
+                let summary = if ultra_compact && n.summary.len() > 48 {
+                    let end = (0..=44)
+                        .rev()
+                        .find(|&i| n.summary.is_char_boundary(i))
+                        .unwrap_or(0);
+                    format!("{}…", &n.summary[..end])
+                } else if compact_budget && n.summary.len() > 100 {
+                    let end = (0..=96)
+                        .rev()
+                        .find(|&i| n.summary.is_char_boundary(i))
+                        .unwrap_or(0);
+                    format!("{}…", &n.summary[..end])
+                } else {
+                    n.summary.clone()
+                };
+                let overrides_target = n.path.strip_prefix("product/overrides/").map(str::to_owned);
+                let mut rule_obj = if ultra_compact {
+                    let mut obj = json!({
+                        "rule_id": n.id,
+                        "target": n.target,
+                        "category": n.category,
+                        "path": n.path,
+                        "precedence": precedence,
+                        "provenance": evidence_label(r.provenance),
+                        "hop": r.hop,
+                        "score": r.score,
+                    });
+                    if mandatory {
+                        obj["mandatory"] = json!(true);
+                    }
+                    if !summary.is_empty() {
+                        obj["summary"] = json!(summary);
+                    }
+                    obj
+                } else {
+                    json!({
+                        "rule_id": n.id,
+                        "target": n.target,
+                        "category": n.category,
+                        "path": n.path,
+                        "summary": summary,
+                        "precedence": precedence,
+                        "mandatory": mandatory,
+                        "provenance": evidence_label(r.provenance),
+                        "hop": r.hop,
+                        "score": r.score,
+                        "why_matched": why,
+                    })
+                };
+                if !section_ids.is_empty() {
+                    rule_obj["section_ids"] = json!(section_ids);
+                }
+                if let Some(orig) = overrides_target {
+                    rule_obj["overrides"] = json!(orig);
+                }
+                let sec_obj = top_sec.map(|sec| {
+                    let mut dep = r.dep_path.clone();
+                    dep.truncate(if compact_budget { 2 } else { 3 });
+                    let (snippet, repeated) = if compact_budget && sec.snippet.len() > 96 {
+                        let end = (0..=92)
+                            .rev()
+                            .find(|&i| sec.snippet.is_char_boundary(i))
+                            .unwrap_or(0);
+                        let prefix = &sec.snippet[..end];
+                        (format!("{prefix}…"), summary.starts_with(prefix))
+                    } else {
+                        (
+                            sec.snippet.clone(),
+                            compact_budget && summary.starts_with(&sec.snippet),
+                        )
+                    };
+                    let section = json!({
+                        "section_id": sec.section_id,
+                        "rule_id": sec.rule_id,
+                        "target": sec.target,
+                        "path": sec.path,
+                        "table_path": sec.table_path,
+                        "precedence": precedence,
+                        "mandatory": mandatory,
+                        "snippet": snippet,
+                        "approx_tokens": sec.approx_tokens,
+                        "dependency_path": dep,
+                    });
+                    (section, repeated)
+                });
+                (rule_obj, sec_obj)
+            };
 
         // Lane A: pack mandatory rules FIRST; record any overflow into unresolved_mandatory.
-        let mut pending_sections: Vec<Value> = Vec::new();
+        let mut sec_queue = VecDeque::new();
         let mandatory_count = mandatory_rules.len();
         for (m_idx, (n, r, reason)) in mandatory_rules.into_iter().enumerate() {
             check_cancelled()?;
-            let (rule_val, sec_val) = build_rule_and_section(n, &r, true, Some(reason));
+            let reason = reason.label();
+            let (rule_val, sec_val) = build_rule_and_section(n, &r, Some(reason));
             let rule_cost = rule_val.to_string().len() + 1;
             let more_mandatory_after = m_idx + 1 < mandatory_count;
             // Under ultra-tight budgets, leave minimal headroom for an unresolved_mandatory
@@ -351,7 +330,7 @@ impl ArchGraph {
             };
             if rule_cost + reserve <= out.remaining && out.push("rules", rule_val) {
                 if let Some(s) = sec_val {
-                    pending_sections.push(s);
+                    sec_queue.push_back(s);
                 }
             } else {
                 // Record unresolved mandatory notice so callers know retrieval is incomplete.
@@ -375,17 +354,16 @@ impl ArchGraph {
 
         // Lane B: interleave relevance-ranked rules, folded sections, templates, compliance, contracts.
         let mut rel_iter = relevance_rules.into_iter();
-        let mut tpl_iter = std::mem::take(&mut lists[1]).into_iter();
-        let mut cmp_iter = std::mem::take(&mut lists[2]).into_iter();
-        let mut ctr_iter = std::mem::take(&mut lists[3]).into_iter();
-        let mut sec_queue: VecDeque<Value> = pending_sections.into();
+        let mut tpl_iter = templates.into_iter();
+        let mut cmp_iter = compliance.into_iter();
+        let mut ctr_iter = contracts.into_iter();
         let mut emitted_sections = 0usize;
         let mut warnings = self.warnings.iter();
 
         // Emit the highest-priority folded section immediately if room permits so tight
         // budgets still expose an expandable section_id.
         if emitted_sections < max_folded_sections
-            && let Some(first_sec) = sec_queue.pop_front()
+            && let Some((first_sec, _)) = sec_queue.pop_front()
             && out.push("sections", first_sec)
         {
             emitted_sections += 1;
@@ -398,7 +376,7 @@ impl ArchGraph {
             for _ in 0..2 {
                 let Some((n, r)) = rel_iter.next() else { break };
                 any = true;
-                let (rule_val, sec_val) = build_rule_and_section(n, &r, false, None);
+                let (rule_val, sec_val) = build_rule_and_section(n, &r, None);
                 if out.push("rules", rule_val)
                     && emitted_sections + sec_queue.len() < max_folded_sections
                     && let Some(s) = sec_val
@@ -407,10 +385,19 @@ impl ArchGraph {
                 }
             }
             if emitted_sections < max_folded_sections
-                && let Some(sec_val) = sec_queue.pop_front()
+                && let Some((sec_val, repeated)) = sec_queue.pop_front()
             {
                 any = true;
-                if out.push("sections", sec_val) {
+                // Keep the first expandable section. If a second compact preview
+                // would repeat a summary, offer that space to the next rule.
+                if repeated
+                    && emitted_sections > 0
+                    && out.remaining > sec_val.to_string().len()
+                    && let Some((n, r)) = rel_iter.next()
+                    && out.push("rules", build_rule_and_section(n, &r, None).0)
+                {
+                    sec_queue.push_front((sec_val, repeated));
+                } else if out.push("sections", sec_val) {
                     emitted_sections += 1;
                 }
             }

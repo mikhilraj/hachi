@@ -116,7 +116,7 @@ impl<'a> Terms<'a> {
     }
 }
 
-pub fn is_dep_task(task_lc: &str) -> bool {
+fn is_dep_task(task_lc: &str) -> bool {
     [
         "depend",
         "import",
@@ -132,7 +132,7 @@ pub fn is_dep_task(task_lc: &str) -> bool {
     .any(|kw| task_lc.contains(kw))
 }
 
-pub fn is_layer_task(task_lc: &str) -> bool {
+fn is_layer_task(task_lc: &str) -> bool {
     [
         "layer",
         "depend",
@@ -150,56 +150,159 @@ pub fn is_layer_task(task_lc: &str) -> bool {
     .iter()
     .any(|kw| task_lc.contains(kw))
 }
-/// Deterministically identify Lane-A mandatory constraints for the resolved selection.
-pub fn mandatory_reason(
-    node: &GraphNode,
-    matched_layers: &BTreeSet<String>,
-    files: &[(String, bool)],
-    task_lc: &str,
-    terms: &[String],
-) -> Option<&'static str> {
-    let is_target_rule = node.target != ARBITER;
-    let path_lc = node.path.to_ascii_lowercase();
-    let id_lc = node.id.to_ascii_lowercase();
 
-    // 1. Direct layer index (_<layer>_layer_rules.toml) for any matched layer.
-    if is_target_rule && !matched_layers.is_empty() {
-        for layer in matched_layers {
-            let marker = format!("_{layer}_layer_rules.toml");
-            if path_lc.ends_with(&marker) {
-                return Some("direct_layer_index");
-            }
+/// Declaration order is the priority when required rules compete for space.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Requirement {
+    LayerDependencies,
+    DirectLayerIndex,
+    ActiveOverride,
+    DependencyOwnership,
+    SafetyCriticalMatch,
+}
+
+impl Requirement {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LayerDependencies => "layer_dependencies",
+            Self::DirectLayerIndex => "direct_layer_index",
+            Self::ActiveOverride => "active_override",
+            Self::DependencyOwnership => "dependency_ownership",
+            Self::SafetyCriticalMatch => "safety_critical_match",
         }
     }
-    // 2. Target layer-dependencies.toml whenever a source file/layer or layer task is active.
-    if is_target_rule
-        && (id_lc == "layer-dependencies" || path_lc.ends_with("/layer-dependencies.toml"))
-        && (!files.is_empty() || !matched_layers.is_empty() || is_layer_task(task_lc))
-    {
-        return Some("layer_dependencies");
+}
+
+/// Resolve task intent and layer filenames once for all rules in scope.
+pub struct TaskRequirements<'a> {
+    layer_indexes: Vec<String>,
+    layers: bool,
+    dependencies: bool,
+    terms: &'a [String],
+}
+
+impl<'a> TaskRequirements<'a> {
+    pub fn new(
+        task: &str,
+        has_files: bool,
+        matched_layers: &BTreeSet<String>,
+        terms: &'a [String],
+    ) -> Self {
+        let task = task.to_lowercase();
+        Self {
+            layer_indexes: matched_layers
+                .iter()
+                .map(|layer| format!("_{layer}_layer_rules.toml"))
+                .collect(),
+            layers: has_files || !matched_layers.is_empty() || is_layer_task(&task),
+            dependencies: is_dep_task(&task),
+            terms,
+        }
     }
-    // 3. Dependency ownership rule when task touches imports/manifests/deps.
-    if is_target_rule
-        && is_dep_task(task_lc)
-        && matches!(
-            id_lc.as_str(),
-            "external-crates" | "external-dependencies" | "external-dependency-wrapping"
-        )
-    {
-        return Some("dependency_ownership");
+
+    pub fn reason(&self, rule: &GraphNode) -> Option<Requirement> {
+        use Requirement::*;
+        let id = rule.id.to_ascii_lowercase();
+        if rule.target != ARBITER {
+            if self.layers {
+                let path = rule.path.to_ascii_lowercase();
+                if self.layer_indexes.iter().any(|index| path.ends_with(index)) {
+                    return Some(DirectLayerIndex);
+                }
+                if id == "layer-dependencies" || path.ends_with("/layer-dependencies.toml") {
+                    return Some(LayerDependencies);
+                }
+            }
+            if self.dependencies
+                && matches!(
+                    id.as_str(),
+                    "external-crates" | "external-dependencies" | "external-dependency-wrapping"
+                )
+            {
+                return Some(DependencyOwnership);
+            }
+        }
+        if rule.path.starts_with("product/overrides/") {
+            return Some(ActiveOverride);
+        }
+        if rule.target == ARBITER && SAFETY_CRITICAL_RULES.contains(&id.as_str()) {
+            let category = rule.category.to_ascii_lowercase();
+            if self
+                .terms
+                .iter()
+                .any(|t| id.contains(t) || category.contains(t))
+            {
+                return Some(SafetyCriticalMatch);
+            }
+        }
+        None
     }
-    // 4. Active product override overriding a stack rule.
-    if node.path.starts_with("product/overrides/") {
-        return Some("active_override");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::Kind;
+
+    #[test]
+    fn mandatory_rules_depend_on_task_scope_and_have_stable_priority() {
+        use Requirement::*;
+        let layers = BTreeSet::from(["domain".to_owned()]);
+        let terms = ["security".to_owned()];
+        let imports = TaskRequirements::new("Import ledger", true, &layers, &terms);
+        let unrelated = TaskRequirements::new("Rename ledger", false, &BTreeSet::new(), &[]);
+        let mut reasons = Vec::new();
+        for (target, path, id, expected) in [
+            (
+                ARBITER,
+                "rules/security.toml",
+                "security-privacy",
+                SafetyCriticalMatch,
+            ),
+            (
+                "sdk",
+                "rules/deps.toml",
+                "external-dependencies",
+                DependencyOwnership,
+            ),
+            (
+                "sdk",
+                "product/overrides/sdk/private.toml",
+                "local",
+                ActiveOverride,
+            ),
+            (
+                "sdk",
+                "rules/_domain_layer_rules.toml",
+                "domain",
+                DirectLayerIndex,
+            ),
+            (
+                "sdk",
+                "rules/layer-dependencies.toml",
+                "layers",
+                LayerDependencies,
+            ),
+        ] {
+            let mut rule = GraphNode::new(Kind::Rule, target, path);
+            rule.id = id.into();
+            assert_eq!(imports.reason(&rule), Some(expected));
+            assert_eq!(
+                unrelated.reason(&rule),
+                (expected == ActiveOverride).then_some(expected)
+            );
+            reasons.push(expected);
+        }
+        reasons.sort();
+        assert_eq!(
+            reasons.iter().map(|r| r.label()).collect::<Vec<_>>(),
+            [
+                "layer_dependencies",
+                "direct_layer_index",
+                "active_override",
+                "dependency_ownership",
+                "safety_critical_match"
+            ]
+        );
     }
-    // 5. Safety-critical cross-target rule directly matched by task terms.
-    if node.target == ARBITER
-        && SAFETY_CRITICAL_RULES.contains(&id_lc.as_str())
-        && terms
-            .iter()
-            .any(|t| id_lc.contains(t) || node.category.to_ascii_lowercase().contains(t))
-    {
-        return Some("safety_critical_match");
-    }
-    None
 }

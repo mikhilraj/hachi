@@ -105,6 +105,71 @@ impl Drop for Repo {
 }
 
 #[test]
+fn task_mandates_survive_a_keyword_match_without_crossing_scope() {
+    let repo = Repo::backend_and_app();
+    for (name, title) in [
+        ("ledger", "Ledger"),
+        ("layer-dependencies", "Boundaries"),
+        ("external-crates", "Libraries"),
+    ] {
+        repo.write(
+            &format!("stack/rust-backend/design-rules/{name}.toml"),
+            &format!("[metadata]\nrule_id='{name}'\ncategory='policy'\n[rule]\nname='{title}'"),
+        );
+    }
+    repo.write(
+        "product/overrides/rust-backend/design-rules/masking.toml",
+        "[metadata]\nrule_id='masking'\ncategory='privacy'\n[rule]\nname='Private'",
+    );
+    repo.write(
+        "stack/app/design-rules/layer-dependencies.toml",
+        "[metadata]\nrule_id='layer-dependencies'",
+    );
+    repo.write(
+        "stack/_cross_target/design-rules/security-privacy.toml",
+        "[metadata]\nrule_id='security-privacy'\nbinds=['app']",
+    );
+    let cache = GraphCache::default();
+    let request = |task: &str, category: Option<&str>, max| {
+        let filter = TaskPackFilter {
+            task,
+            target: Some("rust-backend"),
+            category,
+            max_bytes: Some(max),
+            ..Default::default()
+        };
+        let raw = cache.pack(&repo.0, &filter).unwrap();
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert!(raw.len() <= max);
+        assert_eq!(doc["budget"]["used_bytes"], raw.len());
+        assert_eq!(doc["budget"]["estimated_tokens"], raw.len().div_ceil(4));
+        doc
+    };
+    let task = "Import ledger security";
+    let full = request(task, None, 4096);
+    let rules = full["rules"].as_array().unwrap();
+    assert!(rules.iter().all(|r| r["target"] == "rust-backend"));
+    let ids: Vec<_> = rules
+        .iter()
+        .map(|r| r["rule_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["layer-dependencies", "masking", "external-crates", "ledger"]
+    );
+    assert!(rules[..3].iter().all(|r| r["mandatory"] == true));
+    assert_eq!(rules[3]["mandatory"], false);
+    assert_eq!(full["mandatory_context_complete"], true);
+    let narrow = request(task, Some("privacy"), 4096);
+    assert_eq!(narrow["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(narrow["rules"][0]["rule_id"], "masking");
+    let tight = request(task, None, 1024);
+    assert_eq!(tight["budget"]["truncated"], true);
+    assert_eq!(tight["mandatory_context_complete"], false);
+    assert!(!tight["unresolved_mandatory"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn canonical_nodes_edges_provenance_and_two_hop_frontier() {
     let repo = Repo::new();
     let cache = GraphCache::default();
@@ -3028,5 +3093,57 @@ fn snapshot_edges_preserve_the_exact_serialized_record() {
             Declared
         ),
         r#"[1,2,{"relation":{"OwnsPath":{"root":"src/","layer":"domain"}},"provenance":"declared"}]"#
+    );
+}
+
+#[test]
+fn compact_pack_prefers_a_distinct_rule_over_a_repeated_summary() {
+    let repo = Repo::backend_and_app();
+    for id in [
+        "layer-dependencies",
+        "external-crates",
+        "storage-integrity",
+        "storage-retention",
+        "storage-migration",
+    ] {
+        repo.write(
+            &format!("stack/rust-backend/design-rules/policy/{id}.toml"),
+            &format!(
+                "[metadata]\nrule_id='{id}'\ncategory='policy'\n[rule]\nname='{id}'\ndescription='Keep storage state consistent across transactions and check every boundary before writing.'"
+            ),
+        );
+    }
+    let cache = GraphCache::default();
+    let filter = TaskPackFilter {
+        task: "Check storage and layer dependencies",
+        target: Some("rust-backend"),
+        max_bytes: Some(3600),
+        ..Default::default()
+    };
+    let pack = cache.pack(&repo.0, &filter).unwrap();
+    let doc: Value = serde_json::from_str(&pack).unwrap();
+    assert_eq!(doc["mandatory_context_complete"], true);
+    assert_eq!(doc["budget"]["used_bytes"], pack.len());
+    assert!(pack.len() <= 3600);
+    assert_eq!(doc["rules"].as_array().unwrap().len(), 5);
+    assert_eq!(doc["sections"][0]["rule_id"], "layer-dependencies");
+    assert_eq!(doc["rules"][1]["rule_id"], "external-crates");
+    let id = doc["rules"][1]["section_ids"][0].as_str().unwrap();
+    let expanded = cache
+        .expand_sections(&repo.0, &[id.into()], doc["snapshot_id"].as_str(), None)
+        .unwrap();
+    let section: Value = serde_json::from_str(&expanded).unwrap();
+    assert_eq!(section["sections"][0]["section_id"], id);
+
+    // A different preview still contributes information in a tight pack.
+    repo.write(
+        "stack/rust-backend/design-rules/policy/external-crates.toml",
+        "[metadata]\nrule_id='external-crates'\ncategory='policy'\n[rule]\nsummary='Storage libraries'\ndescription='Storage dependencies and storage checks'",
+    );
+    let pack = cache.pack(&repo.0, &filter).unwrap();
+    let doc: Value = serde_json::from_str(&pack).unwrap();
+    assert_eq!(
+        doc["sections"][1]["snippet"],
+        "Storage dependencies and storage checks"
     );
 }
