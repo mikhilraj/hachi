@@ -5,6 +5,7 @@ mod owners;
 
 pub use c_lib::c_lib_problem;
 pub use owners::{header_problem, owner_problem};
+use shared_architecture_domain::layers::Layer;
 
 pub fn native_target(target: &str) -> bool {
     matches!(
@@ -14,10 +15,7 @@ pub fn native_target(target: &str) -> bool {
 }
 
 pub fn is_layer(name: &str) -> bool {
-    matches!(
-        name,
-        "domain" | "application" | "infrastructure" | "api" | "presentation"
-    )
+    Layer::parse(name).is_some()
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -123,15 +121,10 @@ pub fn module_problem(
             format!("SDK kernel must not depend on module '{spelling}'")
         });
     }
-    if matches!(
-        (src, dst),
-        (
-            "domain",
-            "application" | "infrastructure" | "presentation" | "api"
-        ) | ("application", "infrastructure" | "presentation" | "api")
-            | ("infrastructure", "presentation" | "api")
-            | ("api" | "presentation", "domain" | "infrastructure")
-    ) {
+    if let (Some(source), Some(dest)) = (Layer::parse(src), Layer::parse(dst))
+        && source != dest
+        && !source.allows(dest)
+    {
         let family = if goose {
             "S-81/S-82/S-83 Goose"
         } else if target.starts_with("cpp-") {

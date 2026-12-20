@@ -193,3 +193,69 @@ fn shipped_layouts_resolve_to_their_owning_target_and_layer() {
     }
     assert_eq!(folders, rules.roots.values().cloned().collect());
 }
+
+#[test]
+fn every_target_publishes_its_dependency_policy() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    let rules = parse(REPO, LAYOUT).unwrap();
+    assert_eq!(
+        rules.module_policy,
+        boundaries_domain::registry::ModulePolicy::DddV1
+    );
+    for target in rules.edges.keys() {
+        let (file, id) = match target.as_str() {
+            "_cross_target" => ("organization/monorepo-layout.toml", "monorepo-layout"),
+            "graphics" => ("layer-dependencies.toml", "layer-dependencies"),
+            _ => (
+                "_cross_cutting/layer-dependencies.toml",
+                "layer-dependencies",
+            ),
+        };
+        let path = root.join(target).join("design-rules").join(file);
+        let doc: Table = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .parse()
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let meta = &doc["metadata"];
+        assert_eq!(meta["rule_id"].as_str(), Some(id), "{target}");
+        assert_eq!(meta["severity"].as_str(), Some("error"), "{target}");
+        if target == "_cross_target" || meta.get("binds").is_some() {
+            let bound: BTreeSet<_> = meta["binds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let expected = if target == "_cross_target" {
+                rules.edges.keys().map(String::as_str).collect()
+            } else {
+                BTreeSet::from([target.as_str()])
+            };
+            assert_eq!(bound, expected, "{target}");
+        }
+    }
+}
+
+#[test]
+fn graphics_feature_owners_match_workspace_members() {
+    use shared_architecture_domain::layers::GRAPHICS_OWNERS;
+    let workspace: Table =
+        include_str!("../../../../../../graphics/folder-structures/workspace.toml")
+            .parse()
+            .unwrap();
+    // Shared capabilities and the composition roots outside crates/ are not features.
+    // The reserved Metal member is a valid owner even before adoption.
+    let actual: BTreeSet<_> = workspace["members"]
+        .as_table()
+        .unwrap()
+        .values()
+        .filter_map(|m| m["path"].as_str().unwrap().strip_prefix("graphics/crates/"))
+        .filter(|path| !path.starts_with("shared/"))
+        .map(|path| path.trim_end_matches('/').split_once('/').unwrap())
+        .collect();
+    let expected = GRAPHICS_OWNERS
+        .iter()
+        .flat_map(|&(owner, layers)| layers.iter().map(move |&layer| (owner, layer)))
+        .collect();
+    assert_eq!(actual, expected);
+}

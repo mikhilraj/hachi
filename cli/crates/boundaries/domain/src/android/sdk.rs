@@ -1,5 +1,6 @@
 //! S-68. Match complete project identities before applying the layer matrix.
 use super::config;
+use shared_architecture_domain::layers::Layer;
 
 const KERNEL: &str = ":sdk:kernel";
 const RUNTIME: &str = ":sdk:runtime";
@@ -9,13 +10,14 @@ pub(super) const FFI: &str = ":sdk:shared:ffi:infrastructure";
 const KEYSTORE: &str = ":sdk:shared:keystore:infrastructure";
 
 #[derive(Clone, Copy)]
-struct Layer<'a> {
+struct ProjectLayer<'a> {
     shared: bool,
     owner: &'a str,
     name: &'a str,
+    role: Layer,
 }
 
-fn layer(project: &str) -> Option<Layer<'_>> {
+fn layer(project: &str) -> Option<ProjectLayer<'_>> {
     let (module, name) = project.strip_prefix(":sdk:")?.rsplit_once(':')?;
     let shared = module.starts_with("shared:");
     let owner = module.strip_prefix("shared:").unwrap_or(module);
@@ -24,14 +26,15 @@ fn layer(project: &str) -> Option<Layer<'_>> {
             owner,
             "" | "shared" | "kernel" | "runtime" | "testing" | "testing-android" | "fixture"
         )
-        || !matches!(name, "domain" | "application" | "infrastructure" | "api")
+        || name == "presentation"
     {
         return None;
     }
-    Some(Layer {
+    Some(ProjectLayer {
         shared,
         owner,
         name,
+        role: Layer::parse(name)?,
     })
 }
 
@@ -63,7 +66,7 @@ pub(super) fn public(project: &str) -> bool {
     matches!(project, KERNEL | RUNTIME | COMMON) || feature_api(project)
 }
 
-fn allowed_shared(source: Layer<'_>, to: &str) -> bool {
+fn allowed_shared(source: ProjectLayer<'_>, to: &str) -> bool {
     if to == KERNEL {
         return true;
     }
@@ -92,7 +95,7 @@ fn allowed_shared(source: Layer<'_>, to: &str) -> bool {
     }
 }
 
-fn allowed_feature(from: Layer<'_>, dep: Layer<'_>) -> bool {
+fn allowed_feature(from: ProjectLayer<'_>, dep: ProjectLayer<'_>) -> bool {
     if !dep.shared {
         return true;
     }
@@ -203,16 +206,7 @@ pub(super) fn validate(from: &str, to: &str, cfg: &str, out: &mut Vec<String>) {
                         "cross-module SDK edge {from} -> {to} is forbidden (S-68)"
                     ));
                 }
-                if !matches!(
-                    (source.name, dest.name),
-                    ("domain", "domain")
-                        | ("application", "domain" | "application")
-                        | (
-                            "infrastructure",
-                            "domain" | "application" | "infrastructure"
-                        )
-                        | ("api", "application" | "api")
-                ) {
+                if source.role != dest.role && !source.role.allows(dest.role) {
                     out.push(format!(
                         "forbidden SDK DDD layer edge {} -> {} ({from} -> {to}; S-68)",
                         source.name, dest.name
