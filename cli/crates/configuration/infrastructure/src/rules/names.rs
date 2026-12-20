@@ -189,6 +189,9 @@ pub fn literal_names(ctx: &Context<'_>) -> Report {
         report.summary = "the word lists could not be read in full".into();
         return report;
     };
+    // A delimiter-free search can skip files without any candidate. Keep
+    // the original delimiter and capture rules for all matching lines.
+    let candidates = Regex::new(&format!(r"(?i:{alternatives})")).ok();
     let mut hits = Vec::new();
     let mut scanned = 0;
     for (path, text) in data::walk(ctx) {
@@ -215,7 +218,7 @@ pub fn literal_names(ctx: &Context<'_>) -> Report {
             continue;
         }
         scanned += 1;
-        if !pattern.is_match(text) {
+        if !candidates.as_ref().unwrap_or(&pattern).is_match(text) {
             continue;
         }
         let exempt = exemptions(ctx, path);

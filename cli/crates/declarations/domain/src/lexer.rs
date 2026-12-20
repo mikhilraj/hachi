@@ -4,12 +4,63 @@ use crate::model::{Language, Snippet};
 use std::ops::Index;
 
 #[derive(Default, Clone, Copy)]
-struct Token<'a> {
+struct Token<'a, N = usize> {
     word: &'a str,
-    at: usize,
-    line: usize,
-    pair: usize,
-    parent: usize,
+    at: N,
+    line: N,
+    pair: N,
+    parent: N,
+}
+
+/// The cross-file index retains every sample until references are checked.
+/// Use short coordinates only where the whole snippet fits. Large snippets
+/// retain native-width offsets and the lexer never has to split an input.
+enum Storage<'a> {
+    Small(Box<[Token<'a, u16>]>),
+    Wide(Box<[Token<'a>]>),
+}
+
+impl<'a> Storage<'a> {
+    fn new(items: Vec<Token<'a>>, bytes: usize) -> Self {
+        // Each token consumes at least one byte. Line numbers start at one
+        // and cannot exceed the number of bytes plus one.
+        if bytes >= u16::MAX as usize {
+            return Self::Wide(items.into_boxed_slice());
+        }
+        Self::Small(
+            items
+                .into_iter()
+                .map(|token| Token {
+                    word: token.word,
+                    at: token.at as u16,
+                    line: token.line as u16,
+                    pair: token.pair as u16,
+                    parent: token.parent as u16,
+                })
+                .collect(),
+        )
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(items) => items.len(),
+            Self::Wide(items) => items.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<Token<'a>> {
+        match self {
+            Self::Small(items) => items.get(i).map(|token| Token {
+                word: token.word,
+                at: token.at.into(),
+                line: token.line.into(),
+                pair: token.pair.into(),
+                parent: token.parent.into(),
+            }),
+            Self::Wide(items) => items.get(i).copied(),
+        }
+    }
 }
 
 /// Unicode character properties supplied by the syntax adapter.
@@ -22,11 +73,12 @@ pub struct Tokens<'a> {
     unicode: IdentifierRules,
     pub source: &'a Snippet,
     pub lang: Language,
-    items: Box<[Token<'a>]>,
+    items: Storage<'a>,
 }
 
 impl Index<usize> for Tokens<'_> {
     type Output = str;
+    #[inline]
     fn index(&self, i: usize) -> &str {
         self.items.get(i).map_or("", |t| t.word)
     }
@@ -554,27 +606,32 @@ impl<'a> Tokens<'a> {
             source,
             lang,
             unicode,
-            items: items.into_boxed_slice(),
+            items: Storage::new(items, text.len()),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.items.len() == 1
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.items.len()
     }
+    #[inline]
     pub fn pos(&self, i: usize) -> usize {
         self.items.get(i).map_or(self.source.text.len(), |t| t.at)
     }
+    #[inline]
     pub fn pair(&self, i: usize) -> usize {
         self.items.get(i).map_or(0, |t| t.pair)
     }
     pub fn after(&self, i: usize) -> usize {
         self.pair(i).max(i) + 1
     }
+    #[inline]
     pub fn parent(&self, i: usize) -> usize {
         self.items.get(i).map_or(0, |t| t.parent)
     }
+    #[inline]
     pub fn line(&self, i: usize) -> usize {
         self.items.get(i).map_or(0, |t| t.line)
     }

@@ -240,3 +240,25 @@ fn static_calls_ignore_trivia_after_member_access() {
         assert_eq!(calls, [code.rfind("Make").unwrap()], "{code}");
     }
 }
+
+#[test]
+fn token_coordinates_survive_the_short_and_wide_storage_boundary() {
+    for bytes in [u16::MAX as usize - 1, u16::MAX as usize, 80_000] {
+        let prefix = "\n".repeat(bytes - 3);
+        let sample = snippet("rust", &format!("{prefix}(x)"));
+        let tokens = Tokens::new(&sample, crate::input::IDENTIFIERS);
+        assert_eq!(tokens.len(), 4);
+        assert_eq!(tokens.line(2), prefix.len() + 1);
+        assert_eq!(tokens.pos(2), prefix.len() + 1);
+        assert_eq!(tokens.parent(2), 1);
+        assert_eq!(tokens.pair(3), 1);
+        assert_eq!(&tokens[2], "x");
+    }
+    let prefix = ";".repeat(70_000);
+    let sample = snippet("rust", &format!("{prefix}(x)"));
+    let tokens = Tokens::new(&sample, crate::input::IDENTIFIERS);
+    let open = prefix.len() + 1;
+    assert_eq!(tokens.pair(open), open + 2);
+    assert_eq!(tokens.parent(open + 1), open);
+    assert_eq!(tokens.pair(open + 2), open);
+}

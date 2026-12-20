@@ -134,22 +134,35 @@ pub(crate) fn strings<'a>(item: &'a Item, key: &'a str, out: &mut Vec<(&'a str, 
 }
 
 pub(crate) fn find<'a>(root: &'a Item, key: &str) -> Vec<(String, &'a Item)> {
-    fn visit<'a>(item: &'a Item, key: &str, prefix: &str, hits: &mut Vec<(String, &'a Item)>) {
-        for (k, v) in item.entries() {
-            let name = format!("{prefix}{k}");
-            if key == k {
-                hits.push((name.clone(), v));
+    // Reuse one path buffer for the walk. Most nodes are scalars and almost
+    // none have the requested key, so only materialize paths for actual hits.
+    fn visit<'a>(item: &'a Item, key: &str, path: &mut String, hits: &mut Vec<(String, &'a Item)>) {
+        use std::fmt::Write;
+        let start = path.len();
+        if let Some(table) = item.as_table_like() {
+            for (name, value) in table.iter() {
+                if name == key {
+                    hits.push((format!("{path}{name}"), value));
+                }
+                if value.is_table_like() || value.is_array() || value.is_array_of_tables() {
+                    path.push_str(name);
+                    path.push('.');
+                    visit(value, key, path, hits);
+                    path.truncate(start);
+                }
             }
-            visit(v, key, &format!("{name}."), hits);
-        }
-        if let Some(values) = item.list() {
-            for (i, v) in values.into_iter().enumerate() {
-                visit(v, key, &format!("{prefix}[{i}]."), hits);
+        } else if item.is_array() || item.is_array_of_tables() {
+            for (i, value) in (0..).map_while(|i: usize| item.get(i)).enumerate() {
+                if value.is_table_like() || value.is_array() || value.is_array_of_tables() {
+                    write!(path, "[{i}].").unwrap();
+                    visit(value, key, path, hits);
+                    path.truncate(start);
+                }
             }
         }
     }
     let mut hits = Vec::new();
-    visit(root, key, "", &mut hits);
+    visit(root, key, &mut String::new(), &mut hits);
     hits
 }
 
@@ -222,4 +235,39 @@ pub(crate) fn walk<'a>(ctx: &Context<'a>) -> Vec<(&'a str, &'a str)> {
         (ctx.app_files.contains(path), parts, name)
     });
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::Document;
+
+    #[test]
+    fn finding_keys_preserves_array_indices_and_sibling_paths() {
+        let doc = Document::parse(
+            r#"
+            steps = [[1, { "c\u006fde" = "A" }], [{code = "B"}]]
+            [[jobs]]
+            code = "C"
+            [[jobs]]
+            next.code = "D"
+        "#
+            .to_owned(),
+        )
+        .unwrap();
+        let hits = find(doc.as_item(), "code");
+        let paths = hits
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                ("steps.[0].[1].code", "A"),
+                ("steps.[1].[0].code", "B"),
+                ("jobs.[0].code", "C"),
+                ("jobs.[1].next.code", "D"),
+            ]
+        );
+    }
 }

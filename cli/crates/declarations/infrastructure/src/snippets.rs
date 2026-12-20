@@ -70,11 +70,15 @@ fn manifest(code: &str, path: &str, key: &str) -> bool {
     first.starts_with('<')
         || first.starts_with("// swift-tools-version")
         || first.starts_with("package.swift")
-        || (re!(r"(?m)^\s*plugins\s*\{").is_match(code) && re!(r"\bid\s*\(").is_match(code))
+        || (code.contains("plugins")
+            && re!(r"(?m)^\s*plugins\s*\{").is_match(code)
+            && re!(r"\bid\s*\(").is_match(code))
         || (code.contains("implementation") && re!(r"(?m)^\s*dependencies\s*\{").is_match(code))
-        || re!(r"(?m)^\s*-(?:keep|keepclassmembers|dontwarn|assumenosideeffects)\b").is_match(code)
-        || re!(r"^(?://|#|/\*)\s*[\w./-]+\.\w+$").is_match(&first)
-            && MANIFEST_SUFFIXES.iter().any(|ext| first.ends_with(ext))
+        || (re!(r"-(?:keep|dontwarn|assumenosideeffects)").is_match(code)
+            && re!(r"(?m)^\s*-(?:keep|keepclassmembers|dontwarn|assumenosideeffects)\b")
+                .is_match(code))
+        || MANIFEST_SUFFIXES.iter().any(|ext| first.ends_with(ext))
+            && re!(r"^(?://|#|/\*)\s*[\w./-]+\.\w+$").is_match(&first)
 }
 
 struct Field<'a> {
@@ -376,6 +380,11 @@ fn normalize(sample: &Sample<'_>, lines: &mut [(usize, usize)]) -> (String, usiz
     (result, count)
 }
 
+fn has_excerpt_marker(body: &str) -> bool {
+    re!(r"(?i)\.\.\.|…|excerpt|this example shows|every other").is_match(body)
+        && re!(r"(?im)^\s*(?://|#|\*)?\s*(?:\.\.\.|…)\s*$|/\*\s*(?:…|\.\.\.)\s*\*/|\bexcerpt\b|\bthis example shows\b|\bevery other\b").is_match(body)
+}
+
 pub(super) fn extract(
     path: &str,
     source: &str,
@@ -422,14 +431,22 @@ pub(super) fn extract(
         {
             continue;
         }
-        let body = field.body.replace("\r\n", "\n").replace('\r', "\n");
-        let samples = samples(&body, key, explicit(key, segments, &body), languages);
+        let normalized;
+        let body = if field.body.contains('\r') {
+            normalized = field.body.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized
+        } else {
+            field.body
+        };
+        let samples = samples(body, key, explicit(key, segments, body), languages);
         if samples.is_empty() {
             continue;
         }
         let wrong=field.keys.iter().any(|s|re!(r"(?i)(?:^|[_.-])(bad|wrong|incorrect|anti[_-]?patterns?|avoid|forbidden|not_recommended)(?:$|[_.-])").is_match(s))
             || re!(r"(?i)❌|(?://|#)\s*(?:BAD|WRONG)\b|\bBAD EXAMPLE\b").is_match(&body[..body.match_indices('\n').nth(5).map_or(body.len(),|(at,_)|at)]);
-        let excerpt=re!(r"(?im)^\s*(?://|#|\*)?\s*(?:\.\.\.|…)\s*$|/\*\s*(?:…|\.\.\.)\s*\*/|\bexcerpt\b|\bthis example shows\b|\bevery other\b").is_match(&body);
+        // Most bodies contain none of the literal markers. Test the cheap
+        // alternatives before matching full lines and Unicode word boundaries.
+        let excerpt = has_excerpt_marker(body);
         let mut line_map = None;
         for sample in samples {
             if inventory && (wrong || sample.language != Some("rust")) {

@@ -149,7 +149,12 @@ impl Stats {
             self.lossy += usize::from(ctx.lossy.contains(path));
             self.scanned += 1;
             let modules = module_lines(ctx, path, text, &vocab.names);
+            let scan_modules = vocab
+                .module_names
+                .as_ref()
+                .is_none_or(|re| re.is_match(text));
             if modules.is_empty()
+                && !(scan_modules && vocab.modules.may_match(text))
                 && !vocab.base.may_match(text)
                 && !vocab.hard.may_match(text)
                 && !vocab.weak.may_match(text)
@@ -162,6 +167,9 @@ impl Stats {
                 let number = i + 1;
                 let mut module = false;
                 vocab.base.hits(line, &mut hits)?;
+                if scan_modules {
+                    vocab.modules.hits(line, &mut hits)?;
+                }
                 vocab.hard.hits(line, &mut hits)?;
                 let mut keep = |term: &str, found: &str| {
                     record(&mut self.words, term);

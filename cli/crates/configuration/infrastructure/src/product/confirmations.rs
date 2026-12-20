@@ -40,6 +40,11 @@ pub fn confirm_markers(ctx: &Context<'_>) -> Report {
         {
             continue;
         }
+        // A whole-file miss rules out every individual line. A match can
+        // span lines, so confirm it using the original line-level rules.
+        if !MARKER.is_match(source) {
+            continue;
+        }
         let before = markers;
         for (index, line) in source.lines().enumerate() {
             if !MARKER.is_match(line) {

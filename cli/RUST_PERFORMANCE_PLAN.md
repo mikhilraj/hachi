@@ -61,3 +61,17 @@ Each run starts one process directly at the gate. This excludes pin resolution, 
 | `--binds rust-backend`, warm | 30 | 18.047 / 23.640 s | 0.026 / 0.089 s | 17.686 / 0.019 s | 214.3 / 11.7 MiB |
 
 All 80 binding outputs matched at 6,015 bytes each. The binding path skips most of the work in a full check. Its timing applies only to that query.
+
+## Native configuration and declaration checks
+
+A second comparison used the same archive of `2468932c` for both release binaries. It contained 6,569 files including 5,988 TOML inputs. Each mode ran in 20 alternating pairs, with a new process per sample. These timings cover the native worker and exclude supervisor startup. The default run took place later under a lighter host load. Compare each row with its own baseline.
+
+| Library example | Median wall time | p95 wall time | Median CPU time | Median peak RSS |
+|---|---:|---:|---:|---:|
+| Default | 4.33 → 2.13 s | 5.35 → 3.31 s | 7.74 → 3.01 s | 470 → 419 MiB |
+| `--todo` | 5.57 → 2.56 s | 7.30 → 4.29 s | 9.37 → 3.47 s | 472 → 419 MiB |
+| `--all` | 5.27 → 2.89 s | 6.69 → 3.34 s | 8.91 → 3.85 s | 472 → 420 MiB |
+
+The optimized worker reuses one buffer to walk TOML paths and skips expensive searches when a required literal is absent. It stores compact token positions for snippets shorter than 65,535 bytes and uses native-width positions for larger inputs. Two exploratory probes showed higher CPU use during declaration resolution with compact positions. Faster extraction and configuration checks offset this cost across each full run.
+
+All 60 pairs had identical stdout, stderr and exit status. The alternate application and failing cases also matched. A separate supervised CLI check with only Git on the executable search path compared the integrated change on `1d3959f8` and the final script-era archive `56b5e3b3`. The full, onboarding and binding reports matched their respective baselines. Module, boundary and identity checks passed on both archives.

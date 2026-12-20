@@ -387,3 +387,24 @@ fn generation_lists_literal_name_exclusions_and_requires_keys_in_product_data() 
     assert!(data.contains("root of the referenced product data file"));
     assert!(!data.contains("or the rule"));
 }
+
+#[test]
+fn module_names_keep_literal_and_decoded_matches_in_order() {
+    snapshot(
+        &[
+            (
+                "product/vocabulary.toml",
+                "[words]\nlist=[]\n[patterns]\nlist=[]",
+            ),
+            (MANIFEST, "[[modules]]\nname='a.b'"),
+            ("a.md", "crates/a.b/ and crates/axb/"),
+            ("b.toml", r#"module = "a\u002eb""#),
+        ],
+        |ctx| {
+            let report = product_words(&ctx);
+            assert_eq!(report.failures.len(), 2, "{:?}", report.failures);
+            assert!(report.failures[0].contains("a.md:1: \"crates/a.b/\""));
+            assert!(report.failures[1].contains("b.toml:1: \"a.b\""));
+        },
+    );
+}

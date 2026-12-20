@@ -26,8 +26,15 @@ pub fn citation_at(line: &str, start: usize) -> Option<&str> {
 }
 
 pub fn citations(text: &str) -> impl Iterator<Item = &str> {
-    text.match_indices(['P', 'S', 'L'])
-        .filter_map(|(start, _)| citation_at(text, start))
+    // One ASCII delimiter lets the string search skip runs of ordinary prose.
+    // Validate the preceding byte before treating it as a UTF-8 boundary.
+    text.match_indices('-').filter_map(|(dash, _)| {
+        let start = dash.checked_sub(1)?;
+        if !text.is_char_boundary(start) {
+            return None;
+        }
+        citation_at(text, start)
+    })
 }
 
 pub fn example_app(path: &str) -> bool {
@@ -125,4 +132,18 @@ pub fn snake_filename(name: &str) -> String {
     }
     file.push_str(".rs");
     file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn citations_keep_utf8_boundaries_and_ignore_non_ids() {
+        let text = "- é-1 αL-1 S-42_X aP-10 x-S-2 🐱-3 P-4";
+        assert_eq!(
+            citations(text).collect::<Vec<_>>(),
+            ["L-1", "S-42", "S-2", "P-4"]
+        );
+    }
 }

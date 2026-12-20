@@ -128,24 +128,24 @@ impl Patterns {
         );
     }
 
-    fn modules(&mut self, names: &BTreeSet<&str>, result: &mut Report) {
+    fn add_modules(&mut self, names: &BTreeSet<&str>, result: &mut Report) -> Option<Regex> {
         if names.is_empty() {
-            return;
+            return None;
         }
         let mut names: Vec<_> = names.iter().copied().collect();
         names.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let alternatives = names.into_iter().map(escape).collect::<Vec<_>>().join("|");
-        use Boundary::*;
+        use Boundary::{Both, Left, RightHyphen};
         for (pattern, boundary) in [
             (r"crates/(?:%s)/", Left),
             (r"backend/crates/(?:%s)", Both),
             (r"sdk/crates/(?:%s)", Both),
-            (r":sdk:(?:%s):", None),
+            (r":sdk:(?:%s):", Boundary::None),
             (r":feature:(?:%s)", RightHyphen),
             (r"feature/(?:%s)/", Left),
             (
                 r#"(?m)(?:^|[,{.])[ \t]*(?:module|\{module\}|"module"|'module')[ \t]*=[ \t]*["'](?:%s)["']"#,
-                None,
+                Boundary::None,
             ),
         ] {
             self.generated(
@@ -155,6 +155,9 @@ impl Patterns {
                 result,
             );
         }
+        // Every generated expression contains a literal module name.
+        // If the prefilter cannot be built, keep the full pattern checks.
+        Regex::new(&alternatives).ok()
     }
 
     fn phrases(&mut self, values: Vec<&str>, result: &mut Report) {
@@ -362,6 +365,8 @@ fn spellings(word: &str) -> BTreeSet<String> {
 #[derive(Default)]
 pub(super) struct Vocabulary<'a> {
     pub base: Patterns,
+    pub modules: Patterns,
+    pub module_names: Option<Regex>,
     pub hard: Patterns,
     pub weak: Patterns,
     pub names: BTreeSet<&'a str>,
@@ -393,7 +398,7 @@ impl<'a> Vocabulary<'a> {
                 vocab.names.insert(name);
             }
         }
-        vocab.base.modules(&vocab.names, result);
+        vocab.module_names = vocab.modules.add_modules(&vocab.names, result);
         vocab
     }
 
