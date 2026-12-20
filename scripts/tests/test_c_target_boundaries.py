@@ -71,6 +71,26 @@ class CTargetBoundaries(unittest.TestCase):
         files["c-sdk/modules/books/domain/item.h"] = '#include <demo/kernel/sdk.h>\n'
         self.check(files, failures)
 
+    def test_sdk_same_layer_dependencies(self):
+        files, failures = {}, []
+        for layer, allowed, wrong in (("api", "shared/common", "shared/core"),
+                                      ("application", "shared/core", "shared/common")):
+            for owner in ("books", "shared/books"):
+                base = f"c-sdk/modules/{owner}/{layer}"
+                header, links = f"{base}/book.h", f"{base}/CMakeLists.txt"
+                files[header] = files[links] = ""
+                for line, peer in enumerate((owner, allowed, wrong, "loans"), 1):
+                    item = f"{peer}/{layer}/item.h"
+                    files[f"c-sdk/modules/{item}"] = ""
+                    files[header] += f'#include <{item}>\n'
+                    src = owner.replace("/", "_")
+                    dst = peer.replace("/", "_")
+                    files[links] += f"target_link_libraries({src}_{layer} PRIVATE {dst}_{layer})\n"
+                    if peer in (wrong, "loans"):
+                        for path in (header, links):
+                            failures.append(f"{path}:{line}: forbidden cross-module dependency {owner} -> {peer}")
+        self.check(files, failures)
+
     def test_includes_and_links_obey_the_same_matrix(self):
         files, failures = {}, []
         for target in ("c-runtime", "c-sdk", "c-backend"):

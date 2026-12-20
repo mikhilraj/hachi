@@ -9735,6 +9735,14 @@ native_edge() {
     *)
       if [[ "$location" == c-* && -n "$from" && "$from" != shared/* && "$to" != shared/* && "$from" != "$to" ]]; then
         violation "$location: forbidden cross-module dependency $from -> $to via '$spelling' (S-78..S-80)"
+      elif [[ ( "$location" == c-sdk/* || "$location" == cpp-sdk/* ) &&
+              -n "$from" && "$from" != "$to" && "$src" == "$dep" ]]; then
+        # Only the SDK's common API and core application are shared across peers.
+        case "$src:$to" in
+          api:shared/common|application:shared/core) ;;
+          api:*|application:*)
+            violation "$location: forbidden cross-module dependency $from -> $to via '$spelling' ($src, S-76/S-79)" ;;
+        esac
       fi ;;
   esac
 }
