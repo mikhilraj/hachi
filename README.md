@@ -349,6 +349,17 @@ to source-only generation. Some targets need product templates for rendering. Se
 
 See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for the complete per-target directory index and monorepo layout map.
 
+From the repository root, use the Rust workspace tools to refresh the maps, check for
+stale pages, or preview the explorer at <http://127.0.0.1:8765/>. The preview reads
+only registered target files and the generated maps. Restart it after adding or
+removing a source file.
+
+```sh
+cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- structures --stack-root .
+cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- structures --stack-root . --check
+cargo run --locked --manifest-path cli/Cargo.toml -p hachi-devtools -- serve --stack-root .
+```
+
 ---
 
 <a id="documentation--explorers"></a>
