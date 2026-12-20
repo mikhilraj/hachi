@@ -357,3 +357,33 @@ fn global_flags_and_comments_preserve_boundaries_and_captures() {
         );
     }
 }
+
+#[test]
+fn generation_lists_literal_name_exclusions_and_requires_keys_in_product_data() {
+    let guide = include_str!("../../../../../_blueprints/GENERATION.md");
+    let row = |number: usize, check: &str| {
+        let prefix = format!("| {number} |");
+        guide
+            .lines()
+            .find(|line| line.starts_with(&prefix) && line.contains(check))
+            .unwrap()
+    };
+    let names = row(6, "literal-names");
+    for entry in [
+        "config/",
+        "product/",
+        "_blueprints/",
+        "scripts/",
+        "cli/",
+        "skills/",
+        "hachi.toml",
+        "contracts.toml",
+        "product/contracts/providers.toml",
+        "provider_words",
+    ] {
+        assert!(names.contains(entry), "missing {entry} in {names}");
+    }
+    let data = row(14, "data-refs");
+    assert!(data.contains("root of the referenced product data file"));
+    assert!(!data.contains("or the rule"));
+}

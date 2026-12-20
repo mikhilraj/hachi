@@ -186,3 +186,20 @@ pub fn provider_words(ctx: &Context<'_>, result: &mut Report) -> (Vec<String>, S
     let filled = words.is_empty() && fill_marked(ctx, FILE, "provider_words");
     (words, source, filled)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn aligned_compliance_table_and_indented_example() {
+        let table = "Rule ID | File\n:--|--:\nunknown | bad.toml";
+        assert_eq!(
+            super::rows(table).collect::<Vec<_>>(),
+            [(3, "unknown".into(), "bad.toml".into())]
+        );
+        let code = table
+            .lines()
+            .map(|line| format!("    {line}\n"))
+            .collect::<String>();
+        assert!(super::rows(&code).next().is_none());
+    }
+}

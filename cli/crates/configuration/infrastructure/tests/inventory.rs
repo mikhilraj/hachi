@@ -237,3 +237,7 @@ fn example_links_must_stay_with_their_own_product() {
             .any(|e| e.contains("examples/again: is a symbolic link"))
     );
 }
+
+#[cfg(unix)]
+#[path = "inventory/manifest.rs"]
+mod manifest;

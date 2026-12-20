@@ -240,3 +240,31 @@ impl Plan {
         todo
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::failure_step;
+    use crate::data::resolve;
+    use configuration_domain::references::anchor;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn config_anchors_resolve_to_the_same_stack_and_product() {
+        let planned = BTreeMap::from([("product/product.toml".into(), 3)]);
+        for prefix in [".hachi/", ".code-generation-config/"] {
+            for path in [
+                "product/contracts/accounts.toml",
+                "stack/rust-sdk/design-rules/api.toml",
+            ] {
+                let reference = format!("{prefix}{path}");
+                assert_eq!(anchor(&reference), Some(path));
+                assert_eq!(
+                    resolve("other/sub/rule.toml", &reference).as_deref(),
+                    Some(path.trim_start_matches("stack/"))
+                );
+            }
+            let failure = format!("{prefix}product/product.toml: invalid");
+            assert_eq!(failure_step(&failure, &planned), Some(3));
+        }
+    }
+}

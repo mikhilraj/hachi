@@ -282,3 +282,28 @@ fn normalized_routes_cannot_alias_stack_endpoints() {
         },
     );
 }
+
+#[test]
+fn detached_and_indented_decision_rows_are_not_evidence() {
+    let path = DECISIONS_FILES[1];
+    for indent in ["    ", "\t", ""] {
+        let text = format!(
+            "| ID | Answer |\n|---|---|\n\n{indent}| P-{} | x | x | x | confirm-later |\n",
+            9
+        );
+        fixture(&[(path, &text)], |ctx| {
+            assert!(ledger_rows(ctx, path).unwrap().is_empty())
+        });
+    }
+}
+
+#[test]
+fn stack_history_allows_row_groups_but_not_code() {
+    let path = DECISIONS_FILES[0];
+    let text =
+        "| ID | Answer |\n|---|---|\n| L-01 | a |\n\n| L-03 | b |\n\n    | L-05 | example |\n";
+    fixture(&[(path, text)], |ctx| {
+        let rows = ledger_rows(ctx, path).unwrap();
+        assert_eq!(rows.keys().collect::<Vec<_>>(), ["L-01", "L-03"]);
+    });
+}

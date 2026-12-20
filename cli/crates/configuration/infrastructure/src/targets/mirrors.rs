@@ -216,3 +216,45 @@ pub fn mirrors(ctx: &Context<'_>) -> Report {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Context, normalized};
+    use crate::context::Document;
+
+    #[test]
+    fn dotted_inline_and_quoted_mirror_keys_preserve_ownership_and_other_values() {
+        let path = "rust-backend/code-structures/rust/shared/_template/a.toml";
+        for shape in [
+            "meta.comment_structure_ref = 'REF'",
+            "meta = { comment_structure_ref = 'REF' }",
+            "'comment_structure_ref' = 'REF'",
+            "\"comment_structure_ref\" = 'REF'",
+            "row = { notes = 'OTHER', comment_structure_ref = 'REF', more = 'OTHER' }",
+        ] {
+            for side in ["shared", "modules"] {
+                let value = format!("comment-structures/{side}/_template/domain/");
+                let shape = shape.replace("OTHER", &value);
+                let source = shape.replace("REF", &value);
+                let doc = Document::parse(source.clone()).unwrap();
+                let mut ctx = Context::default();
+                ctx.files.insert(path, &source);
+                ctx.toml.insert(path, &doc);
+                let mut failures = Vec::new();
+                let (lines, valid) = normalized(&ctx, path, "modules", &mut failures);
+                assert_eq!(lines, [shape.replace("REF", "comment-structures/domain/")]);
+                assert_eq!(valid, side == "shared");
+                if valid {
+                    assert!(failures.is_empty());
+                } else {
+                    assert_eq!(
+                        failures,
+                        [
+                            "rust-backend/code-structures/rust: shared/_template/a.toml:1 comment_structure_ref names the modules mirror"
+                        ]
+                    );
+                }
+            }
+        }
+    }
+}

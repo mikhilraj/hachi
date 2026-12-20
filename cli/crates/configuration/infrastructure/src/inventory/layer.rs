@@ -116,11 +116,12 @@ impl Layer {
             match kind {
                 Some(EntryKind::Dir) if ignored(name) && !owned => continue,
                 Some(EntryKind::Dir) => {
-                    let child = dir
-                        .open_dir(name)?
-                        .ok_or_else(|| HachiError::NotFound(path.clone()))?;
-                    self.dirs.insert(path.clone());
-                    if let Err(e) = self.walk(&child, &path, app, excluded, remaining, docs) {
+                    let scan = dir.open_dir(name).and_then(|child| {
+                        let child = child.ok_or_else(|| HachiError::NotFound(path.clone()))?;
+                        self.dirs.insert(path.clone());
+                        self.walk(&child, &path, app, excluded, remaining, docs)
+                    });
+                    if let Err(e) = scan {
                         if owned && matches!(e, HachiError::Io { .. }) {
                             self.errors
                                 .insert(path, format!("cannot scan directory: {e}"));

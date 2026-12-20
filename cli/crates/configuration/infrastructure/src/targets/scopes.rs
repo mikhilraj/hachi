@@ -247,3 +247,53 @@ pub fn scopes(ctx: &Context<'_>) -> Report {
     };
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Context, INDEX, REQUIRED, critical};
+    use crate::context::Document;
+
+    #[test]
+    fn explicit_empty_safety_list_reports_and_enforces_every_required_scope() {
+        let doc = Document::parse("[scope_convention]\nsafety_critical = []".into()).unwrap();
+        let mut ctx = Context::default();
+        ctx.toml.insert(INDEX, &doc);
+        let mut failures = Vec::new();
+        let enforced = critical(&ctx, &mut failures);
+        assert_eq!(enforced, REQUIRED.iter().map(|s| s.to_string()).collect());
+        assert_eq!(failures.len(), 8);
+        for scope in REQUIRED {
+            assert!(
+                failures
+                    .iter()
+                    .any(|e| e.contains(&format!("\"{scope}\" is missing")))
+            );
+        }
+    }
+
+    #[test]
+    fn safety_exclusions_require_the_entire_target_id_and_scope() {
+        for (scope, row, valid) in [
+            ("redaction", "redaction testing for static-lib", false),
+            ("redaction", "redaction testing for c-lib", true),
+            ("redaction", "c-lib exempt from redaction-preview", false),
+            (
+                "rule:scope.host",
+                "c-lib exempt from rule:scope.hosts",
+                false,
+            ),
+            ("rule:scope.host", "c-lib exempt from rule:scope.host", true),
+        ] {
+            let ledger = format!("| L-01 | {row} |");
+            let mut ctx = Context::default();
+            ctx.files.insert("_blueprints/DECISIONS.md", &ledger);
+            let mut failures = Vec::new();
+            let known = super::Known::new(&ctx, &["c-lib"], &mut failures);
+            known.validate(&mut failures, "example", "c-lib", "L-01", Some(scope));
+            assert_eq!(failures.len(), usize::from(!valid), "{row}: {failures:?}");
+            if !valid {
+                assert!(failures[0].contains("safety-critical"));
+            }
+        }
+    }
+}
