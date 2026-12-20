@@ -635,7 +635,7 @@ REPO_TOP_DIRS = frozenset({
 })
 
 IGNORED_FILE_NAMES = frozenset({".DS_Store", ".gitkeep", ".meta.json"})
-IGNORED_DIR_NAMES = frozenset({"__pycache__", ".git"})
+IGNORED_DIR_NAMES = frozenset({"__pycache__", ".git", ".trakr"})
 
 # Resolution states.
 OK, PENDING, MISSING, OUTSIDE = "ok", "pending", "missing", "outside"
