@@ -52,6 +52,12 @@ Define configure and build presets for `lint` and `test`, and a matching CTest
 preset for `test`. Run `cmake --preset test`, `cmake --build --preset test` and
 `ctest --preset test --output-on-failure` from this package root.
 
+For the example, stage the headers listed under `[install].module_headers` in
+`folder-structures/composition_root.toml` from the selected module's layer include roots
+into `include/`, preserving their relative paths. Install the project umbrella.
+A consumer includes only `<{project}/runtime.h>` with the installed `include/` directory.
+Keep concrete handlers, adapters, domain types and implementation headers private.
+
 ## 3. Contract Consumption, Portability & Boundaries
 
 - **Workspace mode (`mode = "workspace"`):** Consumes generated contract headers, error codes, and vocabulary definitions exported from `../contracts/` (omitting any backend-only presentation contracts unconditionally; wire transport stays confined to `modules/shared/gateway/infrastructure`).

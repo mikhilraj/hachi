@@ -9,13 +9,18 @@ import tempfile
 import tomllib
 import unittest
 
+if __package__:
+    from .native_headers import install_headers
+else:
+    from native_headers import install_headers
+
 
 TARGET = Path(__file__).resolve().parents[2] / "c-runtime"
 CODE = TARGET / "code-structures/c"
 SLOTS = {"c_prefix": "demo", "C_PREFIX": "DEMO", "project": "sample", "module": "loans"}
 FLAGS = ["-std=c17", "-Wall", "-Wextra", "-Werror", "-pedantic"]
 PUBLIC = r"""
-#include "loans/presentation/exports/demo_loan_facade.h"
+#include "sample/runtime.h"
 #include <assert.h>
 
 /* A host may already use the SDK's application error type. */
@@ -149,8 +154,10 @@ class CRuntimeExamples(unittest.TestCase):
             compile_with(allowed[layer], "-ffreestanding", "-fsyntax-only", "include.c")
         (tmp / "public.c").write_text(PUBLIC)
         (tmp / "host.c").write_text(HOST)
-        compile_with(allowed["presentation"], "-c", "public.c", "-o", "public.o")
-        compile_with(includes, "host.c", "public.o", "-o", "client")
+        includes["installed"] = install_headers(
+            tmp, "c-runtime", SLOTS, {layer: includes[layer] for layer in allowed["presentation"]})
+        compile_with(["installed"], "-c", "public.c", "-o", "public.o")
+        compile_with([*allowed, "wiring"], "host.c", "public.o", "-o", "client")
         subprocess.run([tmp / "client"], cwd=tmp, check=True, timeout=10)
 
 

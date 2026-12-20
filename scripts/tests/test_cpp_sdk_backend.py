@@ -10,6 +10,11 @@ import tempfile
 import tomllib
 import unittest
 
+if __package__:
+    from .native_headers import install_headers
+else:
+    from native_headers import install_headers
+
 
 STACK = Path(__file__).resolve().parents[2]
 SLOTS = {
@@ -32,6 +37,8 @@ def materialize(work, name, tree):
     for path in sorted(base.rglob("*.toml")):
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
         meta = doc["metadata"]
+        if meta["category"] == "umbrella":
+            continue
         layer = meta["layer"]
         module = SLOTS["module"]
         if layer in ("composition_root", "kernel"):
@@ -114,21 +121,22 @@ class CppExampleTests(unittest.TestCase):
                      "-fsyntax-only", "endpoint.cpp")
 
         # Only the application interface is visible to the SDK surface implementation.
-        public = work / "public"
-        for path in ("api/surfaces/resource_surface.hpp",
-                     "application/errors/sdk_application_failure.hpp",
+        public = install_headers(work, "cpp-sdk", SLOTS, {"api": sdk / prefix})
+        for path in ("application/errors/sdk_application_failure.hpp",
                      "application/orchestration/load_resource_use_case.hpp"):
-            dst = public / "books" / path
+            dst = work / "private/books" / path
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(sdk / prefix / "books" / path, dst)
         source = sdk / prefix / "books/api/surfaces/resource_surface.cpp"
-        self.run_cpp(work, "-Ipublic", "-c", str(source), "-o", "surface.o")
+        self.run_cpp(work, "-I" + str(public), "-Iprivate", "-c", str(source), "-o", "surface.o")
+        (work / "consumer.cpp").write_text(CONSUMER, encoding="utf-8")
+        self.run_cpp(work, "-I" + str(public), "-c", "consumer.cpp", "-o", "consumer.o")
         (work / "core.cpp").write_text(CORE, encoding="utf-8")
         clock = backend / "modules/shared/clock/infrastructure/include/demo/shared"
         self.run_cpp(work, *includes, "-I" + str(clock), "-Icpp-sdk/modules/shared",
                      "-fno-exceptions", "-fsyntax-only", "core.cpp")
         (work / "main.cpp").write_text(MAIN, encoding="utf-8")
-        self.run_cpp(work, *includes, "-Icpp-backend/src/bootstrap", "main.cpp", "surface.o",
+        self.run_cpp(work, *includes, "-Icpp-backend/src/bootstrap", "main.cpp", "consumer.o", "surface.o",
                      "cpp-sdk/src/composition/create_resource_surface.cpp", "-o", "check")
         subprocess.run([str(work / "check")], cwd=work, check=True, timeout=10)
 
@@ -141,15 +149,36 @@ CORE = r"""
 #include "clock/infrastructure/adapters/system_clock_facade.hpp"
 """
 
+CONSUMER = r"""
+#include "demo/sdk.hpp"
+#include <cassert>
+#include <type_traits>
+#include <utility>
+
+using namespace demo::sdk::books::api;
+
+void check_sdk() {
+    const demo::sdk::kernel::ResourceId id{"A"};
+    assert(!id.empty() && id.view() == "A");
+    static_assert(!std::is_copy_constructible_v<ResourceSurface>);
+    auto sdk = create_resource_surface();
+    assert(sdk);
+    auto surface = std::move(*sdk);
+    assert(sdk->get_resource("A").error().code == "internal");
+    const auto found = surface.get_resource("A");
+    assert(found && found->resource_id == "A" && found->active);
+    assert(surface.get_resource("").error().code == "missing");
+}
+"""
+
 MAIN = r"""
 #include "app_wiring.hpp"
 #include "books/infrastructure/adapters/json_payload_adapter.hpp"
-#include "books/api/surfaces/resource_surface.hpp"
 #include <cassert>
 #include <type_traits>
 
 using namespace demo::books;
-using namespace demo::sdk::books::api;
+void check_sdk();
 
 struct FakeDb final : infrastructure::persistence::ParameterizedDbClient {
     mutable bool archived = false;
@@ -174,14 +203,7 @@ struct FakeDb final : infrastructure::persistence::ParameterizedDbClient {
 };
 
 int main() {
-    static_assert(!std::is_copy_constructible_v<ResourceSurface>);
-    auto sdk = create_resource_surface();
-    assert(sdk);
-    auto surface = std::move(*sdk);
-    assert(sdk->get_resource("A").error().code == "internal");
-    const auto found = surface.get_resource("A");
-    assert(found && found->resource_id == "A" && found->active);
-    assert(surface.get_resource("").error().code == "missing");
+    check_sdk();
 
     static_assert(!std::is_aggregate_v<domain::models::CatalogItem>);
     assert(!domain::models::CatalogItem::create(""));

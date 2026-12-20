@@ -52,6 +52,12 @@ The test configuration can inherit `dev` with tests enabled. Ensure that
 `cmake --preset test`, `cmake --build --preset test` and
 `ctest --preset test --output-on-failure` run in sequence from the package root.
 
+For the example, stage the headers listed under `[install].module_headers` in
+`folder-structures/composition_root.toml` from the selected module's layer include roots
+into `include/`, preserving their relative paths. Install the project umbrella and kernel.
+A consumer includes only `<{project}/sdk.hpp>` with the installed `include/` directory.
+Keep concrete handlers, adapters, domain types and implementation headers private.
+
 ## 3. Strict Boundaries, ABI Stability & Performance Discipline
 
 - **Zero `api -> */domain` and `api -> */infrastructure` skips:** `cpp-sdk/include/{project}/kernel/` sits outside `modules/shared/*/domain` (matching `:sdk:kernel`, `{Project}SdkKernel`, and `ts-sdk/src/kernel/` under `S-68` and `S-71`), so `api` never includes any `*/domain` or `*/infrastructure` header.

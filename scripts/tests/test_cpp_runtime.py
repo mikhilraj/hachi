@@ -9,6 +9,11 @@ import tempfile
 import tomllib
 import unittest
 
+if __package__:
+    from .native_headers import install_headers
+else:
+    from native_headers import install_headers
+
 
 ROOT = Path(__file__).resolve().parents[2] / "cpp-runtime"
 CODE = ROOT / "code-structures/cpp"
@@ -20,7 +25,7 @@ SLOTS = {
     "UNAVAILABLE_ERROR_CODE": "unavailable", "INTERNAL_ERROR_CODE": "internal",
 }
 CLIENT = r"""
-#include "loans/presentation/exports/runtime_loan_facade.hpp"
+#include "demo/runtime.hpp"
 
 #include <cassert>
 #include <type_traits>
@@ -131,7 +136,9 @@ class RuntimeExamples(unittest.TestCase):
             compile_with(allowed[layer], "-fsyntax-only", unit)
         compile_with(includes, "-c", wiring, "-o", "wiring.o")
         (tmp / "consumer.cpp").write_text(CLIENT, encoding="utf-8")
-        compile_with(allowed["presentation"], "consumer.cpp", "wiring.o", "-o", "consumer")
+        includes["installed"] = install_headers(
+            tmp, "cpp-runtime", SLOTS, {layer: includes[layer] for layer in allowed["presentation"]})
+        compile_with(["installed"], "consumer.cpp", "wiring.o", "-o", "consumer")
         subprocess.run([tmp / "consumer"], cwd=tmp, check=True, timeout=10)
 
 

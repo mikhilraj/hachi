@@ -25,6 +25,7 @@ c-sdk/
 ├── include/
 │   └── {project}/
 │       ├── sdk.h                        # Public umbrella header exporting opaque handles, status codes & composition entry points
+│       ├── sdk_factory.h                # SDK lifetime, configuration and factory declarations
 │       └── kernel/                      # Public SDK kernel value types & status/error codes OUTSIDE modules/shared/*/domain (S-68, S-79)
 ├── src/
 │   ├── composition/                     # Pure composition root (wires infrastructure adapter vtables into application/api)
@@ -48,6 +49,13 @@ c-sdk/
 Define configure and build presets for `lint` and `test`, and a matching CTest
 preset for `test`. Run `cmake --preset test`, `cmake --build --preset test` and
 `ctest --preset test --output-on-failure` from this package root.
+
+For the example, stage the headers listed under `[install].module_headers` in
+`folder-structures/composition_root.toml` from the selected module's layer include roots
+into `include/`, preserving their relative paths. Install the project umbrella and kernel
+alongside the public `{project}/sdk_factory.h` declarations.
+A consumer includes only `<{project}/sdk.h>` with the installed `include/` directory.
+Keep concrete handlers, adapters, domain types and implementation headers private.
 
 ## 3. Strict Boundaries, ABI Stability & Performance Discipline
 

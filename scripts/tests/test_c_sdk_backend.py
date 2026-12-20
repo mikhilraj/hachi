@@ -10,6 +10,11 @@ import tempfile
 import tomllib
 import unittest
 
+if __package__:
+    from .native_headers import install_headers
+else:
+    from native_headers import install_headers
+
 
 STACK = Path(__file__).resolve().parents[2]
 TARGETS = ("c-sdk", "c-backend")
@@ -37,11 +42,13 @@ def materialize(tmp, name, tree):
         owner = None
         key = "shared_path" if tree == "shared" else "app_path"
         if layer == "composition_root":
+            if category == "umbrella":
+                continue
             category = layer
             if name == "c-backend":
                 key = "bootstrap_dir"
             else:
-                key = "umbrella_header" if meta["file_name"] == "sdk.h" else "root"
+                key = "factory_header" if meta["file_name"] == "sdk_factory.h" else "root"
         elif layer == "kernel":
             category, key = layer, "root"
         elif category == "dependency_owner":
@@ -56,7 +63,7 @@ def materialize(tmp, name, tree):
         if owner:
             pattern = pattern.replace("{module}", owner)
         output = tmp / render(pattern)
-        if key != "umbrella_header":
+        if key != "factory_header":
             output /= render(meta["file_name"])
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("x") as stream:
@@ -97,7 +104,6 @@ class CExamples(unittest.TestCase):
         layers = ("domain", "application", "infrastructure", "presentation")
         roots = {layer: app / layer / "include" / project for layer in layers}
         sdk_root = sdk / prefix
-        public = sdk / "include"
         api = tmp / "api"
         allowed = {"domain": ["domain"], "application": ["application", "domain"],
                    "infrastructure": ["infrastructure", "domain"],
@@ -111,14 +117,12 @@ class CExamples(unittest.TestCase):
 
         sdk_files = list(materialize(tmp, "c-sdk", tree))
         backend_files = list(materialize(tmp, "c-backend", tree))
-        # A consumer sees the umbrella, kernel and public API, with no implementation headers.
-        for folder, rel in (
-            (public, "api/surfaces/resource_surface.h"),
-            (api, "api/surfaces/resource_surface_internal.h"),
-            (api, "application/orchestration/load_resource_use_case.h"),
-            (api, "application/errors/app_error.h"),
-        ):
-            path = folder / "books" / rel
+        public = install_headers(tmp, "c-sdk", SLOTS, {"api": sdk_root})
+        # Compile the implementation separately with only its application interfaces.
+        for rel in ("api/surfaces/resource_surface_internal.h",
+                    "application/orchestration/load_resource_use_case.h",
+                    "application/errors/app_error.h"):
+            path = api / "books" / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(sdk_root / "books" / rel, path)
 
