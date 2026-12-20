@@ -8325,3 +8325,568 @@ mod tests {
         assert_eq!(snapshot_tree_digests(&dir), before);
     }
 }
+
+#[test]
+fn round4_dyn_safety_shadowing_blanket_glob_inline_mod_lib_name_and_plain_timestamp() {
+    let tmp = TempDir::new("round4-kernel-agreement");
+    let (clock_dist, clock_rev, clock_digests, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_digests,
+        &clock_tree,
+    );
+    let (id_dist, id_cat) = setup_identity_fixture_catalog(tmp.path());
+
+    // 1. Positive controls:
+    //    (a) Plain `Timestamp(i64)` WITHOUT `#[derive(Debug, PartialEq)]` compiles and passes
+    //        `cargo test --workspace` in BOTH `reference` and `copy` modes!
+    //    (b) `IdFactory` & `Clock` with ordinary dyn-safe defaults, `where Self: Sized` generic
+    //        helpers, and canonical `use std::fmt; ...: fmt::Debug` compile and pass!
+    for mode in ["reference", "copy"] {
+        let dir = tmp.path().join(format!("plain-ts-{mode}"));
+        init_consumer_repo(&dir, &["rust-backend"]);
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            &dir.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            r#"
+use std::fmt;
+
+// Intentionally NO `#[derive(Debug, PartialEq)]` on Timestamp!
+pub struct Timestamp(i64);
+impl Timestamp {
+    pub const fn from_unix_millis(millis: i64) -> Self { Self(millis) }
+    pub const fn as_unix_millis(&self) -> i64 { self.0 }
+}
+
+pub trait Clock: fmt::Debug + Send + Sync {
+    fn now(&self) -> Timestamp;
+    fn default_millis(&self) -> i64 { self.now().as_unix_millis() }
+    fn observe<T>(&self, _val: T) where Self: Sized {}
+}
+
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+    fn default_tag(&self) -> u8 { 9 }
+    fn observe<T>(&self, _val: T) where Self: Sized {}
+}
+"#,
+        );
+        write_file(
+            &dir.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/consumer_check\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(
+            &dir.join("backend/crates/consumer_check/Cargo.toml"),
+            "[package]\nname = \"consumer-check\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nshared-kernel-domain.workspace = true\nshared-time-infrastructure.workspace = true\nshared-id-infrastructure.workspace = true\n",
+        );
+        write_file(
+            &dir.join("backend/crates/consumer_check/src/lib.rs"),
+            r#"
+#[cfg(test)]
+mod tests {
+    use shared_id_infrastructure::{SequenceIdFactory, UlidIdFactory, UuidIdFactory};
+    use shared_kernel_domain::{Clock, IdFactory, Timestamp};
+    use shared_time_infrastructure::{FixedClock, SystemClock};
+
+    #[test]
+    fn plain_timestamp_and_where_self_sized_helpers_compile_and_pass() {
+        let fixed = FixedClock::new(Timestamp::from_unix_millis(777));
+        fixed.observe("ok");
+        let dyn_clock: &dyn Clock = &fixed;
+        assert_eq!(dyn_clock.default_millis(), 777);
+        assert!(SystemClock::new().now().as_unix_millis() > 1_577_836_800_000);
+
+        let ulid = UlidIdFactory::new();
+        ulid.observe(42usize);
+        let dyn_id: &dyn IdFactory = &ulid;
+        assert_eq!(dyn_id.default_tag(), 9);
+        assert_ne!(dyn_id.new_id(), [0u8; 16]);
+        assert_ne!(UuidIdFactory::new().new_id(), [0u8; 16]);
+        assert_ne!(SequenceIdFactory::new(1, 2).new_id(), [0u8; 16]);
+    }
+}
+"#,
+        );
+
+        for (block_id, block_mode, cat_dir, dist_dir) in [
+            ("rust-clock", mode, &clock_cat, &clock_dist),
+            ("rust-identity", "reference", &id_cat, &id_dist),
+        ] {
+            let (ok, out, err) = run_hachi(
+                &dir,
+                &[
+                    "blocks",
+                    "install",
+                    block_id,
+                    "--target",
+                    "rust-backend",
+                    "--mode",
+                    block_mode,
+                    "--approve",
+                    "--extra-catalog",
+                    &cat_dir.display().to_string(),
+                    "--cache-dir",
+                    &dist_dir.display().to_string(),
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(
+                ok,
+                "plain-ts ({mode}) install {block_id} ({block_mode}) failed:\n{out}\n{err}"
+            );
+        }
+
+        let (ok_v, out_v, err_v) = run_hachi(
+            &dir,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--extra-catalog",
+                &id_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--cache-dir",
+                &id_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_v, "plain-ts ({mode}) verify failed:\n{out_v}\n{err_v}");
+
+        let status = Command::new("cargo")
+            .current_dir(dir.join("backend"))
+            .args(["test", "--workspace"])
+            .status()
+            .expect("run plain-ts cargo test");
+        assert!(status.success(), "plain-ts ({mode}) cargo test failed");
+    }
+
+    // 2. Establish a verified reference control repo to mutate post-install AND test every
+    //    Round-4 negative repro both pre-install (unchanged tree) and post-install (verify fail)!
+    let control = tmp.path().join("r4-control");
+    init_consumer_repo(&control, &["rust-backend"]);
+    let valid_cargo =
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let valid_lib = r#"
+pub struct Timestamp(i64);
+impl Timestamp {
+    pub const fn from_unix_millis(m: i64) -> Self { Self(m) }
+    pub const fn as_unix_millis(&self) -> i64 { self.0 }
+}
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+}
+"#;
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+        valid_cargo,
+    );
+    write_file(
+        &control.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+        valid_lib,
+    );
+    write_file(
+        &control.join("backend/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    for (block_id, cat_dir, dist_dir) in [
+        ("rust-clock", &clock_cat, &clock_dist),
+        ("rust-identity", &id_cat, &id_dist),
+    ] {
+        let (ok, out, err) = run_hachi(
+            &control,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok, "r4-control install {block_id} failed:\n{out}\n{err}");
+    }
+
+    let verify_control = || {
+        run_hachi(
+            &control,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &clock_cat.display().to_string(),
+                "--extra-catalog",
+                &id_cat.display().to_string(),
+                "--cache-dir",
+                &clock_dist.display().to_string(),
+                "--cache-dir",
+                &id_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        )
+    };
+    assert!(verify_control().0, "initial r4-control must verify clean");
+
+    // Helper checking BOTH pre-install refusal (no writes) AND post-install verify failure.
+    let assert_rejected_both = |label: &str,
+                                block_id: &str,
+                                cat_dir: &Path,
+                                dist_dir: &Path,
+                                expected_code: &str,
+                                cargo_toml: &str,
+                                files: &[(&str, &str)]| {
+        // (a) Fresh pre-install check: refused before writes, tree unchanged.
+        let fresh = tmp.path().join(format!("r4-fresh-{label}"));
+        init_consumer_repo(&fresh, &["rust-backend"]);
+        write_file(
+            &fresh.join("contracts/crates/shared/kernel/domain/Cargo.toml"),
+            cargo_toml,
+        );
+        for (rel, body) in files {
+            write_file(
+                &fresh
+                    .join("contracts/crates/shared/kernel/domain")
+                    .join(rel),
+                body,
+            );
+        }
+        write_file(
+            &fresh.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let before = snapshot_tree_digests(&fresh);
+        let (ok_p, out_p, _) = run_hachi(
+            &fresh,
+            &[
+                "blocks",
+                "install",
+                block_id,
+                "--target",
+                "rust-backend",
+                "--extra-catalog",
+                &cat_dir.display().to_string(),
+                "--cache-dir",
+                &dist_dir.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_p,
+            "Round-4 repro '{label}' MUST fail fresh pre-install for {block_id}:\n{out_p}"
+        );
+        let pj: Value = serde_json::from_str(&out_p).unwrap();
+        assert_eq!(
+            pj["conflicts"][0]["code"], expected_code,
+            "Round-4 repro '{label}' conflict code mismatch: {pj}"
+        );
+        assert_eq!(
+            snapshot_tree_digests(&fresh),
+            before,
+            "Round-4 repro '{label}' modified workspace on refusal"
+        );
+
+        // (b) Post-install mutation on verified control repo: `blocks verify` MUST fail!
+        let kdir = control.join("contracts/crates/shared/kernel/domain");
+        let _ = fs::remove_dir_all(kdir.join("src"));
+        write_file(&kdir.join("Cargo.toml"), cargo_toml);
+        for (rel, body) in files {
+            write_file(&kdir.join(rel), body);
+        }
+        let (ok_v, out_v, _) = verify_control();
+        assert!(
+            !ok_v,
+            "Round-4 repro '{label}' MUST fail post-install blocks verify:\n{out_v}"
+        );
+
+        // Restore clean control kernel and confirm green again.
+        let _ = fs::remove_dir_all(kdir.join("src"));
+        write_file(&kdir.join("Cargo.toml"), valid_cargo);
+        write_file(&kdir.join("src/lib.rs"), valid_lib);
+        assert!(
+            verify_control().0,
+            "control must restore cleanly after '{label}'"
+        );
+    };
+
+    // 1. Default associated const breaks `&dyn` (E0038) on both IdFactory and Clock.
+    assert_rejected_both(
+        "id-default-assoc-const",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { const BITS: u32 = 128; fn new_id(&self) -> [u8; 16]; }",
+        )],
+    );
+    assert_rejected_both(
+        "clock-default-assoc-const",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { const SCALE: u32 = 1000; fn now(&self) -> Timestamp; }",
+        )],
+    );
+
+    // 2. Receiverless default fn without `where Self: Sized` (E0038).
+    assert_rejected_both(
+        "id-receiverless-default-fn",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; fn make() {} }",
+        )],
+    );
+
+    // 3. Generic default fn without `where Self: Sized` (E0038).
+    assert_rejected_both(
+        "id-generic-default-fn",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; fn observe<T>(&self, _: T) {} }",
+        )],
+    );
+
+    // 4. `Self`-typed arg/return default fn without `where Self: Sized` (E0038).
+    assert_rejected_both(
+        "id-self-arg-default-fn",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; fn dup(&self, _: Self) {} }",
+        )],
+    );
+
+    // 5. RPITIT `-> impl Send`, `where Self: Clone`, and by-value `self` without `where Self: Sized` (E0038).
+    assert_rejected_both(
+        "id-rpitit-default-fn",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; fn opaque(&self) -> impl Send { 0u8 } }",
+        )],
+    );
+    assert_rejected_both(
+        "id-where-self-clone-default-fn",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; fn bound(&self) where Self: Clone {} }",
+        )],
+    );
+    assert_rejected_both(
+        "id-by-val-self-default-fn",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; fn consume(self) {} }",
+        )],
+    );
+
+    // 6. Shadowed primitive `u8` / `i64`.
+    assert_rejected_both(
+        "shadowed-u8",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "#[allow(non_camel_case_types)]\ntype u8 = u16;\npub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }",
+        )],
+    );
+    assert_rejected_both(
+        "shadowed-i64",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "#[allow(non_camel_case_types)]\ntype i64 = u64;\npub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }",
+        )],
+    );
+
+    // 7. Shadowed `Send`, `Debug`, and `fmt` supertraits.
+    assert_rejected_both(
+        "shadowed-send",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait Send {}\npub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }",
+        )],
+    );
+    assert_rejected_both(
+        "shadowed-debug-alias",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "mod seal { pub trait Seal {} }\nuse crate::seal::Seal as Debug;\npub trait IdFactory: Debug + Send + Sync { fn new_id(&self) -> [u8; 16]; }",
+        )],
+    );
+    assert_rejected_both(
+        "shadowed-fmt-module",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "mod fmt { pub trait Debug {} }\npub trait IdFactory: fmt::Debug + Send + Sync { fn new_id(&self) -> [u8; 16]; }",
+        )],
+    );
+
+    // 8. Conflicting blanket `impl<T> Trait for T` (E0119).
+    assert_rejected_both(
+        "blanket-impl-id-factory",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }\nimpl<T: Send + Sync> IdFactory for T { fn new_id(&self) -> [u8; 16] { [0; 16] } }",
+        )],
+    );
+    assert_rejected_both(
+        "blanket-impl-clock",
+        "rust-clock",
+        &clock_cat,
+        &clock_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "pub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }\nimpl<T: Send + Sync> Clock for T { fn now(&self) -> Timestamp { Timestamp(0) } }",
+        )],
+    );
+
+    // 9. Public glob shadowed by private import (E0603).
+    assert_rejected_both(
+        "glob-shadowed-by-private",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "mod private { pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; } }\nmod good { pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; } }\nuse private::IdFactory;\npub use good::*;",
+        )],
+    );
+
+    // 10. Two competing glob exports (E0659).
+    assert_rejected_both(
+        "competing-globs",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[(
+            "src/lib.rs",
+            "mod a { pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; } }\nmod b { pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; } }\npub use a::*;\npub use b::*;",
+        )],
+    );
+
+    // 11. Inline `mod outer { pub mod ports; }` must resolve `src/outer/ports.rs` (NOT `src/ports.rs`).
+    assert_rejected_both(
+        "inline-mod-outer-ports",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "incompatible_kernel_port",
+        valid_cargo,
+        &[
+            (
+                "src/lib.rs",
+                "mod outer { pub mod ports; }\npub use outer::ports::IdFactory;",
+            ),
+            (
+                "src/ports.rs",
+                "pub trait IdFactory: Send + Sync { fn new_id(&self) -> [u8; 16]; }",
+            ),
+            (
+                "src/outer/ports.rs",
+                "pub trait IdFactory: Send + Sync { fn new_id(&self) -> u32; }",
+            ),
+        ],
+    );
+
+    // 12. Custom `[lib] name = "custom_kernel_lib"` rejected (`invalid_kernel_domain`).
+    assert_rejected_both(
+        "custom-lib-name",
+        "rust-identity",
+        &id_cat,
+        &id_dist,
+        "invalid_kernel_domain",
+        "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nname = \"custom_kernel_lib\"\n",
+        &[("src/lib.rs", valid_lib)],
+    );
+}

@@ -1,9 +1,15 @@
 //! Bounded `shared-syntax-infrastructure` (`syn`) Rust AST extractor for canonical
 //! `contracts/crates/shared/kernel/domain` port inspection.
 //!
-//! Never executes macros, build scripts, or consumer project code. Enforces explicit file count,
-//! byte size, iterative pre-parse delimiter nesting, and use-tree nesting limits before invoking
-//! `syn::parse_file` so adversarial or deeply nested inputs fail closed within small thread stacks.
+//! Supported bounded subset (fail-closed outside this subset; never executes macros, build
+//! scripts, or consumer project code):
+//! - Unconditional Rust modules (`mod foo;`, inline `mod foo { ... }`, and literal `#[path = "..."]`
+//!   staying within `contracts/crates/shared/kernel/domain`), bounded BEFORE retaining sources by
+//!   `MAX_KERNEL_MODULES`, `MAX_KERNEL_FILE_BYTES`, and `MAX_KERNEL_TOTAL_BYTES`.
+//! - Unconditional `use` / `pub use` trees (bounded by `MAX_USE_TREE_DEPTH`), traits, structs,
+//!   inherent `impl` blocks, and blanket `impl<T> Trait for T` detection.
+//! - Pre-parse iterative delimiter depth guard (`MAX_DELIMITER_DEPTH`) executed BEFORE calling
+//!   `syn::parse_file` so deeply nested files fail closed within constrained thread stacks.
 
 use blocks_application::kernel::{CANONICAL_KERNEL_DIR, normalize_joined_rel_path};
 use blocks_application::ports::{
@@ -14,155 +20,312 @@ use shared_kernel_domain::error::Result;
 use shared_syntax_infrastructure::syn::{
     self, Attribute, Expr, FnArg, GenericParam, Generics, ImplItem, Item, Lit, Meta, PathArguments,
     ReturnType, Signature, TraitItem, Type, TypeParamBound, UseTree, Visibility, WherePredicate,
-    ext::IdentExt,
+    ext::IdentExt, visit::Visit,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Maximum Rust modules (files + inline `mod { ... }`) inspected in `shared-kernel-domain`
-/// (units: modules; shipped default: 64 modules; safe bound keeping AST inspection bounded).
+/// Maximum Rust modules (files + inline `mod { ... }`) discovered in `shared-kernel-domain`
+/// (units: modules; shipped default: 64 modules; enforced BEFORE reading or queuing children).
 const MAX_KERNEL_MODULES: usize = 64;
 /// Maximum byte length of any single inspected kernel Rust source file
-/// (units: bytes; shipped default: 524_288 bytes = 512 KiB; safe bound against unbounded reads).
+/// (units: bytes; shipped default: 524_288 bytes = 512 KiB; enforced BEFORE reading into memory).
 const MAX_KERNEL_FILE_BYTES: usize = 512 * 1024;
+/// Maximum cumulative bytes read across all inspected kernel Rust source files
+/// (units: bytes; shipped default: 2_097_152 bytes = 2 MiB; enforced BEFORE reading each file).
+const MAX_KERNEL_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum nested `()`, `[]`, `{}` delimiter depth accepted before invoking `syn::parse_file`
-/// (units: nesting levels; shipped default: 64 levels; safe bound keeping parsing within 128 KiB stacks).
+/// (units: nesting levels; shipped default: 64 levels; safe bound tested at limit on budgeted stack).
 const MAX_DELIMITER_DEPTH: usize = 64;
+/// Maximum nested `<` generic/angle depth within a single statement before invoking `syn::parse_file`
+/// (units: nesting levels; shipped default: 48 levels; prevents deep generic type recursion).
+const MAX_ANGLE_DEPTH: usize = 48;
 /// Maximum recursion depth when flattening nested `use a::{b::{c}};` trees
 /// (units: nesting levels; shipped default: 16 levels; safe bound against deep use trees).
 const MAX_USE_TREE_DEPTH: usize = 16;
+/// Explicit thread stack budget for `syn::parse_file`, AST normalization, and `syn::File` drop
+/// (units: bytes; shipped default: 4_194_304 bytes = 4 MiB; isolates recursive `syn` parser frames
+/// from arbitrary caller thread stack sizes such as 128 KiB workers).
+const KERNEL_SYN_PARSE_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Outcome of a pre-checked bounded file read before retaining source bytes in memory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BoundedSourceRead {
+    Missing,
+    Ok(String),
+    TooLarge(u64),
+    InvalidUtf8,
+}
+
+/// Reserved primitive/prelude identifiers whose local shadowing or non-canonical rebinding inside
+/// a port-defining module would invalidate spelling-based type/bound agreement with `rustc`.
+fn is_reserved_contract_name(name: &str) -> bool {
+    matches!(
+        name,
+        "u8" | "i64" | "Send" | "Sync" | "Debug" | "Sized" | "core" | "std" | "fmt" | "marker"
+    )
+}
+
+struct PendingFile {
+    mod_path: Vec<String>,
+    file_path: String,
+    child_dir: String,
+    src: String,
+}
+
+struct ExternalModDecl {
+    child_mod_path: Vec<String>,
+    child_name: String,
+    current_child_dir: String,
+    explicit_path: Option<String>,
+    origin_file: String,
+}
+
+struct ParsedFileSummary {
+    modules: Vec<(Vec<String>, KernelModuleApi)>,
+    external_mods: Vec<ExternalModDecl>,
+    new_modules_discovered: usize,
+}
 
 /// Extracts the normalized unconditional Rust API surface of `shared-kernel-domain` starting at
 /// `root_file` using `shared-syntax-infrastructure` (`syn`).
+///
+/// Each file is parsed, normalized to plain data, and its `syn::File` AST is dropped inside a
+/// short-lived scoped worker thread with an explicit `KERNEL_SYN_PARSE_STACK_BYTES` stack budget,
+/// keeping the caller thread's stack frame tiny even under 128 KiB worker stacks.
 pub fn extract_canonical_kernel_api<F>(
-    mut read_file: F,
+    mut read_bounded: F,
     root_file: &str,
 ) -> Result<std::result::Result<KernelCrateApi, String>>
 where
-    F: FnMut(&str) -> Result<Option<String>>,
+    F: FnMut(&str, usize) -> Result<BoundedSourceRead>,
 {
-    let Some(root_src) = read_file(root_file)? else {
-        return Ok(Err(format!("crate root file '{root_file}' does not exist")));
+    let mut total_bytes = 0usize;
+    let root_src = match read_bounded(root_file, MAX_KERNEL_FILE_BYTES)? {
+        BoundedSourceRead::Missing => {
+            return Ok(Err(format!("crate root file '{root_file}' does not exist")));
+        }
+        BoundedSourceRead::TooLarge(len) => {
+            return Ok(Err(format!(
+                "{root_file}: source file size {len} exceeds limit of {MAX_KERNEL_FILE_BYTES} bytes"
+            )));
+        }
+        BoundedSourceRead::InvalidUtf8 => {
+            return Ok(Err(format!("{root_file}: source file is not valid UTF-8")));
+        }
+        BoundedSourceRead::Ok(src) => src,
     };
-
-    enum QueueEntry {
-        File {
-            mod_path: Vec<String>,
-            file_path: String,
-            src: String,
-        },
-        Inline {
-            mod_path: Vec<String>,
-            base_file_path: String,
-            items: Vec<Item>,
-        },
+    total_bytes = total_bytes.saturating_add(root_src.len());
+    if total_bytes > MAX_KERNEL_TOTAL_BYTES {
+        return Ok(Err(format!(
+            "kernel crate source exceeds cumulative inspection limit of {MAX_KERNEL_TOTAL_BYTES} bytes"
+        )));
     }
 
-    let mut queue: VecDeque<QueueEntry> = VecDeque::new();
-    queue.push_back(QueueEntry::File {
+    let mut queue: VecDeque<PendingFile> = VecDeque::new();
+    let mut discovered_modules = 1usize;
+    queue.push_back(PendingFile {
         mod_path: Vec::new(),
         file_path: root_file.to_string(),
+        child_dir: parent_dir_of(root_file).to_string(),
         src: root_src,
     });
 
     let mut modules: BTreeMap<Vec<String>, KernelModuleApi> = BTreeMap::new();
     let mut visited_files: BTreeSet<String> = BTreeSet::new();
     visited_files.insert(root_file.to_string());
-    let mut loaded_count = 0usize;
 
-    while let Some(entry) = queue.pop_front() {
-        loaded_count += 1;
-        if loaded_count > MAX_KERNEL_MODULES {
-            return Ok(Err(format!(
-                "kernel crate exceeds inspection cap of {MAX_KERNEL_MODULES} modules"
-            )));
+    while let Some(pending) = queue.pop_front() {
+        if let Err(err) = check_source_bounds(&pending.src) {
+            return Ok(Err(format!("{}: {err}", pending.file_path)));
+        }
+        let remaining_modules = MAX_KERNEL_MODULES.saturating_sub(discovered_modules);
+        let summary = match parse_file_on_budgeted_stack(
+            &pending.file_path,
+            pending.mod_path,
+            pending.child_dir,
+            &pending.src,
+            remaining_modules,
+        ) {
+            Ok(summary) => summary,
+            Err(err) => return Ok(Err(err)),
+        };
+        drop(pending.src);
+
+        discovered_modules = discovered_modules.saturating_add(summary.new_modules_discovered);
+        for (mod_path, mod_api) in summary.modules {
+            modules.insert(mod_path, mod_api);
         }
 
-        let (mod_path, current_file, items) = match entry {
-            QueueEntry::File {
-                mod_path,
-                file_path,
-                src,
-            } => {
-                if let Err(err) = check_source_bounds(&src) {
-                    return Ok(Err(format!("{file_path}: {err}")));
+        for ext in summary.external_mods {
+            let remaining_budget = MAX_KERNEL_TOTAL_BYTES.saturating_sub(total_bytes);
+            let per_file_limit = MAX_KERNEL_FILE_BYTES.min(remaining_budget);
+            match load_child_module_file(
+                &mut read_bounded,
+                &ext.current_child_dir,
+                &ext.child_name,
+                ext.explicit_path.as_deref(),
+                per_file_limit,
+            )? {
+                Ok(Some(loaded)) => {
+                    total_bytes = total_bytes.saturating_add(loaded.src.len());
+                    if total_bytes > MAX_KERNEL_TOTAL_BYTES {
+                        return Ok(Err(format!(
+                            "kernel crate source exceeds cumulative inspection limit of {MAX_KERNEL_TOTAL_BYTES} bytes"
+                        )));
+                    }
+                    if visited_files.insert(loaded.file_path.clone()) {
+                        queue.push_back(PendingFile {
+                            mod_path: ext.child_mod_path,
+                            file_path: loaded.file_path,
+                            child_dir: loaded.next_child_dir,
+                            src: loaded.src,
+                        });
+                    }
                 }
-                let parsed_file = match syn::parse_file(&src) {
-                    Ok(f) => f,
-                    Err(err) => return Ok(Err(format!("{file_path}: Rust parse error: {err}"))),
-                };
-                // Reject file-level conditional `#![cfg(...)]` or macro attributes fail-closed.
-                if let Some(attr) = find_unsupported_attr(&parsed_file.attrs, false, false) {
-                    return Ok(Err(format!(
-                        "{file_path}: unsupported crate/module inner attribute '{attr}'"
-                    )));
-                }
-                (mod_path, file_path, parsed_file.items)
+                Ok(None) => {}
+                Err(err) => return Ok(Err(format!("{}: {err}", ext.origin_file))),
             }
-            QueueEntry::Inline {
-                mod_path,
-                base_file_path,
-                items,
-            } => (mod_path, base_file_path, items),
-        };
+        }
+    }
 
+    Ok(Ok(KernelCrateApi { modules }))
+}
+
+fn parse_file_on_budgeted_stack(
+    file_path: &str,
+    root_mod_path: Vec<String>,
+    root_child_dir: String,
+    src: &str,
+    remaining_module_budget: usize,
+) -> std::result::Result<ParsedFileSummary, String> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("hachi-kernel-syn".into())
+            .stack_size(KERNEL_SYN_PARSE_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                parse_and_normalize_file(
+                    file_path,
+                    root_mod_path,
+                    root_child_dir,
+                    src,
+                    remaining_module_budget,
+                )
+            })
+            .map_err(|err| format!("{file_path}: failed to spawn parser worker thread: {err}"))?;
+        handle
+            .join()
+            .map_err(|_| format!("{file_path}: Rust syntax parser worker panicked"))?
+    })
+}
+
+fn parse_and_normalize_file(
+    file_path: &str,
+    root_mod_path: Vec<String>,
+    root_child_dir: String,
+    src: &str,
+    remaining_module_budget: usize,
+) -> std::result::Result<ParsedFileSummary, String> {
+    let parsed_file =
+        syn::parse_file(src).map_err(|err| format!("{file_path}: Rust parse error: {err}"))?;
+    if let Some(attr) = find_unsupported_attr(&parsed_file.attrs, false, false) {
+        return Err(format!(
+            "{file_path}: unsupported crate/module inner attribute '{attr}'"
+        ));
+    }
+
+    let mut work: VecDeque<(Vec<String>, String, Vec<Item>)> = VecDeque::new();
+    work.push_back((root_mod_path, root_child_dir, parsed_file.items));
+
+    let mut modules: Vec<(Vec<String>, KernelModuleApi)> = Vec::new();
+    let mut external_mods: Vec<ExternalModDecl> = Vec::new();
+    let mut new_modules_discovered = 0usize;
+
+    while let Some((mod_path, current_child_dir, items)) = work.pop_front() {
         let mut mod_api = KernelModuleApi::default();
 
         for item in items {
             match item {
                 Item::Mod(m) => {
-                    let allow_path = m.content.is_none();
-                    if find_unsupported_attr(&m.attrs, false, allow_path).is_some() {
-                        // Conditional (`#[cfg(...)]`, `#[cfg_attr(...)]`) or macro-rewritten
-                        // modules are NOT unconditional exports and are skipped fail-closed.
+                    let child_name = m.ident.unraw().to_string();
+                    if is_reserved_contract_name(&child_name) {
+                        mod_api.shadowed_reserved_names.insert(child_name.clone());
+                    }
+                    if !is_unrestricted_pub(&m.vis) {
+                        mod_api.private_names.insert(child_name.clone());
+                    }
+                    if find_unsupported_attr(&m.attrs, false, true).is_some() {
                         continue;
                     }
-                    let child_name = m.ident.unraw().to_string();
+                    let explicit_path = extract_literal_path_attr(&m.attrs)
+                        .map_err(|err| format!("{file_path}: {err}"))?;
+
+                    new_modules_discovered += 1;
+                    if new_modules_discovered > remaining_module_budget {
+                        return Err(format!(
+                            "kernel crate exceeds inspection cap of {MAX_KERNEL_MODULES} modules"
+                        ));
+                    }
+
                     let mut child_mod_path = mod_path.clone();
                     child_mod_path.push(child_name.clone());
 
                     if let Some((_, inline_items)) = m.content {
-                        queue.push_back(QueueEntry::Inline {
-                            mod_path: child_mod_path,
-                            base_file_path: current_file.clone(),
-                            items: inline_items,
-                        });
-                    } else {
-                        let explicit_path = match extract_literal_path_attr(&m.attrs) {
-                            Ok(p) => p,
-                            Err(err) => return Ok(Err(format!("{current_file}: {err}"))),
+                        let next_child_dir = if let Some(explicit) = explicit_path.as_deref() {
+                            match normalize_joined_rel_path(&current_child_dir, explicit) {
+                                Some(joined)
+                                    if joined == CANONICAL_KERNEL_DIR
+                                        || joined
+                                            .starts_with(&format!("{CANONICAL_KERNEL_DIR}/")) =>
+                                {
+                                    joined
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "{file_path}: inline mod #[path = \"{explicit}\"] escapes '{CANONICAL_KERNEL_DIR}'"
+                                    ));
+                                }
+                            }
+                        } else {
+                            format!("{current_child_dir}/{child_name}")
                         };
-                        if let Some((resolved_file, child_src)) = load_child_module_file(
-                            &mut read_file,
-                            &current_file,
-                            &child_name,
-                            explicit_path.as_deref(),
-                        )? && visited_files.insert(resolved_file.clone())
-                        {
-                            queue.push_back(QueueEntry::File {
-                                mod_path: child_mod_path,
-                                file_path: resolved_file,
-                                src: child_src,
-                            });
-                        }
+                        work.push_back((child_mod_path, next_child_dir, inline_items));
+                    } else {
+                        external_mods.push(ExternalModDecl {
+                            child_mod_path,
+                            child_name,
+                            current_child_dir: current_child_dir.clone(),
+                            explicit_path,
+                            origin_file: file_path.to_string(),
+                        });
                     }
                 }
                 Item::Use(u) => {
                     if find_unsupported_attr(&u.attrs, false, false).is_some() {
-                        // Conditional or macro-rewritten `use` / `pub use` is never treated as an
-                        // unconditional export or type binding.
                         continue;
                     }
                     let mut edges = Vec::new();
-                    if let Err(err) = flatten_use_tree(
+                    flatten_use_tree(
                         &u.tree,
                         u.leading_colon.is_some(),
                         &mut Vec::new(),
                         0,
                         &mut edges,
-                    ) {
-                        return Ok(Err(format!("{current_file}: {err}")));
+                    )
+                    .map_err(|err| format!("{file_path}: {err}"))?;
+                    let is_pub = is_unrestricted_pub(&u.vis);
+                    for edge in &edges {
+                        if let KernelUseTarget::Named { orig, exported_as } = &edge.target {
+                            if !is_pub {
+                                mod_api.private_names.insert(exported_as.clone());
+                            }
+                            if is_reserved_contract_name(exported_as)
+                                && !is_canonical_std_reserved_import(edge, orig, exported_as)
+                            {
+                                mod_api.shadowed_reserved_names.insert(exported_as.clone());
+                            }
+                        }
                     }
-                    if is_unrestricted_pub(&u.vis) {
+                    if is_pub {
                         mod_api.pub_uses.extend(edges);
                     } else {
                         mod_api.local_uses.extend(edges);
@@ -170,11 +333,23 @@ where
                 }
                 Item::Trait(t) => {
                     let name = t.ident.unraw().to_string();
+                    if is_reserved_contract_name(&name) {
+                        mod_api.shadowed_reserved_names.insert(name.clone());
+                    }
+                    if !is_unrestricted_pub(&t.vis) {
+                        mod_api.private_names.insert(name.clone());
+                    }
                     let trait_api = extract_trait_api(&t);
                     mod_api.traits.insert(name, trait_api);
                 }
                 Item::Struct(s) => {
                     let name = s.ident.unraw().to_string();
+                    if is_reserved_contract_name(&name) {
+                        mod_api.shadowed_reserved_names.insert(name.clone());
+                    }
+                    if !is_unrestricted_pub(&s.vis) {
+                        mod_api.private_names.insert(name.clone());
+                    }
                     let has_generics = !s.generics.params.is_empty()
                         || s.generics
                             .where_clause
@@ -191,51 +366,118 @@ where
                     );
                 }
                 Item::Impl(imp) => {
-                    if imp.trait_.is_some() {
+                    if let Some((trait_path, _)) = &imp.trait_ {
+                        if is_blanket_for_type_param(&imp)
+                            && let Some(norm) = normalize_simple_path(trait_path)
+                        {
+                            mod_api.blanket_trait_impls.push(norm);
+                        }
                         continue;
                     }
                     if let Some(inherent) = extract_inherent_impl(&imp) {
                         mod_api.inherent_impls.push(inherent);
                     }
                 }
-                Item::Enum(e) if is_unrestricted_pub(&e.vis) => {
-                    mod_api
-                        .other_items
-                        .insert(e.ident.unraw().to_string(), "enum".into());
+                Item::Enum(e) => {
+                    record_other_item(&mut mod_api, e.ident.unraw().to_string(), &e.vis, "enum");
                 }
-                Item::Type(ty) if is_unrestricted_pub(&ty.vis) => {
-                    mod_api
-                        .other_items
-                        .insert(ty.ident.unraw().to_string(), "type alias".into());
+                Item::Type(ty) => {
+                    record_other_item(
+                        &mut mod_api,
+                        ty.ident.unraw().to_string(),
+                        &ty.vis,
+                        "type alias",
+                    );
                 }
-                Item::Fn(f) if is_unrestricted_pub(&f.vis) => {
-                    mod_api
-                        .other_items
-                        .insert(f.sig.ident.unraw().to_string(), "fn".into());
+                Item::Fn(f) => {
+                    record_other_item(&mut mod_api, f.sig.ident.unraw().to_string(), &f.vis, "fn");
                 }
-                Item::Const(c) if is_unrestricted_pub(&c.vis) => {
-                    mod_api
-                        .other_items
-                        .insert(c.ident.unraw().to_string(), "const".into());
+                Item::Const(c) => {
+                    record_other_item(&mut mod_api, c.ident.unraw().to_string(), &c.vis, "const");
                 }
-                Item::Static(s) if is_unrestricted_pub(&s.vis) => {
-                    mod_api
-                        .other_items
-                        .insert(s.ident.unraw().to_string(), "static".into());
+                Item::Static(s) => {
+                    record_other_item(&mut mod_api, s.ident.unraw().to_string(), &s.vis, "static");
                 }
-                Item::Union(u) if is_unrestricted_pub(&u.vis) => {
-                    mod_api
-                        .other_items
-                        .insert(u.ident.unraw().to_string(), "union".into());
+                Item::Union(u) => {
+                    record_other_item(&mut mod_api, u.ident.unraw().to_string(), &u.vis, "union");
                 }
                 _ => {}
             }
         }
 
-        modules.insert(mod_path, mod_api);
+        modules.push((mod_path, mod_api));
     }
 
-    Ok(Ok(KernelCrateApi { modules }))
+    Ok(ParsedFileSummary {
+        modules,
+        external_mods,
+        new_modules_discovered,
+    })
+}
+
+fn record_other_item(mod_api: &mut KernelModuleApi, name: String, vis: &Visibility, kind: &str) {
+    if is_reserved_contract_name(&name) {
+        mod_api.shadowed_reserved_names.insert(name.clone());
+    }
+    if is_unrestricted_pub(vis) {
+        mod_api.other_items.insert(name, kind.into());
+    } else {
+        mod_api.private_names.insert(name);
+    }
+}
+
+fn is_canonical_std_reserved_import(edge: &KernelUseEdge, orig: &str, exported_as: &str) -> bool {
+    if orig != exported_as || edge.leading_crate || edge.leading_self || edge.super_count > 0 {
+        return false;
+    }
+    let segs: Vec<&str> = edge.path_segments.iter().map(String::as_str).collect();
+    matches!(
+        (segs.as_slice(), orig),
+        (["core" | "std", "marker"], "Send" | "Sync" | "Sized")
+            | (["core" | "std", "fmt"], "Debug")
+            | (["core" | "std"], "fmt" | "marker")
+    )
+}
+
+fn is_blanket_for_type_param(imp: &syn::ItemImpl) -> bool {
+    let type_params: BTreeSet<String> = imp
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            GenericParam::Type(tp) => Some(tp.ident.unraw().to_string()),
+            _ => None,
+        })
+        .collect();
+    if type_params.is_empty() {
+        return false;
+    }
+    let mut ty = imp.self_ty.as_ref();
+    loop {
+        match ty {
+            Type::Paren(p) => ty = p.elem.as_ref(),
+            Type::Group(g) => ty = g.elem.as_ref(),
+            _ => break,
+        }
+    }
+    match ty {
+        Type::Path(tp)
+            if tp.qself.is_none()
+                && tp.path.leading_colon.is_none()
+                && tp.path.segments.len() == 1
+                && matches!(tp.path.segments[0].arguments, PathArguments::None) =>
+        {
+            type_params.contains(&tp.path.segments[0].ident.unraw().to_string())
+        }
+        _ => false,
+    }
+}
+
+fn parent_dir_of(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => CANONICAL_KERNEL_DIR,
+    }
 }
 
 fn is_unrestricted_pub(vis: &Visibility) -> bool {
@@ -479,10 +721,75 @@ fn has_any_generics(generics: &Generics) -> bool {
         .is_some_and(|w| !w.predicates.is_empty())
 }
 
+fn has_type_or_const_generics(generics: &Generics) -> bool {
+    generics
+        .params
+        .iter()
+        .any(|p| matches!(p, GenericParam::Type(_) | GenericParam::Const(_)))
+}
+
+fn has_where_self_sized(generics: &Generics) -> bool {
+    let Some(wc) = &generics.where_clause else {
+        return false;
+    };
+    wc.predicates.iter().any(|pred| {
+        let WherePredicate::Type(pt) = pred else {
+            return false;
+        };
+        if pt.lifetimes.is_some() || !matches!(normalize_type(&pt.bounded_ty), KernelType::SelfType)
+        {
+            return false;
+        }
+        pt.bounds.iter().any(|b| {
+            let TypeParamBound::Trait(tb) = b else {
+                return false;
+            };
+            if tb.lifetimes.is_some() || tb.maybe.is_some() || tb.modifiers.require_empty().is_err()
+            {
+                return false;
+            }
+            normalize_simple_path(&tb.path).is_some_and(|p| {
+                matches!(
+                    p.segments.join("::").as_str(),
+                    "Sized" | "core::marker::Sized" | "std::marker::Sized"
+                )
+            })
+        })
+    })
+}
+
+struct NonDynSafeTypeFinder(bool);
+
+impl<'ast> Visit<'ast> for NonDynSafeTypeFinder {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        if ident == "Self" {
+            self.0 = true;
+        }
+    }
+
+    fn visit_type_impl_trait(&mut self, _node: &'ast syn::TypeImplTrait) {
+        self.0 = true;
+    }
+}
+
+fn type_breaks_dyn_safety(ty: &Type) -> bool {
+    let mut finder = NonDynSafeTypeFinder(false);
+    finder.visit_type(ty);
+    finder.0
+}
+
+fn generics_mention_self(generics: &Generics) -> bool {
+    let mut finder = NonDynSafeTypeFinder(false);
+    finder.visit_generics(generics);
+    finder.0
+}
+
 fn extract_fn_sig(sig: &Signature, public: bool, has_body: bool) -> KernelFnSig {
     let mut receiver = KernelReceiver::None;
     let mut param_types = Vec::new();
     let mut arg_unsupported_attr: Option<String> = None;
+    let where_self_sized = has_where_self_sized(&sig.generics);
+    let mut mentions_self = !where_self_sized && generics_mention_self(&sig.generics);
 
     for (idx, arg) in sig.inputs.iter().enumerate() {
         match arg {
@@ -508,6 +815,9 @@ fn extract_fn_sig(sig: &Signature, public: bool, has_body: bool) -> KernelFnSig 
                 if arg_unsupported_attr.is_none() {
                     arg_unsupported_attr = find_unsupported_attr(&pt.attrs, false, false);
                 }
+                if type_breaks_dyn_safety(&pt.ty) {
+                    mentions_self = true;
+                }
                 param_types.push(normalize_type(&pt.ty));
             }
         }
@@ -515,7 +825,12 @@ fn extract_fn_sig(sig: &Signature, public: bool, has_body: bool) -> KernelFnSig 
 
     let return_type = match &sig.output {
         ReturnType::Default => KernelType::Unit,
-        ReturnType::Type(_, ty) => normalize_type(ty),
+        ReturnType::Type(_, ty) => {
+            if type_breaks_dyn_safety(ty) {
+                mentions_self = true;
+            }
+            normalize_type(ty)
+        }
     };
 
     KernelFnSig {
@@ -527,6 +842,9 @@ fn extract_fn_sig(sig: &Signature, public: bool, has_body: bool) -> KernelFnSig 
         has_abi: sig.abi.is_some(),
         is_variadic: sig.variadic.is_some(),
         has_generics: has_any_generics(&sig.generics),
+        has_type_or_const_generics: has_type_or_const_generics(&sig.generics),
+        has_where_self_sized: where_self_sized,
+        mentions_self_type: mentions_self,
         receiver,
         param_types,
         return_type,
@@ -697,46 +1015,64 @@ fn build_use_edge(
     }
 }
 
+struct LoadedChildModule {
+    file_path: String,
+    next_child_dir: String,
+    src: String,
+}
+
 fn load_child_module_file<F>(
-    read_file: &mut F,
-    current_file: &str,
+    read_bounded: &mut F,
+    current_child_dir: &str,
     child_name: &str,
     explicit_path: Option<&str>,
-) -> Result<Option<(String, String)>>
+    max_bytes: usize,
+) -> Result<std::result::Result<Option<LoadedChildModule>, String>>
 where
-    F: FnMut(&str) -> Result<Option<String>>,
+    F: FnMut(&str, usize) -> Result<BoundedSourceRead>,
 {
-    let parent_dir = match current_file.rsplit_once('/') {
-        Some((dir, _)) => dir,
-        None => CANONICAL_KERNEL_DIR,
-    };
-    let mut candidates: Vec<String> = Vec::new();
+    let mut candidates: Vec<(String, String)> = Vec::new();
     if let Some(explicit) = explicit_path {
-        if let Some(joined) = normalize_joined_rel_path(parent_dir, explicit)
-            && joined.starts_with(&format!("{CANONICAL_KERNEL_DIR}/"))
-        {
-            candidates.push(joined);
-        }
-    } else {
-        let file_name = current_file
-            .rsplit_once('/')
-            .map_or(current_file, |(_, f)| f);
-        let search_dir = if file_name == "lib.rs" || file_name == "mod.rs" {
-            parent_dir.to_string()
-        } else {
-            let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-            format!("{parent_dir}/{stem}")
+        let Some(joined) = normalize_joined_rel_path(current_child_dir, explicit) else {
+            return Ok(Err(format!("invalid #[path = \"{explicit}\"]")));
         };
-        candidates.push(format!("{search_dir}/{child_name}.rs"));
-        candidates.push(format!("{search_dir}/{child_name}/mod.rs"));
+        if !joined.starts_with(&format!("{CANONICAL_KERNEL_DIR}/")) {
+            return Ok(Err(format!(
+                "#[path = \"{explicit}\"] escapes '{CANONICAL_KERNEL_DIR}'"
+            )));
+        }
+        let next_dir = parent_dir_of(&joined).to_string();
+        candidates.push((joined, next_dir));
+    } else {
+        let next_dir = format!("{current_child_dir}/{child_name}");
+        candidates.push((
+            format!("{current_child_dir}/{child_name}.rs"),
+            next_dir.clone(),
+        ));
+        candidates.push((format!("{current_child_dir}/{child_name}/mod.rs"), next_dir));
     }
 
-    for candidate in candidates {
-        if let Some(content) = read_file(&candidate)? {
-            return Ok(Some((candidate, content)));
+    for (candidate, next_dir) in candidates {
+        match read_bounded(&candidate, max_bytes)? {
+            BoundedSourceRead::Missing => continue,
+            BoundedSourceRead::TooLarge(len) => {
+                return Ok(Err(format!(
+                    "module '{candidate}' size {len} exceeds remaining inspection budget ({max_bytes} bytes)"
+                )));
+            }
+            BoundedSourceRead::InvalidUtf8 => {
+                return Ok(Err(format!("module '{candidate}' is not valid UTF-8")));
+            }
+            BoundedSourceRead::Ok(content) => {
+                return Ok(Ok(Some(LoadedChildModule {
+                    file_path: candidate,
+                    next_child_dir: next_dir,
+                    src: content,
+                })));
+            }
         }
     }
-    Ok(None)
+    Ok(Ok(None))
 }
 
 /// Iterative O(N) byte-length and delimiter-nesting pre-check executed BEFORE `syn::parse_file`
@@ -751,10 +1087,10 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
+    let mut angle_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
-        // Line comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -762,7 +1098,6 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
             }
             continue;
         }
-        // Nested block comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
             let mut cdepth = 1usize;
@@ -782,12 +1117,10 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
             }
             continue;
         }
-        // Raw string literal
         if let Some(end) = try_skip_raw_string(bytes, i) {
             i = end;
             continue;
         }
-        // Byte/C string or normal string
         if (b == b'b' || b == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
             i = skip_quoted(bytes, i + 1, b'"')?;
             continue;
@@ -796,7 +1129,6 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
             i = skip_quoted(bytes, i, b'"')?;
             continue;
         }
-        // Byte char literal or char literal (leaving lifetimes `'a` untouched)
         if b == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
             i = skip_quoted(bytes, i + 1, b'\'')?;
             continue;
@@ -807,9 +1139,22 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
             i = end;
             continue;
         }
+        // Skip two-char arrow/shift/comparison tokens so they do not perturb angle-bracket nesting.
+        if i + 1 < bytes.len()
+            && matches!(
+                (b, bytes[i + 1]),
+                (b'-', b'>') | (b'=', b'>') | (b'<', b'=') | (b'>', b'=') | (b'<', b'<')
+            )
+        {
+            i += 2;
+            continue;
+        }
 
         match b {
             b'(' | b'[' | b'{' => {
+                if b == b'{' {
+                    angle_depth = 0;
+                }
                 depth += 1;
                 if depth > MAX_DELIMITER_DEPTH {
                     return Err(format!(
@@ -818,7 +1163,24 @@ fn check_source_bounds(src: &str) -> std::result::Result<(), String> {
                 }
             }
             b')' | b']' | b'}' => {
+                if b == b'}' {
+                    angle_depth = 0;
+                }
                 depth = depth.saturating_sub(1);
+            }
+            b';' => {
+                angle_depth = 0;
+            }
+            b'<' => {
+                angle_depth += 1;
+                if angle_depth > MAX_ANGLE_DEPTH {
+                    return Err(format!(
+                        "Rust source exceeds maximum generic angle nesting depth ({MAX_ANGLE_DEPTH})"
+                    ));
+                }
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
             }
             _ => {}
         }
@@ -899,47 +1261,174 @@ fn try_skip_char_literal(src: &str, open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blocks_application::kernel::{RequiredKernelPort, verify_kernel_api};
 
     #[test]
-    fn pre_parse_bounds_enforce_depth_and_size_caps_on_small_thread_stack() {
+    fn small_stack_thread_enforces_pre_retention_bounds_and_succeeds_full_syn_parse_traverse_drop()
+    {
         let handle = std::thread::Builder::new()
-            .name("small-stack-syn-bounds".into())
+            .name("small-stack-syn-full".into())
             .stack_size(128 * 1024)
             .spawn(|| {
-                let at_limit = format!(
-                    "{}{}",
-                    "{".repeat(MAX_DELIMITER_DEPTH),
-                    "}".repeat(MAX_DELIMITER_DEPTH)
-                );
-                assert!(check_source_bounds(&at_limit).is_ok());
-
+                // 1. Rejection bounds: depth 65/256, single file > 512 KiB, module count > 64,
+                //    and cumulative total bytes > 2 MiB rejected BEFORE retaining child sources.
                 let over_limit = format!(
                     "{}{}",
                     "{".repeat(MAX_DELIMITER_DEPTH + 1),
                     "}".repeat(MAX_DELIMITER_DEPTH + 1)
                 );
-                let err = check_source_bounds(&over_limit).unwrap_err();
-                assert!(err.contains("delimiter nesting depth"), "{err}");
+                assert!(
+                    check_source_bounds(&over_limit)
+                        .unwrap_err()
+                        .contains("delimiter nesting depth")
+                );
 
                 let deep = format!("fn f() {}{}", "{".repeat(256), "}".repeat(256));
                 let res = extract_canonical_kernel_api(
-                    |p| {
-                        Ok((p == "contracts/crates/shared/kernel/domain/src/lib.rs")
-                            .then(|| deep.clone()))
+                    |p, _| {
+                        Ok(if p == "contracts/crates/shared/kernel/domain/src/lib.rs" {
+                            BoundedSourceRead::Ok(deep.clone())
+                        } else {
+                            BoundedSourceRead::Missing
+                        })
                     },
                     "contracts/crates/shared/kernel/domain/src/lib.rs",
                 )
                 .unwrap();
                 assert!(res.unwrap_err().contains("delimiter nesting depth"));
 
-                let oversized = " ".repeat(MAX_KERNEL_FILE_BYTES + 1);
+                // Module cap checked BEFORE calling read_bounded on ANY excess child file.
+                let many_mods: String = (0..=MAX_KERNEL_MODULES)
+                    .map(|idx| format!("mod m{idx};\n"))
+                    .collect();
+                let mut reads = 0usize;
+                let mod_cap_res = extract_canonical_kernel_api(
+                    |p, _| {
+                        reads += 1;
+                        Ok(if p == "contracts/crates/shared/kernel/domain/src/lib.rs" {
+                            BoundedSourceRead::Ok(many_mods.clone())
+                        } else {
+                            BoundedSourceRead::Ok(String::new())
+                        })
+                    },
+                    "contracts/crates/shared/kernel/domain/src/lib.rs",
+                )
+                .unwrap();
+                assert!(mod_cap_res.unwrap_err().contains("exceeds inspection cap"));
+                assert_eq!(reads, 1, "must refuse > 64 modules before reading children");
+
+                // Cumulative total-bytes cap (> 2 MiB) enforced BEFORE reading/retaining excess file.
+                let mut total_reads = 0usize;
+                let five_mods = "mod a;\nmod b;\nmod c;\nmod d;\nmod e;\n";
+                let filler_500k = format!("// {}\n", "x".repeat(500 * 1024));
+                let total_cap_res = extract_canonical_kernel_api(
+                    |p, max_bytes| {
+                        total_reads += 1;
+                        if p == "contracts/crates/shared/kernel/domain/src/lib.rs" {
+                            return Ok(BoundedSourceRead::Ok(five_mods.to_string()));
+                        }
+                        if filler_500k.len() > max_bytes {
+                            return Ok(BoundedSourceRead::TooLarge(filler_500k.len() as u64));
+                        }
+                        Ok(BoundedSourceRead::Ok(filler_500k.clone()))
+                    },
+                    "contracts/crates/shared/kernel/domain/src/lib.rs",
+                )
+                .unwrap();
                 assert!(
-                    check_source_bounds(&oversized)
+                    total_cap_res
                         .unwrap_err()
-                        .contains("exceeds limit")
+                        .contains("exceeds remaining inspection budget")
                 );
+                assert_eq!(
+                    total_reads, 6,
+                    "5th 500 KiB child must be rejected by pre-read budget check before retaining bytes"
+                );
+
+                // Deep generic angle nesting (> MAX_ANGLE_DEPTH) rejected BEFORE syn::parse_file.
+                let deep_angles = format!(
+                    "type T = {}u8{};",
+                    "Option<".repeat(MAX_ANGLE_DEPTH + 1),
+                    ">".repeat(MAX_ANGLE_DEPTH + 1)
+                );
+                assert!(
+                    check_source_bounds(&deep_angles)
+                        .unwrap_err()
+                        .contains("generic angle nesting depth")
+                );
+
+                // 2. Successful full `syn` parsing (including exact MAX_DELIMITER_DEPTH nested
+                //    blocks and MAX_ANGLE_DEPTH nested generics), nested-module + nested-use
+                //    traversal, exact verification, AND drop called from a 128 KiB caller stack!
+                let at_limit_blocks = format!(
+                    "fn deep_valid() {{ {} {} }}",
+                    "{".repeat(MAX_DELIMITER_DEPTH - 1),
+                    "}".repeat(MAX_DELIMITER_DEPTH - 1)
+                );
+                let at_limit_angles = format!(
+                    "type AtLimitAngles = {}u8{};",
+                    "Option<".repeat(MAX_ANGLE_DEPTH),
+                    ">".repeat(MAX_ANGLE_DEPTH)
+                );
+                let lib_src = format!(
+                    r#"
+{at_limit_blocks}
+{at_limit_angles}
+mod outer {{
+    pub mod time {{
+        pub struct Timestamp(i64);
+        impl Timestamp {{
+            pub const fn from_unix_millis(m: i64) -> Self {{ Self(m) }}
+            pub const fn as_unix_millis(&self) -> i64 {{ self.0 }}
+        }}
+        pub trait Clock: Send + Sync {{
+            fn now(&self) -> Timestamp;
+            fn default_millis(&self) -> i64 {{ self.now().as_unix_millis() }}
+            fn observe<T>(&self, _v: T) where Self: Sized {{}}
+        }}
+    }}
+    pub mod ports;
+}}
+pub use crate::outer::{{time::{{Clock, Timestamp}}, ports::IdFactory}};
+"#
+                );
+                let mut files: BTreeMap<&str, String> = BTreeMap::new();
+                files.insert("contracts/crates/shared/kernel/domain/src/lib.rs", lib_src);
+                files.insert(
+                    "contracts/crates/shared/kernel/domain/src/outer/ports.rs",
+                    r#"
+pub trait IdFactory: Send + Sync {
+    fn new_id(&self) -> [u8; 16];
+    fn helper<T>(&self, _v: T) where Self: Sized {}
+    fn nested_type_shape(&self) -> Option<Result<([u8; 4], (i64, u32)), ()>> { None }
+}
+"#
+                    .to_string(),
+                );
+                let api = extract_canonical_kernel_api(
+                    |p, max_bytes| {
+                        Ok(match files.get(p) {
+                            Some(src) if src.len() > max_bytes => {
+                                BoundedSourceRead::TooLarge(src.len() as u64)
+                            }
+                            Some(src) => BoundedSourceRead::Ok(src.clone()),
+                            None => BoundedSourceRead::Missing,
+                        })
+                    },
+                    "contracts/crates/shared/kernel/domain/src/lib.rs",
+                )
+                .unwrap()
+                .expect("accepted nested modules at MAX_DELIMITER_DEPTH must parse cleanly on 128 KiB caller stack");
+
+                assert!(verify_kernel_api(&api, RequiredKernelPort::Clock, "rust-clock").is_ok());
+                assert!(
+                    verify_kernel_api(&api, RequiredKernelPort::IdFactory, "rust-identity").is_ok()
+                );
+                drop(api);
             })
             .expect("spawn small-stack thread");
-        handle.join().expect("small-stack syn bounds test passed");
+        handle
+            .join()
+            .expect("small-stack full parse/traverse/verify/drop test passed");
     }
 }

@@ -91,6 +91,7 @@ pub struct LocalCrateObserved {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KernelManifestObserved {
     pub package_name: Option<String>,
+    pub lib_name: Option<String>,
     pub lib_path: Option<String>,
     pub has_build_deps: bool,
     pub build_dep_labels: Vec<String>,
@@ -139,6 +140,9 @@ pub struct KernelFnSig {
     pub has_abi: bool,
     pub is_variadic: bool,
     pub has_generics: bool,
+    pub has_type_or_const_generics: bool,
+    pub has_where_self_sized: bool,
+    pub mentions_self_type: bool,
     pub receiver: KernelReceiver,
     pub param_types: Vec<KernelType>,
     pub return_type: KernelType,
@@ -220,6 +224,15 @@ pub struct KernelModuleApi {
     /// Public non-trait/non-struct definitions (enum, type, fn, static, const, union) or
     /// conditional/unsupported declarations occupying a name in this module.
     pub other_items: BTreeMap<String, String>,
+    /// Non-public item names and private `use` bindings in this module (used to detect
+    /// `E0603` private shadowing of `pub use ...::*` glob re-exports).
+    pub private_names: std::collections::BTreeSet<String>,
+    /// Reserved primitive/prelude names (`u8`, `i64`, `Send`, `Sync`, `Debug`, `Sized`)
+    /// shadowed by a local definition or non-canonical import in this module.
+    pub shadowed_reserved_names: std::collections::BTreeSet<String>,
+    /// Trait paths implemented via a blanket `impl<..., T, ...> TraitPath for T` in this module
+    /// (used to reject `E0119` conflicting blanket impls).
+    pub blanket_trait_impls: Vec<KernelPath>,
     pub pub_uses: Vec<KernelUseEdge>,
     pub local_uses: Vec<KernelUseEdge>,
     pub inherent_impls: Vec<KernelInherentImpl>,

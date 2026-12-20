@@ -1,7 +1,7 @@
 //! Read-only consumer workspace scanner, non-destructive `toml_edit` patchers, and wiring inspector.
 
 use crate::catalog_fs::read_dir_string_optional;
-use crate::kernel_syntax::extract_canonical_kernel_api;
+use crate::kernel_syntax::{BoundedSourceRead, extract_canonical_kernel_api};
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
     CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, KernelCrateApi,
@@ -630,9 +630,12 @@ impl WorkspaceStore for FsWorkspaceStore {
         match raw.parse::<toml::Table>() {
             Ok(table) => {
                 let (pkg, edges) = parse_crate_package_and_edges(&table);
-                let lib_path = table
-                    .get("lib")
-                    .and_then(toml::Value::as_table)
+                let lib_table = table.get("lib").and_then(toml::Value::as_table);
+                let lib_name = lib_table
+                    .and_then(|lib| lib.get("name"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string);
+                let lib_path = lib_table
                     .and_then(|lib| lib.get("path"))
                     .and_then(toml::Value::as_str)
                     .map(str::to_string);
@@ -646,6 +649,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                     .collect();
                 Ok(Some(KernelManifestObserved {
                     package_name: pkg.name,
+                    lib_name,
                     lib_path,
                     has_build_deps: !build_dep_labels.is_empty(),
                     build_dep_labels,
@@ -663,7 +667,50 @@ impl WorkspaceStore for FsWorkspaceStore {
         &self,
         root_file: &str,
     ) -> Result<std::result::Result<KernelCrateApi, String>> {
-        extract_canonical_kernel_api(|rel| self.read_file(rel), root_file)
+        let dir = Dir::open(&self.repo_root)?;
+        extract_canonical_kernel_api(
+            |rel, max_bytes| read_bounded_utf8_file(&dir, rel, max_bytes),
+            root_file,
+        )
+    }
+}
+
+fn read_bounded_utf8_file(dir: &Dir, rel: &str, max_bytes: usize) -> Result<BoundedSourceRead> {
+    use crate::catalog_fs::sanitize_relative_path;
+    use std::io::Read;
+    use std::path::Component;
+
+    let clean = sanitize_relative_path(rel)?;
+    let parts: Vec<&str> = clean
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let Some((file_name, parents)) = parts.split_last() else {
+        return Ok(BoundedSourceRead::Missing);
+    };
+    let Some(parent_dir) = dir.walk(parents)? else {
+        return Ok(BoundedSourceRead::Missing);
+    };
+    let Some((file, len)) = parent_dir.open_file(file_name)? else {
+        return Ok(BoundedSourceRead::Missing);
+    };
+    if len > max_bytes as u64 {
+        return Ok(BoundedSourceRead::TooLarge(len));
+    }
+    let mut buf = Vec::new();
+    let cap_plus_one = (max_bytes as u64).saturating_add(1);
+    file.take(cap_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|e| HachiError::io(rel.to_string(), e))?;
+    if buf.len() > max_bytes {
+        return Ok(BoundedSourceRead::TooLarge(buf.len() as u64));
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => Ok(BoundedSourceRead::Ok(text)),
+        Err(_) => Ok(BoundedSourceRead::InvalidUtf8),
     }
 }
 

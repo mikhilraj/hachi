@@ -552,8 +552,8 @@ mod tests {
         assert!(live.now().as_unix_millis() > 1_577_836_800_000);
 
         let fixed = FixedClock::new(Timestamp::from_unix_millis(-1_000));
-        assert_eq!(fixed.now(), Timestamp::from_unix_millis(-1_000));
-        assert_eq!(fixed.advance_millis(1_500), Timestamp::from_unix_millis(500));
-        assert_eq!(fixed.now(), Timestamp::from_unix_millis(500));
+        assert_eq!(fixed.now().as_unix_millis(), -1_000);
+        assert_eq!(fixed.advance_millis(1_500).as_unix_millis(), 500);
+        assert_eq!(fixed.now().as_unix_millis(), 500);
     }
 }
