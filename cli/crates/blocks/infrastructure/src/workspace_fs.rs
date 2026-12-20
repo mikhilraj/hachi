@@ -3,9 +3,9 @@
 use crate::catalog_fs::read_dir_string_optional;
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
-    CrateDepEdgeSpec, CrateDepObserved, CratePackageObserved, OwnerEntryObserved, OwnerEntrySpec,
-    WorkspaceDepObserved, WorkspaceDepSpec, WorkspacePackageFields, WorkspaceStore,
-    WorkspaceWiringSnapshot,
+    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, LocalCrateObserved,
+    OwnerEntryObserved, OwnerEntrySpec, WorkspaceDepObserved, WorkspaceDepSpec,
+    WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
     BlocksLock, CatalogSourceKind, InstallMode, LocalOwner, LockedBlock, LockedFile, UpdatePolicy,
@@ -520,50 +520,62 @@ impl WorkspaceStore for FsWorkspaceStore {
             }
         }
 
-        // Inspect each workspace member's Cargo.toml `[package]`, `[dependencies]`, and `[target.*.dependencies]`.
+        // Inspect each workspace member's Cargo.toml `[package]` and ALL dependency sections
+        // (`dependencies`, `build-dependencies`, `dev-dependencies`, plus `[target.<cfg>.*]`).
+        let mut seen_repo_dirs: BTreeSet<String> = BTreeSet::new();
         for member in &snap.workspace_members {
+            if let Some(norm_dir) = normalize_rel_join(workspace_root, member) {
+                seen_repo_dirs.insert(norm_dir);
+            }
             let crate_cargo_rel = format!("{workspace_root}/{member}/Cargo.toml");
-            if let Some(raw) = self.read_file(&crate_cargo_rel)?
-                && let Ok(table) = raw.parse::<toml::Table>()
-            {
-                if let Some(pkg) = table.get("package").and_then(toml::Value::as_table) {
-                    let inherits = |key: &str| {
-                        pkg.get(key)
-                            .and_then(toml::Value::as_table)
-                            .and_then(|t| t.get("workspace"))
-                            .and_then(toml::Value::as_bool)
-                            .unwrap_or(false)
-                    };
-                    snap.crate_packages.insert(
-                        member.clone(),
-                        CratePackageObserved {
-                            name: pkg
-                                .get("name")
-                                .and_then(toml::Value::as_str)
-                                .map(str::to_string),
-                            version_workspace: inherits("version"),
-                            edition_workspace: inherits("edition"),
-                            rust_version_workspace: inherits("rust-version"),
-                            license_workspace: inherits("license"),
-                        },
-                    );
-                }
-                let mut edges = Vec::new();
-                if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
-                    collect_observed_crate_edges(deps, None, &mut edges);
-                }
-                if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
-                    for (cfg, cfg_val) in targets {
-                        if let Some(deps) = cfg_val
-                            .as_table()
-                            .and_then(|t| t.get("dependencies"))
-                            .and_then(toml::Value::as_table)
+            if let Some(raw) = self.read_file(&crate_cargo_rel)? {
+                match raw.parse::<toml::Table>() {
+                    Ok(table) => {
+                        let (pkg, edges) = parse_crate_package_and_edges(&table);
+                        if pkg.name.is_some()
+                            || pkg.version_workspace
+                            || pkg.edition_workspace
+                            || pkg.rust_version_workspace
+                            || pkg.license_workspace
                         {
-                            collect_observed_crate_edges(deps, Some(cfg.clone()), &mut edges);
+                            snap.crate_packages.insert(member.clone(), pkg);
                         }
+                        snap.crate_dep_edges.insert(member.clone(), edges);
+                    }
+                    Err(err) => {
+                        snap.malformed_manifests
+                            .push(format!("{crate_cargo_rel}: {err}"));
                     }
                 }
-                snap.crate_dep_edges.insert(member.clone(), edges);
+            }
+        }
+
+        // Also inspect any local path crate referenced via `[workspace.dependencies]` outside
+        // `[workspace].members` (e.g. `../contracts/crates/shared/kernel/domain`) so build/normal
+        // dependency cycles across reused kernel crates cannot hide from verification.
+        let mut extra_local_dirs: BTreeSet<String> = BTreeSet::new();
+        for obs in snap.workspace_dep_keys.values() {
+            if let Some(rel) = obs.path.as_deref()
+                && let Some(norm_dir) = normalize_rel_join(workspace_root, rel)
+                && !seen_repo_dirs.contains(&norm_dir)
+            {
+                extra_local_dirs.insert(norm_dir);
+            }
+        }
+        for norm_dir in extra_local_dirs {
+            let crate_cargo_rel = format!("{norm_dir}/Cargo.toml");
+            if let Some(raw) = self.read_file(&crate_cargo_rel)? {
+                match raw.parse::<toml::Table>() {
+                    Ok(table) => {
+                        let (package, edges) = parse_crate_package_and_edges(&table);
+                        snap.path_dep_crates
+                            .insert(norm_dir, LocalCrateObserved { package, edges });
+                    }
+                    Err(err) => {
+                        snap.malformed_manifests
+                            .push(format!("{crate_cargo_rel}: {err}"));
+                    }
+                }
             }
         }
 
@@ -612,8 +624,79 @@ impl WorkspaceStore for FsWorkspaceStore {
     }
 }
 
+fn normalize_rel_join(base: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in base.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn parse_crate_package_and_edges(
+    table: &toml::Table,
+) -> (CratePackageObserved, Vec<CrateDepObserved>) {
+    let pkg_obs = if let Some(pkg) = table.get("package").and_then(toml::Value::as_table) {
+        let inherits = |key: &str| {
+            pkg.get(key)
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("workspace"))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false)
+        };
+        CratePackageObserved {
+            name: pkg
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .map(str::to_string),
+            version_workspace: inherits("version"),
+            edition_workspace: inherits("edition"),
+            rust_version_workspace: inherits("rust-version"),
+            license_workspace: inherits("license"),
+        }
+    } else {
+        CratePackageObserved::default()
+    };
+
+    let mut edges = Vec::new();
+    collect_dep_sections(table, None, &mut edges);
+    if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+        for (cfg, cfg_val) in targets {
+            if let Some(tbl) = cfg_val.as_table() {
+                collect_dep_sections(tbl, Some(cfg.clone()), &mut edges);
+            }
+        }
+    }
+    (pkg_obs, edges)
+}
+
+fn collect_dep_sections(
+    table: &toml::Table,
+    target_cfg: Option<String>,
+    out: &mut Vec<CrateDepObserved>,
+) {
+    let sections = [
+        ("dependencies", CrateDepKind::Normal),
+        ("build-dependencies", CrateDepKind::Build),
+        ("build_dependencies", CrateDepKind::Build),
+        ("dev-dependencies", CrateDepKind::Dev),
+        ("dev_dependencies", CrateDepKind::Dev),
+    ];
+    for (section_key, kind) in sections {
+        if let Some(deps) = table.get(section_key).and_then(toml::Value::as_table) {
+            collect_observed_crate_edges(deps, kind, target_cfg.clone(), out);
+        }
+    }
+}
+
 fn collect_observed_crate_edges(
     deps: &toml::Table,
+    kind: CrateDepKind,
     target_cfg: Option<String>,
     out: &mut Vec<CrateDepObserved>,
 ) {
@@ -621,12 +704,14 @@ fn collect_observed_crate_edges(
         let obs = match v {
             toml::Value::String(ver) => CrateDepObserved {
                 key: k.clone(),
+                kind,
                 version: Some(ver.clone()),
                 target_cfg: target_cfg.clone(),
                 ..Default::default()
             },
             toml::Value::Table(tbl) => CrateDepObserved {
                 key: k.clone(),
+                kind,
                 workspace: tbl
                     .get("workspace")
                     .and_then(toml::Value::as_bool)
@@ -731,17 +816,19 @@ fn inspect_crate_manifest(
             }
         }
     };
-    if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
-        collect_deps(deps);
+    for section in ["dependencies", "build-dependencies", "build_dependencies"] {
+        if let Some(deps) = table.get(section).and_then(toml::Value::as_table) {
+            collect_deps(deps);
+        }
     }
     if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
         for (_cfg, tbl) in targets {
-            if let Some(deps) = tbl
-                .as_table()
-                .and_then(|t| t.get("dependencies"))
-                .and_then(toml::Value::as_table)
-            {
-                collect_deps(deps);
+            if let Some(target_tbl) = tbl.as_table() {
+                for section in ["dependencies", "build-dependencies", "build_dependencies"] {
+                    if let Some(deps) = target_tbl.get(section).and_then(toml::Value::as_table) {
+                        collect_deps(deps);
+                    }
+                }
             }
         }
     }

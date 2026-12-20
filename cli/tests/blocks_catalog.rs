@@ -5883,3 +5883,395 @@ fn verify_rejects_wrong_local_workspace_paths_extra_owns_external_and_tampered_p
     );
     assert!(vbk["wiring_drift_count"].as_u64().unwrap() >= 1, "{vbk}");
 }
+
+#[test]
+fn verify_rejects_build_dep_cycles_and_forged_cargo_toml_hashes_while_preserving_local_edits_and_inheritance()
+ {
+    let tmp = TempDir::new("build-deps-cargo-hashes");
+    let (dist_repo, rev, dist_digests, dist_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let ext_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &dist_repo,
+        &rev,
+        &dist_digests,
+        &dist_tree,
+    );
+    let git_url = format!("file://{}", dist_repo.display());
+
+    let run_verify = |repo: &Path| -> (bool, Value) {
+        let (ok, out, err) = run_hachi(
+            repo,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &ext_cat.display().to_string(),
+                "--cache-dir",
+                &dist_repo.display().to_string(),
+                "--format",
+                "json",
+            ],
+        );
+        let parsed: Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("verify JSON ({e}): {out}\n{err}"));
+        (ok && parsed["ok"] == true, parsed)
+    };
+
+    let replace_locked_file_sha = |lock_text: &str, file_path: &str, new_sha: &str| -> String {
+        let mut lines: Vec<String> = lock_text.lines().map(str::to_string).collect();
+        let needle = format!("path = \"{file_path}\"");
+        let mut replaced = false;
+        for i in 0..lines.len() {
+            if lines[i].trim() == needle {
+                assert!(
+                    i + 1 < lines.len() && lines[i + 1].trim().starts_with("base_sha256 = "),
+                    "expected base_sha256 right after {needle}"
+                );
+                lines[i + 1] = format!("base_sha256 = \"{new_sha}\"");
+                replaced = true;
+                break;
+            }
+        }
+        assert!(replaced, "path {file_path} not found in lock:\n{lock_text}");
+        lines.join("\n") + "\n"
+    };
+
+    // 1. SDK target (`rust-sdk`) in BOTH `copy` and `reference` modes:
+    //    build-dep cycles, target-gated build-dep cycles, forged Cargo.toml base_sha256,
+    //    and legitimate local-edit reporting preservation.
+    for mode in ["copy", "reference"] {
+        let consumer = tmp.path().join(format!("sdk-{mode}"));
+        init_consumer_repo(&consumer, &["_cross_target", "rust-sdk"]);
+        write_file(
+            &consumer.join("sdk/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        );
+
+        let mut args = vec![
+            "blocks".to_string(),
+            "install".to_string(),
+            "rust-clock".to_string(),
+            "--target".to_string(),
+            "rust-sdk".to_string(),
+            "--mode".to_string(),
+            mode.to_string(),
+            "--approve".to_string(),
+            "--extra-catalog".to_string(),
+            ext_cat.display().to_string(),
+            "--cache-dir".to_string(),
+            dist_repo.display().to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        if mode == "reference" {
+            args.push("--reference-git-url".to_string());
+            args.push(git_url.clone());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (ok_i, out_i, err_i) = run_hachi(&consumer, &arg_refs);
+        assert!(ok_i, "sdk {mode} install failed:\n{out_i}\n{err_i}");
+
+        let (ok0, v0) = run_verify(&consumer);
+        assert!(ok0, "sdk {mode} clean verify must pass: {v0}");
+        assert_eq!(v0["modified_files"], 0);
+
+        let dom_cargo_path = consumer.join("sdk/crates/shared/clock/domain/Cargo.toml");
+        let infra_cargo_path = consumer.join("sdk/crates/shared/clock/infrastructure/Cargo.toml");
+        let lock_path = consumer.join(".hachi/blocks.lock.toml");
+        let clean_dom_cargo = fs::read_to_string(&dom_cargo_path).unwrap();
+        let clean_infra_cargo = fs::read_to_string(&infra_cargo_path).unwrap();
+        let clean_lock = fs::read_to_string(&lock_path).unwrap();
+
+        // 1a. Domain `[build-dependencies]` cycle -> MUST FAIL!
+        let dom_build_cycle = format!(
+            "{clean_dom_cargo}\n[build-dependencies]\nshared-clock-infrastructure = {{ workspace = true }}\n"
+        );
+        write_file(&dom_cargo_path, &dom_build_cycle);
+        let (ok_bc, vbc) = run_verify(&consumer);
+        assert!(
+            !ok_bc,
+            "sdk {mode}: domain [build-dependencies] cycle MUST fail verify: {vbc}"
+        );
+        assert!(vbc["wiring_drift_count"].as_u64().unwrap() >= 1, "{vbc}");
+
+        // 1b. Domain `[build-dependencies]` cycle + forged lock `base_sha256` -> MUST STILL FAIL!
+        let forged_dom_lock = replace_locked_file_sha(
+            &clean_lock,
+            "sdk/crates/shared/clock/domain/Cargo.toml",
+            &sha256_hex(dom_build_cycle.as_bytes()),
+        );
+        write_file(&lock_path, &forged_dom_lock);
+        let (ok_bcf, vbcf) = run_verify(&consumer);
+        assert!(
+            !ok_bcf,
+            "sdk {mode}: domain build-dep cycle with forged Cargo.toml lock SHA MUST fail: {vbcf}"
+        );
+        write_file(&lock_path, &clean_lock);
+
+        // 1c. Domain `[target.'cfg(unix)'.build-dependencies]` cycle -> MUST FAIL!
+        let dom_target_build_cycle = format!(
+            "{clean_dom_cargo}\n[target.'cfg(unix)'.build-dependencies]\nshared-clock-infrastructure = {{ workspace = true }}\n"
+        );
+        write_file(&dom_cargo_path, &dom_target_build_cycle);
+        let (ok_tbc, vtbc) = run_verify(&consumer);
+        assert!(
+            !ok_tbc,
+            "sdk {mode}: domain [target.'cfg(unix)'.build-dependencies] cycle MUST fail: {vtbc}"
+        );
+
+        // 1d. Domain deprecated underscore `[build_dependencies]` cycle -> MUST FAIL!
+        let dom_underscore_cycle = format!(
+            "{clean_dom_cargo}\n[build_dependencies]\nshared-clock-infrastructure = {{ workspace = true }}\n"
+        );
+        write_file(&dom_cargo_path, &dom_underscore_cycle);
+        let (ok_ubc, vubc) = run_verify(&consumer);
+        assert!(
+            !ok_ubc,
+            "sdk {mode}: domain [build_dependencies] cycle MUST fail: {vubc}"
+        );
+        write_file(&dom_cargo_path, &clean_dom_cargo);
+
+        // 1e. Owner crate `[build-dependencies]` and `[target.'cfg(unix)'.build-dependencies]` -> MUST FAIL!
+        write_file(
+            &infra_cargo_path,
+            &format!(
+                "{clean_infra_cargo}\n[build-dependencies]\nshared-clock-domain = {{ workspace = true }}\n"
+            ),
+        );
+        let (ok_ob, vob) = run_verify(&consumer);
+        assert!(
+            !ok_ob,
+            "sdk {mode}: owner [build-dependencies] MUST fail verify: {vob}"
+        );
+        write_file(
+            &infra_cargo_path,
+            &format!(
+                "{clean_infra_cargo}\n[target.'cfg(unix)'.build-dependencies]\nshared-clock-domain = {{ workspace = true }}\n"
+            ),
+        );
+        let (ok_otb, votb) = run_verify(&consumer);
+        assert!(
+            !ok_otb,
+            "sdk {mode}: owner [target.'cfg(unix)'.build-dependencies] MUST fail verify: {votb}"
+        );
+        write_file(&infra_cargo_path, &clean_infra_cargo);
+
+        // 1f. Replacing ONLY domain Cargo.toml `base_sha256` with another valid 64-hex -> MUST FAIL!
+        let bogus_dom_lock = replace_locked_file_sha(
+            &clean_lock,
+            "sdk/crates/shared/clock/domain/Cargo.toml",
+            &"f".repeat(64),
+        );
+        write_file(&lock_path, &bogus_dom_lock);
+        let (ok_bdl, vbdl) = run_verify(&consumer);
+        assert!(
+            !ok_bdl,
+            "sdk {mode}: bogus 64-hex base_sha256 for domain Cargo.toml MUST fail: {vbdl}"
+        );
+
+        // 1g. Replacing ONLY infra Cargo.toml `base_sha256` with another valid 64-hex -> MUST FAIL!
+        let bogus_infra_lock = replace_locked_file_sha(
+            &clean_lock,
+            "sdk/crates/shared/clock/infrastructure/Cargo.toml",
+            &"e".repeat(64),
+        );
+        write_file(&lock_path, &bogus_infra_lock);
+        let (ok_bil, vbil) = run_verify(&consumer);
+        assert!(
+            !ok_bil,
+            "sdk {mode}: bogus 64-hex base_sha256 for infra Cargo.toml MUST fail: {vbil}"
+        );
+
+        // 1h. Legitimate local comment edit on Cargo.toml (WITHOUT tampering lock) ->
+        //     verify stays ok=true AND reports `locally_modified`!
+        write_file(&lock_path, &clean_lock);
+        let edited_infra = format!("{clean_infra_cargo}\n# local maintainer note\n");
+        write_file(&infra_cargo_path, &edited_infra);
+        let (ok_le, vle) = run_verify(&consumer);
+        assert!(
+            ok_le,
+            "sdk {mode}: legitimate comment edit on infra Cargo.toml must remain ok: {vle}"
+        );
+        assert_eq!(vle["modified_files"], 1, "{vle}");
+        assert_eq!(vle["wiring_drift_count"], 0, "{vle}");
+
+        // And forging the lock to disguise that legitimate comment edit as clean -> MUST FAIL!
+        let disguised_lock = replace_locked_file_sha(
+            &clean_lock,
+            "sdk/crates/shared/clock/infrastructure/Cargo.toml",
+            &sha256_hex(edited_infra.as_bytes()),
+        );
+        write_file(&lock_path, &disguised_lock);
+        let (ok_dl, vdl) = run_verify(&consumer);
+        assert!(
+            !ok_dl,
+            "sdk {mode}: disguising edited Cargo.toml by forging lock base_sha256 MUST fail: {vdl}"
+        );
+    }
+
+    // 2. Kernel mode (`rust-backend` reusing `contracts/crates/shared/kernel/domain`) in BOTH
+    //    `copy` and `reference` modes: build-dep cycle on kernel domain, owner target build-dep,
+    //    forged infra Cargo.toml base_sha256, and preserved local-edit reporting.
+    for mode in ["copy", "reference"] {
+        let backend = tmp.path().join(format!("backend-kernel-{mode}"));
+        init_consumer_repo(&backend, &["_cross_target", "rust-backend"]);
+        let kernel_cargo_path = backend.join("contracts/crates/shared/kernel/domain/Cargo.toml");
+        let clean_kernel_cargo =
+            "[package]\nname = \"shared-kernel-domain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        write_file(&kernel_cargo_path, clean_kernel_cargo);
+        write_file(
+            &backend.join("contracts/crates/shared/kernel/domain/src/lib.rs"),
+            "pub mod clock;\npub use clock::{Clock, Timestamp};\n",
+        );
+        write_file(
+            &backend.join("contracts/crates/shared/kernel/domain/src/clock.rs"),
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct Timestamp(i64);\nimpl Timestamp { pub fn from_unix_millis(m: i64) -> Self { Self(m) } pub fn as_unix_millis(&self) -> i64 { self.0 } }\npub trait Clock: Send + Sync { fn now(&self) -> Timestamp; }\n",
+        );
+        write_file(
+            &backend.join("backend/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace.dependencies]\nshared-kernel-domain = { path = \"../contracts/crates/shared/kernel/domain\" }\n",
+        );
+
+        let mut args = vec![
+            "blocks".to_string(),
+            "install".to_string(),
+            "rust-clock".to_string(),
+            "--target".to_string(),
+            "rust-backend".to_string(),
+            "--mode".to_string(),
+            mode.to_string(),
+            "--approve".to_string(),
+            "--extra-catalog".to_string(),
+            ext_cat.display().to_string(),
+            "--cache-dir".to_string(),
+            dist_repo.display().to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        if mode == "reference" {
+            args.push("--reference-git-url".to_string());
+            args.push(git_url.clone());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (ok_bi, out_bi, err_bi) = run_hachi(&backend, &arg_refs);
+        assert!(
+            ok_bi,
+            "backend kernel {mode} install failed:\n{out_bi}\n{err_bi}"
+        );
+
+        let (ok0, v0) = run_verify(&backend);
+        assert!(ok0, "backend kernel {mode} clean verify must pass: {v0}");
+        assert_eq!(v0["blocks"][0]["used_kernel_port"], true);
+
+        let infra_cargo_path = backend.join("backend/crates/shared/time/infrastructure/Cargo.toml");
+        let lock_path = backend.join(".hachi/blocks.lock.toml");
+        let clean_infra_cargo = fs::read_to_string(&infra_cargo_path).unwrap();
+        let clean_lock = fs::read_to_string(&lock_path).unwrap();
+
+        // 2a. Kernel crate `[target.'cfg(unix)'.build-dependencies]` back-edge cycle -> MUST FAIL!
+        write_file(
+            &kernel_cargo_path,
+            &format!(
+                "{clean_kernel_cargo}\n[target.'cfg(unix)'.build-dependencies]\nshared-time-infrastructure = {{ path = \"../../../../backend/crates/shared/time/infrastructure\" }}\n"
+            ),
+        );
+        let (ok_kc, vkc) = run_verify(&backend);
+        assert!(
+            !ok_kc,
+            "backend kernel {mode}: kernel target build-dep cycle MUST fail: {vkc}"
+        );
+        write_file(&kernel_cargo_path, clean_kernel_cargo);
+
+        // 2b. Forged infra Cargo.toml `base_sha256` -> MUST FAIL!
+        let bad_k_lock = replace_locked_file_sha(
+            &clean_lock,
+            "backend/crates/shared/time/infrastructure/Cargo.toml",
+            &"d".repeat(64),
+        );
+        write_file(&lock_path, &bad_k_lock);
+        let (ok_kl, vkl) = run_verify(&backend);
+        assert!(
+            !ok_kl,
+            "backend kernel {mode}: forged infra Cargo.toml base_sha256 MUST fail: {vkl}"
+        );
+        write_file(&lock_path, &clean_lock);
+
+        // 2c. Legitimate comment edit without lock change -> ok=true + modified_files=1!
+        write_file(
+            &infra_cargo_path,
+            &format!("{clean_infra_cargo}\n# kernel infra note\n"),
+        );
+        let (ok_kle, vkle) = run_verify(&backend);
+        assert!(
+            ok_kle,
+            "backend kernel {mode}: legitimate comment edit must stay ok: {vkle}"
+        );
+        assert_eq!(vkle["modified_files"], 1, "{vkle}");
+    }
+
+    // 3. All unchanged `[workspace.package]` inheritance shapes (full, partial, none) remain
+    //    100% green under `blocks verify` AND `cargo metadata --offline --no-deps` in BOTH modes.
+    let inheritance_cases = [
+        (
+            "full",
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        ),
+        (
+            "partial",
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("none", "[workspace]\nresolver = \"3\"\nmembers = []\n"),
+    ];
+    for (label, ws_toml) in inheritance_cases {
+        for mode in ["copy", "reference"] {
+            let repo = tmp.path().join(format!("inherit-{label}-{mode}"));
+            init_consumer_repo(&repo, &["_cross_target", "rust-runtime"]);
+            write_file(&repo.join("runtime/Cargo.toml"), ws_toml);
+            let mut args = vec![
+                "blocks".to_string(),
+                "install".to_string(),
+                "rust-clock".to_string(),
+                "--target".to_string(),
+                "rust-runtime".to_string(),
+                "--mode".to_string(),
+                mode.to_string(),
+                "--approve".to_string(),
+                "--extra-catalog".to_string(),
+                ext_cat.display().to_string(),
+                "--cache-dir".to_string(),
+                dist_repo.display().to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+            ];
+            if mode == "reference" {
+                args.push("--reference-git-url".to_string());
+                args.push(git_url.clone());
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (ok_i, out_i, err_i) = run_hachi(&repo, &arg_refs);
+            assert!(
+                ok_i,
+                "inheritance {label}/{mode} install failed:\n{out_i}\n{err_i}"
+            );
+
+            let (ok_v, vv) = run_verify(&repo);
+            assert!(ok_v, "inheritance {label}/{mode} verify must pass: {vv}");
+            assert_eq!(vv["modified_files"], 0, "{vv}");
+            assert_eq!(vv["wiring_drift_count"], 0, "{vv}");
+
+            // Confirm `cargo metadata --no-deps` succeeds on every inheritance variant!
+            let meta = Command::new("cargo")
+                .args(["metadata", "--format-version", "1", "--no-deps"])
+                .current_dir(repo.join("runtime"))
+                .output()
+                .expect("cargo metadata");
+            assert!(
+                meta.status.success(),
+                "inheritance {label}/{mode} cargo metadata failed:\n{}",
+                String::from_utf8_lossy(&meta.stderr)
+            );
+        }
+    }
+}

@@ -6,7 +6,10 @@
 //! authoritative catalog manifest.
 
 use crate::install::verify_block_integrity;
-use crate::ports::{CatalogStore, DigestPort, WorkspaceStore, WorkspaceWiringSnapshot};
+use crate::ports::{
+    CatalogStore, CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, DigestPort,
+    WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
+};
 use blocks_domain::model::{BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock};
 use shared_kernel_domain::error::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,6 +121,10 @@ pub fn verify_workspace_with_options(
             Err(err) => (false, Some(err.to_string()), None),
         };
 
+        // Inspect live Cargo workspace/member/path-dep wiring before deriving expected Cargo.toml
+        // hashes so deterministic workspace-inheritance rendering matches `install.rs` byte-for-byte.
+        let wiring = workspace.inspect_workspace_wiring(&locked.workspace_root)?;
+
         // 2. Independently derive expected managed file inventory & verify every locked file.
         let mut file_reports = Vec::new();
         let mut locked_by_path: BTreeMap<String, String> = BTreeMap::new();
@@ -140,7 +147,14 @@ pub fn verify_workspace_with_options(
         }
 
         if let Some(manifest) = &manifest_opt {
-            let expected_files = derive_expected_managed_files(catalog, digest, locked, manifest);
+            let expected_files = derive_expected_managed_files(
+                catalog,
+                workspace,
+                digest,
+                locked,
+                manifest,
+                &wiring.workspace_package,
+            );
             for path in locked_by_path.keys() {
                 if !expected_files.contains_key(path) {
                     wiring_issues.push(format!(
@@ -224,8 +238,8 @@ pub fn verify_workspace_with_options(
         }
 
         // 3. Strict independently-derived live Cargo.toml (workspace, local/kernel/external deps,
-        //    package inheritance, crate edges) & dependency-owners.toml verification!
-        let wiring = workspace.inspect_workspace_wiring(&locked.workspace_root)?;
+        //    build-dependencies, cycle graph, package inheritance, crate edges) &
+        //    dependency-owners.toml verification!
         verify_live_workspace_wiring(
             locked,
             manifest_opt.as_ref(),
@@ -582,12 +596,15 @@ fn derive_expected_members(locked: &LockedBlock, manifest: &BlockManifest) -> BT
 }
 
 /// Independently derives the exact set of managed file paths and their authoritative source
-/// SHA-256 digests (for template/distribution-sourced files) for a locked block.
+/// SHA-256 digests (including deterministically rendered `Cargo.toml` manifests using the
+/// workspace's `[workspace.package]` inheritance, plus template/distribution-sourced files).
 fn derive_expected_managed_files(
     catalog: &impl CatalogStore,
+    workspace: &impl WorkspaceStore,
     digest: &impl DigestPort,
     locked: &LockedBlock,
     manifest: &BlockManifest,
+    ws_package: &WorkspacePackageFields,
 ) -> BTreeMap<String, Option<String>> {
     let slot = manifest.slot_for_target(&locked.target);
     let ws_root = &locked.workspace_root;
@@ -603,7 +620,19 @@ fn derive_expected_managed_files(
     // 1. Domain crate files (only when not reusing shared-kernel-domain).
     if !locked.used_kernel_port && !manifest.port_copy_files.is_empty() {
         let domain_dir = manifest.rust_crate_rel_dir(ws_root, &slot, "domain");
-        expected.insert(format!("{domain_dir}/Cargo.toml"), None);
+        let domain_lib = BlockManifest::rust_lib_name(&slot, "domain");
+        let expected_dom_cargo = workspace
+            .render_or_patch_crate_cargo_toml(
+                None,
+                &domain_pkg_name,
+                &domain_lib,
+                ws_package,
+                &manifest.msrv,
+                &[],
+            )
+            .ok()
+            .map(|rendered| digest.sha256_hex(rendered.as_bytes()));
+        expected.insert(format!("{domain_dir}/Cargo.toml"), expected_dom_cargo);
         for mapping in &manifest.port_copy_files {
             let expected_sha = manifest
                 .distribution_files
@@ -616,7 +645,54 @@ fn derive_expected_managed_files(
 
     // 2. Infrastructure/presentation owning crate files.
     let infra_dir = manifest.rust_crate_rel_dir(ws_root, &slot, &manifest.layer);
-    expected.insert(format!("{infra_dir}/Cargo.toml"), None);
+    let infra_pkg = BlockManifest::rust_package_name(&slot, &manifest.layer);
+    let infra_lib = BlockManifest::rust_lib_name(&slot, &manifest.layer);
+    let mut expected_infra_edges = vec![CrateDepEdgeSpec {
+        workspace_key: domain_pkg_name.clone(),
+        features: vec![],
+        target_cfg: None,
+    }];
+    if locked.mode == InstallMode::Reference
+        && let Some(spec) = &manifest.reference
+    {
+        let sorted_features: BTreeSet<&String> = locked.reference_features.iter().collect();
+        let mut normal_feats = Vec::new();
+        let mut target_feats: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for feat in sorted_features {
+            if let Some(cfg) = spec.target_gated_features.get(feat) {
+                target_feats
+                    .entry(cfg.clone())
+                    .or_default()
+                    .push(feat.clone());
+            } else {
+                normal_feats.push(feat.clone());
+            }
+        }
+        expected_infra_edges.push(CrateDepEdgeSpec {
+            workspace_key: spec.package_name.clone(),
+            features: normal_feats,
+            target_cfg: None,
+        });
+        for (cfg, feats) in target_feats {
+            expected_infra_edges.push(CrateDepEdgeSpec {
+                workspace_key: spec.package_name.clone(),
+                features: feats,
+                target_cfg: Some(cfg),
+            });
+        }
+    }
+    let expected_infra_cargo = workspace
+        .render_or_patch_crate_cargo_toml(
+            None,
+            &infra_pkg,
+            &infra_lib,
+            ws_package,
+            &manifest.msrv,
+            &expected_infra_edges,
+        )
+        .ok()
+        .map(|rendered| digest.sha256_hex(rendered.as_bytes()));
+    expected.insert(format!("{infra_dir}/Cargo.toml"), expected_infra_cargo);
 
     let mappings: &[CopyMapping] = match locked.mode {
         InstallMode::Reference => manifest
@@ -717,6 +793,10 @@ fn verify_live_workspace_wiring(
         .map(|m| m.layer.as_str())
         .unwrap_or("infrastructure");
 
+    for malformed in &wiring.malformed_manifests {
+        wiring_issues.push(format!("malformed Cargo manifest: {malformed}"));
+    }
+
     let has_generated_domain = manifest_opt
         .map(|m| !locked.used_kernel_port && !m.port_copy_files.is_empty())
         .unwrap_or(!locked.used_kernel_port);
@@ -811,7 +891,8 @@ fn verify_live_workspace_wiring(
     }
 
     // 2. Verify reused `shared-kernel-domain` wiring when `used_kernel_port == true`, OR pure
-    //    zero-dep domain crate when a local domain port was generated.
+    //    zero-dep domain crate (no dependencies, build-dependencies, target build-dependencies,
+    //    or dev-dependencies) when a local domain port was generated.
     if locked.used_kernel_port {
         if wiring.workspace_members.iter().any(|m| m == &domain_member)
             || wiring.workspace_dep_keys.contains_key(&domain_pkg)
@@ -857,6 +938,27 @@ fn verify_live_workspace_wiring(
             wiring_issues.push(
                 "reused contracts/crates/shared/kernel/domain/Cargo.toml is missing".to_string(),
             );
+        } else if let Some(kernel_crate) = wiring
+            .path_dep_crates
+            .get("contracts/crates/shared/kernel/domain")
+        {
+            if kernel_crate.package.name.as_deref() != Some("shared-kernel-domain") {
+                wiring_issues.push(format!(
+                    "contracts/crates/shared/kernel/domain/Cargo.toml [package].name '{:?}' != expected 'shared-kernel-domain'",
+                    kernel_crate.package.name
+                ));
+            }
+            let kernel_build_edges: Vec<String> = kernel_crate
+                .edges
+                .iter()
+                .filter(|e| e.kind == CrateDepKind::Build)
+                .map(format_dep_edge)
+                .collect();
+            if !kernel_build_edges.is_empty() {
+                wiring_issues.push(format!(
+                    "contracts/crates/shared/kernel/domain/Cargo.toml pure kernel domain crate has forbidden build-dependencies: {kernel_build_edges:?}"
+                ));
+            }
         }
     } else if has_generated_domain {
         let dom_edges = wiring
@@ -867,13 +969,14 @@ fn verify_live_workspace_wiring(
         if !dom_edges.is_empty() {
             wiring_issues.push(format!(
                 "{ws_root}/{domain_member}/Cargo.toml pure domain crate has unexpected dependencies: {:?}",
-                dom_edges.iter().map(|e| &e.key).collect::<Vec<_>>()
+                dom_edges.iter().map(format_dep_edge).collect::<Vec<_>>()
             ));
         }
     }
 
-    // 3. Verify owning crate depends strictly via `workspace = true` on its port crate
-    //    (`shared-kernel-domain` or `shared-<slot>-domain`).
+    // 3. Verify owning crate has zero build-dependencies (including target-specific) and depends
+    //    strictly via `workspace = true` on its port crate (`shared-kernel-domain` or
+    //    `shared-<slot>-domain`).
     let expected_port_pkg: Option<&str> = if locked.used_kernel_port {
         Some("shared-kernel-domain")
     } else if has_generated_domain {
@@ -886,8 +989,21 @@ fn verify_live_workspace_wiring(
         .get(&owner_path)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let owner_build_edges: Vec<String> = owner_edges
+        .iter()
+        .filter(|e| e.kind == CrateDepKind::Build)
+        .map(format_dep_edge)
+        .collect();
+    if !owner_build_edges.is_empty() {
+        wiring_issues.push(format!(
+            "{ws_root}/{owner_path}/Cargo.toml has unexpected build-dependencies: {owner_build_edges:?}"
+        ));
+    }
     if let Some(port_pkg) = expected_port_pkg {
-        let port_edges: Vec<_> = owner_edges.iter().filter(|e| e.key == port_pkg).collect();
+        let port_edges: Vec<_> = owner_edges
+            .iter()
+            .filter(|e| e.kind == CrateDepKind::Normal && e.key == port_pkg)
+            .collect();
         if port_edges.len() != 1 {
             wiring_issues.push(format!(
                 "{ws_root}/{owner_path}/Cargo.toml must declare exactly one dependency edge on '{port_pkg}' (found {})",
@@ -1007,7 +1123,10 @@ fn verify_live_workspace_wiring(
                 }
             }
 
-            let matching_edges: Vec<_> = owner_edges.iter().filter(|e| e.key == *ref_pkg).collect();
+            let matching_edges: Vec<_> = owner_edges
+                .iter()
+                .filter(|e| e.kind == CrateDepKind::Normal && e.key == *ref_pkg)
+                .collect();
             if matching_edges.is_empty() {
                 wiring_issues.push(format!(
                     "{ws_root}/{owner_path}/Cargo.toml is missing dependency edge on '{ref_pkg}'"
@@ -1075,15 +1194,24 @@ fn verify_live_workspace_wiring(
                 locked.id
             ));
         }
-        if owner_edges.iter().any(|e| e.key == *ref_pkg) {
+        for edge in owner_edges
+            .iter()
+            .filter(|e| e.key == *ref_pkg || e.package_alias.as_deref() == Some(ref_pkg.as_str()))
+        {
             wiring_issues.push(format!(
-                "{ws_root}/{owner_path}/Cargo.toml still depends on external package '{ref_pkg}' while block '{}' is locked in copy mode",
+                "{ws_root}/{owner_path}/Cargo.toml still depends on external package '{ref_pkg}' via '{}' while block '{}' is locked in copy mode",
+                format_dep_edge(edge),
                 locked.id
             ));
         }
     }
 
-    // 5. Verify exact `[owners.<owner_key>]` entry in `<ws>/dependency-owners.toml` with
+    // 5. Detect any Cargo dependency cycle across `[dependencies]`, `[build-dependencies]`,
+    //    `[target.<cfg>.dependencies]`, and `[target.<cfg>.build-dependencies]` across the
+    //    workspace members and referenced local path crates (including `shared-kernel-domain`).
+    verify_workspace_dependency_cycles(ws_root, wiring, wiring_issues);
+
+    // 6. Verify exact `[owners.<owner_key>]` entry in `<ws>/dependency-owners.toml` with
     //    exact normalized managed `owns_external` (preserving all unrelated `[owners.*]` entries!).
     match wiring.owner_entries.get(&owner_key) {
         None => {
@@ -1137,4 +1265,145 @@ fn verify_live_workspace_wiring(
     }
 
     Ok(())
+}
+
+fn format_dep_edge(edge: &CrateDepObserved) -> String {
+    match &edge.target_cfg {
+        Some(cfg) => format!("target.'{cfg}'.{}:{}", edge.kind.as_str(), edge.key),
+        None => format!("{}:{}", edge.kind.as_str(), edge.key),
+    }
+}
+
+/// Checks the workspace + referenced local path crate graph for any directed cycle across
+/// `dependencies` and `build-dependencies` (including all `[target.<cfg>.*]` sections),
+/// matching Cargo's acyclic Normal+Build metadata invariant.
+fn verify_workspace_dependency_cycles(
+    ws_root: &str,
+    wiring: &WorkspaceWiringSnapshot,
+    wiring_issues: &mut Vec<String>,
+) {
+    let mut pkg_by_dir: BTreeMap<String, String> = BTreeMap::new();
+    let mut dir_by_pkg: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_crates: Vec<(String, String, &[CrateDepObserved])> = Vec::new();
+
+    for (member, pkg) in &wiring.crate_packages {
+        if let Some(name) = pkg.name.as_deref()
+            && let Some(norm_dir) = normalize_joined_rel_path(ws_root, member)
+        {
+            pkg_by_dir.insert(norm_dir.clone(), name.to_string());
+            dir_by_pkg.insert(name.to_string(), norm_dir.clone());
+            let edges = wiring
+                .crate_dep_edges
+                .get(member)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            raw_crates.push((norm_dir, name.to_string(), edges));
+        }
+    }
+    for (norm_dir, local) in &wiring.path_dep_crates {
+        if let Some(name) = local.package.name.as_deref() {
+            pkg_by_dir.insert(norm_dir.clone(), name.to_string());
+            dir_by_pkg.insert(name.to_string(), norm_dir.clone());
+            raw_crates.push((norm_dir.clone(), name.to_string(), local.edges.as_slice()));
+        }
+    }
+
+    let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (src_dir, src_pkg, edges) in raw_crates {
+        let entry = adj.entry(src_pkg).or_default();
+        for edge in edges {
+            if !matches!(edge.kind, CrateDepKind::Normal | CrateDepKind::Build) {
+                continue;
+            }
+            let target_pkg = if let Some(rel) = edge.path.as_deref() {
+                normalize_joined_rel_path(&src_dir, rel)
+                    .and_then(|dir| pkg_by_dir.get(&dir).cloned())
+            } else if edge.workspace {
+                wiring.workspace_dep_keys.get(&edge.key).and_then(|obs| {
+                    if let Some(rel) = obs.path.as_deref() {
+                        normalize_joined_rel_path(ws_root, rel)
+                            .and_then(|dir| pkg_by_dir.get(&dir).cloned())
+                    } else if let Some(alias) = obs.package_alias.as_deref() {
+                        dir_by_pkg.contains_key(alias).then(|| alias.to_string())
+                    } else {
+                        dir_by_pkg.contains_key(&edge.key).then(|| edge.key.clone())
+                    }
+                })
+            } else {
+                let candidate = edge.package_alias.as_deref().unwrap_or(edge.key.as_str());
+                dir_by_pkg
+                    .contains_key(candidate)
+                    .then(|| candidate.to_string())
+            };
+
+            if let Some(dst_pkg) = target_pkg {
+                entry.push((dst_pkg, format_dep_edge(edge)));
+            }
+        }
+    }
+
+    // 3-color DFS (0 = unvisited, 1 = on stack, 2 = visited) for deterministic cycle reporting.
+    let mut state: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stack: Vec<(String, Option<String>)> = Vec::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+
+    fn dfs(
+        node: &str,
+        adj: &BTreeMap<String, Vec<(String, String)>>,
+        state: &mut BTreeMap<String, u8>,
+        stack: &mut Vec<(String, Option<String>)>,
+        reported: &mut BTreeSet<String>,
+        issues: &mut Vec<String>,
+    ) {
+        state.insert(node.to_string(), 1);
+        if let Some(neighbors) = adj.get(node) {
+            for (next, edge_label) in neighbors {
+                match state.get(next).copied().unwrap_or(0) {
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|(n, _)| n == next) {
+                            let mut parts: Vec<String> = Vec::new();
+                            for (idx, (pkg, incoming)) in stack[pos..].iter().enumerate() {
+                                if idx > 0
+                                    && let Some(lbl) = incoming
+                                {
+                                    parts.push(format!("--[{lbl}]-->"));
+                                }
+                                parts.push(pkg.clone());
+                            }
+                            parts.push(format!("--[{edge_label}]-->"));
+                            parts.push(next.clone());
+                            let cycle_desc = parts.join(" ");
+                            if reported.insert(cycle_desc.clone()) {
+                                issues.push(format!(
+                                    "Cargo workspace dependency cycle detected: {cycle_desc}"
+                                ));
+                            }
+                        }
+                    }
+                    0 => {
+                        stack.push((next.clone(), Some(edge_label.clone())));
+                        dfs(next, adj, state, stack, reported, issues);
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state.insert(node.to_string(), 2);
+    }
+
+    for node in adj.keys() {
+        if state.get(node).copied().unwrap_or(0) == 0 {
+            stack.push((node.clone(), None));
+            dfs(
+                node,
+                &adj,
+                &mut state,
+                &mut stack,
+                &mut reported,
+                wiring_issues,
+            );
+            stack.pop();
+        }
+    }
 }

@@ -60,6 +60,33 @@ pub struct CratePackageObserved {
     pub license_workspace: bool,
 }
 
+/// Cargo dependency section kind observed in a crate `Cargo.toml`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub enum CrateDepKind {
+    #[default]
+    Normal,
+    Build,
+    Dev,
+}
+
+impl CrateDepKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "dependencies",
+            Self::Build => "build-dependencies",
+            Self::Dev => "dev-dependencies",
+        }
+    }
+}
+
+/// Observed `[package]` and dependency edges for a local path crate referenced outside
+/// `[workspace].members` (e.g. `contracts/crates/shared/kernel/domain`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalCrateObserved {
+    pub package: CratePackageObserved,
+    pub edges: Vec<CrateDepObserved>,
+}
+
 /// Observed live Cargo & owner wiring for one installed block (used by `verify` and install).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceWiringSnapshot {
@@ -68,12 +95,15 @@ pub struct WorkspaceWiringSnapshot {
     pub workspace_dep_keys: BTreeMap<String, WorkspaceDepObserved>,
     pub crate_packages: BTreeMap<String, CratePackageObserved>,
     pub crate_dep_edges: BTreeMap<String, Vec<CrateDepObserved>>,
+    pub path_dep_crates: BTreeMap<String, LocalCrateObserved>,
+    pub malformed_manifests: Vec<String>,
     pub owner_entries: BTreeMap<String, OwnerEntryObserved>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CrateDepObserved {
     pub key: String,
+    pub kind: CrateDepKind,
     pub workspace: bool,
     pub version: Option<String>,
     pub git: Option<String>,
