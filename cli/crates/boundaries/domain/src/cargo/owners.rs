@@ -2,6 +2,7 @@
 //! or an explicitly named site. Workspace pins describe versions and paths.
 //! Ownership is checked at the consuming manifest, using the resolved package.
 use super::{Edge, Kind, Sanctions, Unit, normalized, role};
+use shared_architecture_domain::paths::SDK_HOST;
 use std::collections::BTreeMap;
 
 fn workspace(dir: &str) -> Option<&str> {
@@ -11,6 +12,44 @@ fn workspace(dir: &str) -> Option<&str> {
         "backend" | "sdk" | "runtime" | "wasm" | "graphics" | "contracts" | "desktop"
     )
     .then_some(root)
+}
+
+/// Only registered workspace roots own a crates/ directory. Keep this
+/// separate from fixed owner checks, reported once at the declaring package.
+fn member(dir: &str) -> Option<&str> {
+    let (base, name) = dir.split_once("/crates/")?;
+    (base == SDK_HOST || workspace(base) == Some(base)).then_some(name)
+}
+
+/// A Cargo target compiles the file as part of its own package. Permission to
+/// depend on another crate never grants permission to adopt its source root.
+pub fn target_source_problem(dir: &str, raw: &str, resolved: Option<&str>) -> Option<String> {
+    let root = workspace(dir)?;
+    let Some(dest) = resolved else {
+        return Some(format!(
+            "'{raw}' resolves outside the repo or through an invalid link"
+        ));
+    };
+    let Some(rest) = dest.strip_prefix(dir).and_then(|p| p.strip_prefix('/')) else {
+        return Some(format!(
+            "'{raw}' resolves to '{dest}' outside its package '{dir}'"
+        ));
+    };
+    // A composition package may itself contain workspace members. Recognize
+    // their physical slots even when a partial checkout omits their manifests.
+    if dir == root || dir == SDK_HOST {
+        let (slot, _) = rest.split_once('/')?;
+        let child = format!("{dir}/{slot}");
+        if slot == "crates"
+            || role(&child).is_some()
+            || matches!(child.as_str(), "desktop/tests" | SDK_HOST | "sdk/fuzz")
+        {
+            return Some(format!(
+                "'{raw}' resolves to '{dest}' in a different Cargo package"
+            ));
+        }
+    }
+    None
 }
 
 /// Called after enclosure has established a valid crate layer. Partial source
@@ -40,14 +79,10 @@ fn fixed_owner(root: &str, owner: &str) -> Option<String> {
 
 pub fn workspace_placement(dir: &str) -> Option<String> {
     let root = workspace(dir)?;
-    if let Some(owner) = dir.strip_prefix(root)?.strip_prefix("/crates/") {
+    if let Some(owner) = member(dir) {
         return fixed_owner(root, owner);
     }
-    if dir == root
-        || role(dir).is_some()
-        || matches!(dir, "desktop/tests" | "sdk/host")
-        || dir.starts_with("sdk/host/crates/")
-    {
+    if dir == root || role(dir).is_some() || matches!(dir, "desktop/tests" | SDK_HOST) {
         return None;
     }
     Some(format!(
@@ -86,7 +121,10 @@ impl Ownership {
             return Some(format!("unresolved workspace dependency '{}'", dep.key));
         }
         if let Some(dst) = edge.effective.destination.as_deref() {
-            if Unit::path(dst).is_some() || role(dst).is_some() || dst == "desktop/tests" {
+            if Unit::path(dst).is_some() && member(dst).is_some()
+                || role(dst).is_some()
+                || dst == "desktop/tests"
+            {
                 return None;
             }
             return Some(format!(
@@ -108,7 +146,7 @@ impl Ownership {
         let cli = dep.cli || edge.effective.cli;
         let allowed = match grant(root, dir, &name, kind, cli) {
             Some(granted) => granted,
-            None if dir.starts_with(&format!("{root}/crates/shared/"))
+            None if member(dir).is_some_and(|owner| owner.starts_with("shared/"))
                 && dir.ends_with("/infrastructure") =>
             {
                 let first = self

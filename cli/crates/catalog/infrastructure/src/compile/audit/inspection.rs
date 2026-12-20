@@ -249,7 +249,7 @@ impl Compiler {
                     && (paths.is_empty()
                         || selects_product
                         || graph
-                            .module_paths(m)
+                            .source_paths(m)
                             .iter()
                             .any(|(base, _)| paths.iter().any(|p| module_matches(base, p, true))))
             })

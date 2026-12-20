@@ -4,9 +4,9 @@ mod layout;
 mod owners;
 mod wire;
 
-use crate::registry::Registry;
+use crate::registry::{ModulePolicy, Registry};
 pub use layout::{Unit, enclosure, role};
-pub use owners::{Ownership, workspace_placement};
+pub use owners::{Ownership, target_source_problem, workspace_placement};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +46,7 @@ pub struct Manifest {
 pub type Sanctions = BTreeSet<(String, String)>;
 
 pub const SHELL: &str = "desktop/crates/shell/infrastructure";
+const SDK_CABI: &str = "sdk/crates/shared/cabi/presentation";
 
 pub fn normalized(name: &str) -> String {
     name.replace('_', "-")
@@ -134,7 +135,7 @@ pub struct Edge<'a> {
 }
 
 impl Edge<'_> {
-    pub fn findings(&self, sanctioned: &Sanctions) -> Vec<String> {
+    pub fn findings(&self, sanctioned: &Sanctions, policy: ModulePolicy) -> Vec<String> {
         let Self {
             directory: dir,
             declaration: dep,
@@ -191,7 +192,7 @@ impl Edge<'_> {
             } else {
                 if let Some(owner) = path_owner.or(by_name)
                     && let Some(reason) =
-                        src.violation(workspace, owner, &effective.name, sanctioned)
+                        src.violation(dir, owner, &effective.name, sanctioned, policy)
                 {
                     results.push(reason);
                 }

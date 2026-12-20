@@ -1,7 +1,7 @@
 use crate::paths;
 use boundaries_domain::{
     Finding,
-    cargo::{Dependency, Kind, Manifest},
+    cargo::{Dependency, Kind, Manifest, target_source_problem},
 };
 use shared_serialization_infrastructure::cargo_toml::{Document, Item, TableLike};
 
@@ -44,6 +44,42 @@ impl Reader<'_> {
             message: "invalid Cargo dependency table".into(),
         }
     }
+
+    fn targets(&self, top: &dyn TableLike, mut report: impl FnMut(Finding)) {
+        let mut check = |table: &dyn TableLike, key: &str, field: &str| {
+            let Some(value) = table.get(key) else { return };
+            let raw = match value.as_str() {
+                Some(raw) => raw,
+                None if key == "build" && value.as_bool() == Some(true) => "build.rs",
+                _ => return,
+            };
+            let dest = paths::project(self.root, self.dir, raw, self.links);
+            if let Some(reason) = target_source_problem(self.dir, raw, dest.as_deref()) {
+                report(Finding {
+                    line: self.line(value.span().map_or(0, |s| s.start)),
+                    message: format!("Cargo {field} {reason}"),
+                });
+            }
+        };
+        if let Some(package) = item(top, "package") {
+            check(package, "build", "package.build");
+        }
+        if let Some(lib) = item(top, "lib") {
+            check(lib, "path", "lib.path");
+        }
+        if let Some(bins) = top.get("bin") {
+            if let Some(rows) = bins.as_array_of_tables() {
+                for row in rows {
+                    check(row, "path", "bin.path");
+                }
+            } else if let Some(rows) = bins.as_array() {
+                for row in rows.iter().filter_map(|v| v.as_inline_table()) {
+                    check(row, "path", "bin.path");
+                }
+            }
+        }
+    }
+
     fn section(&mut self, section: &Item, kind: Kind) -> Result<(), Finding> {
         let Some(deps) = section.as_table_like() else {
             return Err(self.error(section));
@@ -112,6 +148,8 @@ pub(super) fn read(
     path: &str,
     root: &str,
     links: &dyn crate::paths::Links,
+    current: bool,
+    report: impl FnMut(Finding),
 ) -> Result<Manifest, Finding> {
     let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
     let mut r = Reader {
@@ -126,6 +164,9 @@ pub(super) fn read(
         message: format!("cannot parse Cargo.toml: {}", e.message()),
     })?;
     let top = doc.as_table();
+    if current {
+        r.targets(top, report);
+    }
     if let Some(package) = item(top, "package") {
         r.out.package = r.field(package, "name", 1)?;
         if let Some(dir) = r.field(package, "workspace", 1)? {

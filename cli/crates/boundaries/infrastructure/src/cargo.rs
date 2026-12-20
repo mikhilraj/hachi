@@ -8,6 +8,7 @@ use boundaries_domain::{
     cargo::Sanctions,
     registry::{ModulePolicy, Registry},
 };
+use shared_architecture_domain::paths::SDK_HOST;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn is_input(path: &str) -> bool {
@@ -24,8 +25,13 @@ pub fn check<'a>(
     artifact: bool,
 ) -> Vec<(&'a str, Finding)> {
     let mut findings = Vec::new();
+    let current = rules.module_policy == ModulePolicy::DddV1;
     for path in present {
-        if matches!(path.split_once('/'),Some(("backend"|"sdk",tail)) if tail.starts_with("crates/shared/kernel/"))
+        if path
+            .split_once("/crates/shared/kernel/")
+            .is_some_and(|(root, _)| {
+                matches!(root, "backend" | "sdk") || current && root == SDK_HOST
+            })
         {
             findings.push((
                 path.as_str(),
@@ -45,7 +51,6 @@ pub fn check<'a>(
             continue;
         }
         if sanctions::is_input(path) {
-            let current = rules.module_policy == ModulePolicy::DddV1;
             if current && !sanctions::canonical(path) {
                 continue;
             }
@@ -54,7 +59,14 @@ pub fn check<'a>(
             }
             continue;
         }
-        match manifest::read(source, path, snapshot.root, snapshot.links) {
+        match manifest::read(
+            source,
+            path,
+            snapshot.root,
+            snapshot.links,
+            current,
+            |issue| findings.push((path.as_str(), issue)),
+        ) {
             Ok(m) => {
                 manifests.insert(path.as_str(), m);
             }

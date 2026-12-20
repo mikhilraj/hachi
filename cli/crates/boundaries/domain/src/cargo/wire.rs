@@ -32,7 +32,7 @@ pub(super) fn violation(
         return None;
     }
     if workspace == "sdk"
-        && dir != "sdk/crates/shared/cabi/presentation"
+        && dir != super::SDK_CABI
         && (name == "shared-serialization-presentation"
             || dst == "contracts/crates/shared/serialization/presentation")
     {

@@ -55,6 +55,85 @@ fn has(report: &Value, code: &str) -> bool {
 }
 
 #[test]
+fn sdk_host_sources_share_module_rules_without_replacing_primary_layers() {
+    let tmp = repo();
+    let root = tmp.path();
+    let app = root.join(".code-generation-config");
+    let product = app.join("product/product.toml");
+    let mut manifest = fs::read_to_string(&product).unwrap();
+    manifest.push_str("\n[[modules]]\nname='books'\ntarget='rust-sdk'\nphase=1\nlayers=['domain','infrastructure']\nfeatures=['LF-02']\n");
+    write_file(&product, &manifest);
+    write_file(
+        &app.join("stack/rust-sdk/folder-structures/infrastructure/adapters.toml"),
+        "[paths]\napp_path='crates/{module}/infrastructure/src/adapters'\n[files]\nmain_file='{name}.rs'\n",
+    );
+    let core = "sdk/crates/books/infrastructure/src/adapters/reader.rs";
+    let adapter = "sdk/host/crates/books/infrastructure/src/adapters/local.rs";
+    for path in [core, adapter, "sdk/crates/books/domain/src/lib.rs"] {
+        write_file(&root.join(path), "");
+    }
+    let mut s = McpSession::spawn(|_| {});
+    let audit = |s: &mut McpSession, args| call(s, root, "hachi_audit", args);
+    for args in [
+        json!({"scope":"target","target":"rust-sdk"}),
+        json!({"scope":"module","module":"books"}),
+        json!({"scope":"path","paths":[adapter]}),
+    ] {
+        let report = audit(&mut s, args);
+        assert_eq!(
+            report["summary"]["by_category"]["structural"], 0,
+            "{report}"
+        );
+    }
+    let trace = call(&mut s, root, "hachi_trace", json!({"module":"books"}));
+    for file in [core, adapter] {
+        assert!(
+            trace["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == file),
+            "{trace}"
+        );
+    }
+    for (path, code) in [
+        (
+            "sdk/host/crates/books/presentation/src/main.rs",
+            "undeclared_layer",
+        ),
+        (
+            "sdk/host/crates/other/domain/src/lib.rs",
+            "undeclared_module",
+        ),
+        (
+            "sdk/host/crates/books/infrastructure/src/other/bad.rs",
+            "undeclared_file",
+        ),
+        (
+            "sdk/alternate/crates/books/infrastructure/src/adapters/local.rs",
+            "misplaced_module",
+        ),
+    ] {
+        write_file(&root.join(path), "");
+        let report = audit(&mut s, json!({"scope":"target","target":"rust-sdk"}));
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == path && f["code"] == code),
+            "{report}"
+        );
+    }
+    fs::rename(root.join("sdk/crates/books"), root.join("detached-books")).unwrap();
+    assert!(has(
+        &audit(&mut s, json!({"scope":"target","target":"rust-sdk"})),
+        "missing_module"
+    ));
+    s.finish();
+}
+
+#[test]
 fn audit_scopes_and_documentation_are_deterministic() {
     let tmp = repo();
     let root = tmp.path();

@@ -326,6 +326,17 @@ impl ArchGraph {
         paths
     }
 
+    /// A host adapter is optional additional evidence for its SDK module.
+    /// Only the primary paths above can satisfy the required module layout.
+    pub(super) fn source_paths<'a>(&self, m: &'a ModuleSummary) -> Vec<(String, Option<&'a str>)> {
+        let mut paths = self.module_paths(m);
+        if m.target == "rust-sdk" && paths.iter().any(|(p, _)| p.starts_with("sdk/crates/")) {
+            let host = shared_architecture_domain::paths::SDK_HOST;
+            paths.push((format!("{host}/crates/{}", m.name), None));
+        }
+        paths
+    }
+
     pub(super) fn inventory<'a>(
         &'a self,
         root: &QueryRoot,
@@ -377,7 +388,7 @@ impl ArchGraph {
             .iter()
             .filter(|m| targets.contains(m.target.as_str()))
         {
-            for (base, layer) in self.module_paths(m) {
+            for (base, layer) in self.source_paths(m) {
                 if m.target == "python-worker"
                     && let Some((prefix, _)) = base.rsplit_once("/src/")
                 {

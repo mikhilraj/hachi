@@ -2,6 +2,7 @@
 //! Deeper directories can legitimately share names with other layers.
 use crate::native::native_target;
 use shared_architecture_domain::layers::profile;
+use shared_architecture_domain::paths::SDK_HOST;
 
 pub fn placement(target: &str, path: &str) -> Option<String> {
     let (_, relative) = path.split_once('/')?;
@@ -108,12 +109,12 @@ fn cargo_slot(path: &str) -> Option<String> {
     let (root, rest) = path.split_once("/crates/")?;
     if !matches!(
         root,
-        "contracts" | "backend" | "sdk" | "sdk/host" | "runtime" | "desktop" | "graphics" | "wasm"
+        "contracts" | "backend" | "sdk" | SDK_HOST | "runtime" | "desktop" | "graphics" | "wasm"
     ) {
         return None;
     }
     // The existing Cargo inventory reports reserved kernel paths for every file type.
-    if matches!(root, "sdk" | "backend") && rest.starts_with("shared/kernel/") {
+    if matches!(root, "sdk" | SDK_HOST | "backend") && rest.starts_with("shared/kernel/") {
         return None;
     }
     let (crate_path, _) = path.split_once("/src/")?;

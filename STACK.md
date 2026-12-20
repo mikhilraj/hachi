@@ -400,6 +400,21 @@ keeps the same direction of dependencies, with language-specific directory spell
 and documented composition roots. A missing or unknown policy fails validation.
 See [the Rust implementation and measurements](cli/RUST_PERFORMANCE_PLAN.md).
 
+For Rust products, a library, binary or build script with an explicit source path
+must compile from its own package. A permitted dependency on another layer gives
+access to that crate's API. Put shared code in a named shared capability and
+depend on it through Cargo. Hachi checks these paths, including local symlinks,
+without running a product's build or package resolver.
+
+An SDK can keep optional host dependencies in a separate Cargo workspace at
+`sdk/host/`. For example, `sdk/host/crates/orders/infrastructure/` can implement
+a port in `sdk/crates/orders/domain/`. The host uses the same module declarations,
+folder patterns and dependency directions. It cannot satisfy a missing primary
+module or layer under `sdk/crates/`. A product-specific external library has one
+shared infrastructure owner across both trees. Fixed exceptions stay with their
+declared packages. Only `sdk/crates/shared/cabi/presentation/` may front the
+other features' application facades through the C ABI.
+
 The descriptor cannot supply commands. A malformed or mixed descriptor fails.
 For a script-era pin, Hachi checks the exact bytes first. Known compatible copies use
 the built-in operation. Older or customized scripts run as private sealed copies

@@ -244,6 +244,17 @@ impl Compiler {
                 .filter(|r| under(&file.path, r))
                 .max_by_key(|r| r.len())
                 .map_or(file.path.as_str(), |root| rel_below(&file.path, root));
+            // Apply the same folder patterns in both SDK workspaces. Keep
+            // the real path in findings, traces and source reads.
+            let rel = if target == "rust-sdk" {
+                file.path
+                    .strip_prefix(shared_architecture_domain::paths::SDK_HOST)
+                    .and_then(|s| s.strip_prefix('/'))
+                    .filter(|s| s.starts_with("crates/"))
+                    .unwrap_or(rel)
+            } else {
+                rel
+            };
             let Some(module) = file.module else {
                 if target == "desktop" && fixed_shell_source(rel) {
                     continue;

@@ -1,4 +1,4 @@
-use super::{Manifest, Sanctions, normalized};
+use super::{Manifest, ModulePolicy, SDK_CABI, Sanctions, normalized};
 use shared_architecture_domain::layers::Layer;
 
 pub fn role(dir: &str) -> Option<&'static str> {
@@ -129,16 +129,18 @@ impl<'a> Unit<'a> {
     }
     pub(super) fn violation(
         self,
-        workspace: &str,
+        dir: &str,
         dst: Unit<'_>,
         label: &str,
         sanctioned: &Sanctions,
+        policy: ModulePolicy,
     ) -> Option<String> {
         if let Some(problem) = self.layer_problem(dst.layer, label) {
             return Some(problem);
         }
         let from = self.id();
         let to = dst.id();
+        let workspace = dir.split('/').next().unwrap_or_default();
         if workspace == "graphics" {
             return (!graphics(&from, &to))
                 .then(|| format!("forbidden graphics crate edge {from} -> {to} (S-65)"));
@@ -152,11 +154,15 @@ impl<'a> Unit<'a> {
                 "forbidden contract crate edge {from} -> {to} (S-65)"
             ));
         }
+        // Only one physical crate fronts the whole SDK. An alias or a
+        // host-only package can have the same normalized Cargo name.
+        let cabi = match policy {
+            ModulePolicy::DddV1 => dir == SDK_CABI,
+            ModulePolicy::Legacy => workspace == "sdk" && from == "shared-cabi-presentation",
+        };
         if dst.shared
             || normalized(self.owner) == normalized(dst.owner)
-            || workspace == "sdk"
-                && from == "shared-cabi-presentation"
-                && dst.layer == "application"
+            || cabi && dst.layer == "application"
         {
             return None;
         }

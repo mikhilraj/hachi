@@ -146,7 +146,7 @@ pub fn evaluate<'a>(
             } else {
                 sanctioned
             };
-            let findings = edge.findings(allowed);
+            let findings = edge.findings(allowed, rules.module_policy);
             if current
                 && findings.is_empty()
                 && let Some(message) = owners.check(&edge, allowed)
