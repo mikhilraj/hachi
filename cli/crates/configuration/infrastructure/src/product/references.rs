@@ -5,7 +5,10 @@ use crate::{
 };
 use configuration_application::targets::inactive_note;
 use configuration_domain::{
-    product::{C_ABI, ERROR_CODES, PROVIDERS, WIRE, upper_snake},
+    product::{
+        C_ABI, ERROR_CODE_FIELDS, ERROR_CODES, ErrorDelivery, PROVIDERS, WIRE, error_delivery,
+        upper_snake,
+    },
     targets::{ARBITER, FEATURES},
 };
 use shared_serialization_infrastructure::toml_edit::Item;
@@ -50,6 +53,18 @@ fn check_registry(ctx: &Context<'_>, rule: &Item, data: &Item, path: &str, resul
     };
     let statuses = doc(ctx, C_ABI).dig("status_table.codes");
     let mapping = doc(ctx, WIRE).field("status_mapping");
+    // Older pinned registries permitted extra metadata and require HTTP for
+    // every server/both row. Only the pinned transport rule changes that.
+    let transports = rule.dig("registry_rules.transport").as_str().is_some();
+    // Route tables describe endpoints. Explicit HTTP code assignments live here.
+    let http_codes = std::cell::LazyCell::new(|| {
+        mapping
+            .entries()
+            .into_iter()
+            .filter_map(|(_, status)| status.field("stack_codes").as_array())
+            .flat_map(|codes| codes.iter().filter_map(|code| code.as_str()))
+            .collect::<BTreeSet<_>>()
+    });
     let fixture = doc(ctx, ERROR_CODES)
         .dig("unknown_code_fixture.code")
         .as_str()
@@ -58,11 +73,19 @@ fn check_registry(ctx: &Context<'_>, rule: &Item, data: &Item, path: &str, resul
     let mut seen = BTreeSet::new();
     for (index, row) in rows.into_iter().enumerate() {
         let label = format!("{path}: [[registry]] row {}", index + 1);
-        if !row.is_table_like() {
+        let Some(fields) = row.as_table_like() else {
             errors.push(format!("{label} is not a table"));
             continue;
-        }
+        };
         let mut invalid = Vec::new();
+        if transports {
+            invalid.extend(
+                fields
+                    .iter()
+                    .map(|(name, _)| name)
+                    .filter(|name| !ERROR_CODE_FIELDS.contains(name)),
+            );
+        }
         if let Some(code) = row
             .field("code")
             .as_str()
@@ -89,19 +112,34 @@ fn check_registry(ctx: &Context<'_>, rule: &Item, data: &Item, path: &str, resul
             invalid.push("meaning");
         }
         let origin = row.field("origin").as_str().unwrap_or("");
-        if !matches!(origin, "server" | "both" | "device" | "plan") {
-            invalid.push("origin");
-        }
+        // A present non-string transport is invalid, even on a mapped HTTP row.
+        let transport = row
+            .get("transport")
+            .filter(|_| transports)
+            .map(|value| value.as_str().unwrap_or(""));
+        let delivery = error_delivery(origin, transport).unwrap_or_else(|field| {
+            invalid.push(field);
+            ErrorDelivery::Http
+        });
         let status = row.field("http_status");
-        let valid = if matches!(origin, "device" | "plan") {
-            status.as_str() == Some("None")
-        } else {
-            status
+        let valid = match delivery {
+            ErrorDelivery::Http => status
                 .as_integer()
-                .is_some_and(|n| mapping.field(&n.to_string()).is_table_like())
+                .is_some_and(|n| mapping.field(&n.to_string()).is_table_like()),
+            ErrorDelivery::Ipc | ErrorDelivery::DeviceOrPlan => status.as_str() == Some("None"),
         };
         if !valid {
             invalid.push("http_status");
+        }
+        if matches!(delivery, ErrorDelivery::Ipc)
+            && row
+                .field("code")
+                .as_str()
+                .is_some_and(|code| http_codes.contains(code))
+        {
+            errors.push(format!(
+                "{label}: IPC-only code is listed in {WIRE} [status_mapping]"
+            ));
         }
         if !row.field("retired").is_bool() {
             invalid.push("retired");

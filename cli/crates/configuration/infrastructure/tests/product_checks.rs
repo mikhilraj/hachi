@@ -273,6 +273,105 @@ fn registry_rejects_non_integer_protocol_and_invalid_status() {
 }
 
 #[test]
+fn registry_ipc_requires_an_explicit_transport_and_no_http_mapping() {
+    use configuration_domain::product::{C_ABI, ERROR_CODES, WIRE};
+
+    let check = |code: &str, origin: &str, fields: &str, c_status: &str, issue: Option<&str>| {
+        let data = format!(
+            "[[registry]]\ncode='{code}'\norigin='{origin}'\nc_status='{c_status}'\nmeaning='a'\nretired=false\nsince=1\n{fields}"
+        );
+        fixture(
+            &[
+                ("config/project.toml", "project.locales=['en']"),
+                ("product/contracts/market.toml", "market.locales=['en']"),
+                (
+                    ERROR_CODES,
+                    "data.registry='.hachi/product/contracts/error-codes.toml'\nregistry_rules.transport='ipc'",
+                ),
+                (C_ABI, "status_table.codes.CONFLICT=1"),
+                (WIRE, "status_mapping.409={stack_codes=['HTTP_CONFLICT']}"),
+                ("product/contracts/error-codes.toml", &data),
+            ],
+            |ctx| {
+                let errors = data_refs(ctx).failures;
+                match issue {
+                    Some(field) => assert!(
+                        errors.len() == 1 && errors[0].contains(field),
+                        "{data}: {errors:?}"
+                    ),
+                    None => assert!(errors.is_empty(), "{data}: {errors:?}"),
+                }
+            },
+        );
+    };
+    let ipc = "transport='ipc'\nhttp_status='None'";
+    for origin in ["server", "both"] {
+        check("LOCAL_CONFLICT", origin, ipc, "CONFLICT", None);
+        check("HTTP_CONFLICT", origin, "http_status=409", "CONFLICT", None);
+        check(
+            "HTTP_CONFLICT",
+            origin,
+            ipc,
+            "CONFLICT",
+            Some("status_mapping"),
+        );
+        for (fields, invalid) in [
+            ("http_status='None'", "http_status"),
+            ("transport='ipc'", "http_status"),
+            ("transport='ipc'\nhttp_status=409", "http_status"),
+            ("transport='ipc'\nhttp_status='none'", "http_status"),
+            ("transport='IPC'\nhttp_status='None'", "transport"),
+            ("transport='socket'\nhttp_status=409", "transport"),
+            ("transport=true\nhttp_status=409", "transport"),
+            ("transport=['http','ipc']\nhttp_status=409", "transport"),
+            ("transprot='ipc'\nhttp_status=409", "transprot"),
+        ] {
+            check("LOCAL_CONFLICT", origin, fields, "None", Some(invalid));
+        }
+    }
+    for origin in ["device", "plan"] {
+        check("LOCAL_ONLY", origin, "http_status='None'", "None", None);
+        check("LOCAL_ONLY", origin, ipc, "None", Some("transport"));
+    }
+    check("LOCAL_CONFLICT", "server", ipc, "UNKNOWN", Some("c_status"));
+    check("LOCAL_CONFLICT", "ipc", ipc, "None", Some("origin"));
+}
+
+#[test]
+fn pinned_registry_without_transport_keeps_its_http_and_metadata_rules() {
+    use configuration_domain::product::{ERROR_CODES, WIRE};
+    for (status, valid) in [("409", true), ("'None'", false)] {
+        let data = format!(
+            "[[registry]]\ncode='CONFLICT'\norigin='server'\nc_status='None'\nmeaning='a'\nretired=false\nsince=1\ncustom=42\ntransport='ipc'\nhttp_status={status}"
+        );
+        fixture(
+            &[
+                ("config/project.toml", "project.locales=['en']"),
+                ("product/contracts/market.toml", "market.locales=['en']"),
+                (
+                    ERROR_CODES,
+                    "data.registry='.hachi/product/contracts/error-codes.toml'",
+                ),
+                (WIRE, "status_mapping.409={}"),
+                ("product/contracts/error-codes.toml", &data),
+            ],
+            |ctx| {
+                let errors = data_refs(ctx).failures;
+                if valid {
+                    assert!(errors.is_empty(), "{errors:?}");
+                } else {
+                    assert_eq!(errors.len(), 1);
+                    assert!(
+                        errors[0].ends_with("invalid fields http_status"),
+                        "{errors:?}"
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn normalized_routes_cannot_alias_stack_endpoints() {
     fixture(
         &[
