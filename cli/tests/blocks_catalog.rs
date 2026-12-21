@@ -26352,3 +26352,2228 @@ fn bounded_default_members_diagnostics_and_invalid_lock_root_cache_isolation() {
         "valid '.' row in clean workspace MUST stay wiring_ok=true when sibling row has invalid empty root: {valid_row_ef}"
     );
 }
+
+fn run_cargo_metadata_offline(dir: &Path) -> (bool, String) {
+    let out = Command::new("cargo")
+        .current_dir(dir)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .output()
+        .expect("cargo metadata execution");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn cross_root_catalog_identity_transitive_requires_and_unbound_manifest_digest() {
+    let tmp = TempDir::new("cross-root-identity-requires-unbound");
+    let (clock_dist_v1, clock_rev_v1, clock_files_v1, clock_tree_v1) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let (clock_dist_v2, clock_rev_v2, clock_files_v2, clock_tree_v2) =
+        create_self_contained_clock_distribution(tmp.path(), "0.2.0");
+    let base_cat_v1 = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist_v1,
+        &clock_rev_v1,
+        &clock_files_v1,
+        &clock_tree_v1,
+    );
+    let cat_v2 = write_external_clock_catalog(
+        tmp.path(),
+        "0.2.0",
+        &clock_dist_v2,
+        &clock_rev_v2,
+        &clock_files_v2,
+        &clock_tree_v2,
+    );
+    let _ = fs::remove_file(base_cat_v1.join("index.toml"));
+    let _ = fs::remove_file(cat_v2.join("index.toml"));
+
+    let policy_cat_v1 = tmp.path().join("cat-policy-tracing");
+    copy_dir_recursive(&base_cat_v1, &policy_cat_v1);
+    let base_manifest_v1 = fs::read_to_string(base_cat_v1.join("blocks/rust-clock.toml")).unwrap();
+    write_file(
+        &policy_cat_v1.join("blocks/rust-clock.toml"),
+        &base_manifest_v1.replace(
+            "incompatible_external_owners = []",
+            "incompatible_external_owners = [\"tracing\"]",
+        ),
+    );
+    let _ = fs::remove_file(policy_cat_v1.join("index.toml"));
+
+    let base_cat_str = base_cat_v1.display().to_string();
+    let cat_v2_str = cat_v2.display().to_string();
+    let policy_cat_str = policy_cat_v1.display().to_string();
+    let dist_v1_str = clock_dist_v1.display().to_string();
+    let dist_v2_str = clock_dist_v2.display().to_string();
+
+    let setup_two_root_repo = |name: &str| -> PathBuf {
+        let repo = tmp.path().join(name);
+        init_consumer_repo(&repo, &["rust-sdk", "rust-runtime"]);
+        for ws in ["sdk", "runtime"] {
+            write_file(
+                &repo.join(format!("{ws}/Cargo.toml")),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join(format!("{ws}/app/Cargo.toml")),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+            );
+            write_file(&repo.join(format!("{ws}/app/src/lib.rs")), "");
+        }
+        repo
+    };
+
+    // 1a-control: Same catalog identity installed in both `sdk` and `runtime` MUST pass + verify.
+    let repo_ok = setup_two_root_repo("cross-root-coherent");
+    assert!(
+        run_hachi(
+            &repo_ok,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--approve",
+                "--extra-catalog",
+                &base_cat_str,
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+    let (ok_rt, out_rt, err_rt) = run_hachi(
+        &repo_ok,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &base_cat_str,
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_rt,
+        "matching identity across sdk + runtime MUST pass:\n{out_rt}\n{err_rt}"
+    );
+    assert!(
+        run_hachi(
+            &repo_ok,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &base_cat_str,
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+
+    // 1a-negative: `sdk` has `0.1.0`; installing `0.2.0` OR policy-mutated `0.1.0` into `runtime`
+    // MUST fail BEFORE writes with `catalog_manifest_mismatch`!
+    let repo_div = setup_two_root_repo("cross-root-divergent");
+    assert!(
+        run_hachi(
+            &repo_div,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--approve",
+                "--extra-catalog",
+                &base_cat_str,
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+    let lock_before = fs::read_to_string(repo_div.join(".hachi/blocks.lock.toml")).unwrap();
+    let rt_before = fs::read_to_string(repo_div.join("runtime/Cargo.toml")).unwrap();
+
+    for (label, overlay_cat, dist_dir) in [
+        ("version-0.2", &cat_v2_str, &dist_v2_str),
+        ("policy-tracing", &policy_cat_str, &dist_v1_str),
+    ] {
+        let (_, prev_out, prev_err) = run_hachi(
+            &repo_div,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                "copy",
+                "--extra-catalog",
+                overlay_cat,
+                "--cache-dir",
+                dist_dir,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            prev_out.contains("catalog_manifest_mismatch"),
+            "{label}: preview expected catalog_manifest_mismatch:\n{prev_out}\n{prev_err}"
+        );
+
+        let (ok_bad, out_bad, err_bad) = run_hachi(
+            &repo_div,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                "copy",
+                "--approve",
+                "--extra-catalog",
+                overlay_cat,
+                "--cache-dir",
+                dist_dir,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_bad,
+            "{label}: cross-root overlay divergence MUST be refused before writes:\n{out_bad}\n{err_bad}"
+        );
+        assert!(
+            err_bad.contains("does not match active catalog manifest"),
+            "{label}: expected catalog manifest mismatch message:\n{out_bad}\n{err_bad}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo_div.join(".hachi/blocks.lock.toml")).unwrap(),
+            lock_before,
+            "{label}: blocks.lock.toml must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(repo_div.join("runtime/Cargo.toml")).unwrap(),
+            rt_before,
+            "{label}: runtime/Cargo.toml must remain untouched"
+        );
+        assert!(!repo_div.join("runtime/crates/shared/clock").exists());
+    }
+
+    // 1b: Transitive `requires_blocks` verification — deleting `rust-observability` row or moving
+    //     it to a different workspace_root MUST fail `verify`.
+    let obs_dist = tmp.path().join("hachi-obs-dist");
+    let obs_cat = tmp.path().join("obs-cat");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &obs_cat);
+    let req_cat = tmp.path().join("req-cat");
+    copy_dir_recursive(&base_cat_v1, &req_cat);
+    let _ = fs::remove_file(req_cat.join("blocks/rust-clock.toml"));
+    let _ = fs::remove_file(req_cat.join("index.toml"));
+    let test_clock_manifest = base_manifest_v1
+        .replace("id = \"rust-clock\"", "id = \"test-clock\"")
+        .replace(
+            "requires_blocks = []",
+            "requires_blocks = [\"rust-observability\"]",
+        );
+    write_file(
+        &req_cat.join("blocks/test-clock.toml"),
+        &test_clock_manifest,
+    );
+    let req_cat_str = req_cat.display().to_string();
+    let obs_cat_str = obs_cat.display().to_string();
+    let obs_dist_str = obs_dist.display().to_string();
+
+    let repo_req = setup_two_root_repo("transitive-requires-verify");
+    let (ok_req_inst, out_req_inst, err_req_inst) = run_hachi(
+        &repo_req,
+        &[
+            "blocks",
+            "install",
+            "test-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--extra-catalog",
+            &req_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_req_inst,
+        "test-clock install with required rust-observability MUST pass:\n{out_req_inst}\n{err_req_inst}"
+    );
+    assert!(
+        run_hachi(
+            &repo_req,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &obs_cat_str,
+                "--extra-catalog",
+                &req_cat_str,
+                "--cache-dir",
+                &obs_dist_str,
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+
+    let full_lock = fs::read_to_string(repo_req.join(".hachi/blocks.lock.toml")).unwrap();
+    // Delete ONLY `rust-sdk::rust-observability` from the lockfile!
+    let (head, tail) = full_lock
+        .split_once("[blocks.\"rust-sdk::test-clock\"]")
+        .unwrap();
+    let header_only = head
+        .split_once("[blocks.\"rust-sdk::rust-observability\"]")
+        .unwrap()
+        .0;
+    let missing_dep_lock = format!("{header_only}[blocks.\"rust-sdk::test-clock\"]{tail}");
+    write_file(&repo_req.join(".hachi/blocks.lock.toml"), &missing_dep_lock);
+
+    let (ok_v_missing, out_v_missing, _) = run_hachi(
+        &repo_req,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--extra-catalog",
+            &req_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_missing,
+        "deleting required dependency lock row MUST fail verify:\n{out_v_missing}"
+    );
+    assert!(
+        out_v_missing.contains("missing required dependency block 'rust-observability'"),
+        "expected missing required dependency diagnostic:\n{out_v_missing}"
+    );
+
+    // Restore full lock, then bind `rust-sdk::rust-observability` to a different workspace_root!
+    let moved_dep_lock = full_lock.replacen(
+        "workspace_root = \"sdk\"",
+        "workspace_root = \"runtime\"",
+        1,
+    );
+    write_file(&repo_req.join(".hachi/blocks.lock.toml"), &moved_dep_lock);
+    let (ok_v_moved, out_v_moved, _) = run_hachi(
+        &repo_req,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--extra-catalog",
+            &req_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_moved,
+        "mismatched required dependency workspace_root MUST fail verify:\n{out_v_moved}"
+    );
+    assert!(
+        out_v_moved.contains("does not match 'test-clock' physical workspace_root"),
+        "expected physical workspace_root mismatch diagnostic:\n{out_v_moved}"
+    );
+
+    // 1c: Removing `manifest_sha256` from `.hachi/blocks.lock.toml` MUST fail closed
+    //     (`unbound_manifest_digest`) in BOTH `verify` AND `install` preflight!
+    let stripped_lock: String = lock_before
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("manifest_sha256"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_file(&repo_div.join(".hachi/blocks.lock.toml"), &stripped_lock);
+
+    let (ok_v_unbound, out_v_unbound, _) = run_hachi(
+        &repo_div,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &base_cat_str,
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_unbound,
+        "unbound empty manifest_sha256 MUST fail verify:\n{out_v_unbound}"
+    );
+    assert!(
+        out_v_unbound.contains("unbound_manifest_digest"),
+        "expected unbound_manifest_digest in verify:\n{out_v_unbound}"
+    );
+
+    let (_, prev_unbound, prev_unbound_err) = run_hachi(
+        &repo_div,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "copy",
+            "--extra-catalog",
+            &base_cat_str,
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        prev_unbound.contains("unbound_manifest_digest"),
+        "preview MUST report unbound_manifest_digest:\n{prev_unbound}\n{prev_unbound_err}"
+    );
+    let (ok_i_unbound, out_i_unbound, err_i_unbound) = run_hachi(
+        &repo_div,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &base_cat_str,
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_i_unbound,
+        "install MUST refuse unbound retained lock rows before writes:\n{out_i_unbound}\n{err_i_unbound}"
+    );
+    assert!(
+        err_i_unbound.contains("missing a valid manifest_sha256"),
+        "expected unbound manifest digest message:\n{out_i_unbound}\n{err_i_unbound}"
+    );
+    assert!(!repo_div.join("runtime/crates/shared/clock").exists());
+}
+
+#[test]
+fn inherited_dependencies_ignore_contradictory_local_path_and_package_overrides() {
+    let tmp = TempDir::new("inherited-dep-overrides");
+    let obs_dist = tmp.path().join("hachi-observability-dist");
+    let obs_cat = tmp.path().join("obs-catalog");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &obs_cat);
+    let obs_cat_str = obs_cat.display().to_string();
+    let obs_dist_str = obs_dist.display().to_string();
+
+    // Case A: `[workspace.dependencies] helper = { path = "real", package = "shared-observability-infrastructure" }`
+    // with member `app [dependencies] helper = { workspace = true, path = "../legacy" }`.
+    // Cargo uses `real` and ignores stale `../legacy`.
+    let repo_a = tmp.path().join("case-a-ws-path-over-local");
+    init_consumer_repo(&repo_a, &["rust-sdk"]);
+    write_file(
+        &repo_a.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n\n[workspace.dependencies]\nhelper = { path = \"real\", package = \"shared-observability-infrastructure\" }\n",
+    );
+    write_file(
+        &repo_a.join("sdk/real/Cargo.toml"),
+        "[package]\nname = \"shared-observability-infrastructure\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&repo_a.join("sdk/real/src/lib.rs"), "");
+    write_file(
+        &repo_a.join("sdk/legacy/Cargo.toml"),
+        "[package]\nname = \"legacy-helper\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&repo_a.join("sdk/legacy/src/lib.rs"), "");
+    write_file(
+        &repo_a.join("sdk/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhelper = { workspace = true, path = \"../legacy\" }\n",
+    );
+    write_file(&repo_a.join("sdk/app/src/lib.rs"), "");
+
+    let (cm_a_ok, cm_a_err) = run_cargo_metadata_offline(&repo_a.join("sdk"));
+    assert!(
+        cm_a_ok,
+        "pre-install Case A workspace must be valid to cargo metadata:\n{cm_a_err}"
+    );
+
+    let (_, prev_a, prev_a_err) = run_hachi(
+        &repo_a,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        prev_a.contains("duplicate_package_name"),
+        "Case A preview expected duplicate_package_name:\n{prev_a}\n{prev_a_err}"
+    );
+    let (ok_a, out_a, err_a) = run_hachi(
+        &repo_a,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_a,
+        "Case A MUST follow workspace.dependencies path 'real' and reject duplicate package name before writes:\n{out_a}\n{err_a}"
+    );
+    assert!(
+        err_a.contains("duplicate workspace package name"),
+        "Case A expected duplicate package error:\n{out_a}\n{err_a}"
+    );
+    assert!(!repo_a.join("sdk/crates/shared/observability").exists());
+
+    // Case B: `[workspace.dependencies] helper = { package = "tracing", version = "0.1" }`
+    // with member `app [dependencies] helper = { workspace = true, package = "other" }`.
+    // Cargo resolves `tracing`, which MUST be caught as incompatible owner before writes AND in verify!
+    let repo_b = tmp.path().join("case-b-ws-pkg-over-local");
+    init_consumer_repo(&repo_b, &["rust-sdk"]);
+    write_file(
+        &repo_b.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n\n[workspace.dependencies]\nhelper = { package = \"tracing\", version = \"0.1\" }\n",
+    );
+    write_file(
+        &repo_b.join("sdk/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhelper = { workspace = true, package = \"other\" }\n",
+    );
+    write_file(&repo_b.join("sdk/app/src/lib.rs"), "");
+
+    let (cm_b_ok, cm_b_err) = run_cargo_metadata_offline(&repo_b.join("sdk"));
+    assert!(
+        cm_b_ok,
+        "Case B workspace must be valid to cargo metadata:\n{cm_b_err}"
+    );
+
+    let (_, prev_b, prev_b_err) = run_hachi(
+        &repo_b,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        prev_b.contains("incompatible_owner"),
+        "Case B preview expected incompatible_owner:\n{prev_b}\n{prev_b_err}"
+    );
+    let (ok_b, out_b, err_b) = run_hachi(
+        &repo_b,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_b,
+        "Case B MUST resolve workspace.dependencies package 'tracing' and reject incompatible owner:\n{out_b}\n{err_b}"
+    );
+    assert!(
+        err_b.contains("incompatible external owner") && err_b.contains("tracing"),
+        "Case B expected incompatible external owner tracing:\n{out_b}\n{err_b}"
+    );
+    assert!(!repo_b.join("sdk/crates/shared/observability").exists());
+
+    // Post-install verify check for Case B: install cleanly first, then inject contradictory override.
+    write_file(
+        &repo_b.join("sdk/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    assert!(
+        run_hachi(
+            &repo_b,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &obs_cat_str,
+                "--cache-dir",
+                &obs_dist_str,
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+    write_file(
+        &repo_b.join("sdk/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nhelper = { workspace = true, package = \"other\" }\n",
+    );
+    let (ok_v_b, out_v_b, _) = run_hachi(
+        &repo_b,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_b,
+        "verify MUST catch inherited tracing hidden behind local package='other':\n{out_v_b}"
+    );
+    assert!(out_v_b.contains("tracing"), "{out_v_b}");
+}
+
+#[test]
+fn excluded_wildcard_default_members_and_child_or_multihop_ancestor_symlinks() {
+    let tmp = TempDir::new("excluded-dm-and-ancestor-symlinks");
+    let obs_dist = tmp.path().join("hachi-observability-dist");
+    let obs_cat = tmp.path().join("obs-catalog");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &obs_cat);
+    let obs_cat_str = obs_cat.display().to_string();
+    let obs_dist_str = obs_dist.display().to_string();
+
+    // 3a-1: Valid excluded wildcard default-members control (`crates/*` + `exclude = ["crates/shared"]`).
+    let repo_wc = tmp.path().join("excluded-wildcard-dm-control");
+    init_consumer_repo(&repo_wc, &["rust-sdk"]);
+    write_file(
+        &repo_wc.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\ndefault-members = [\"crates/*\"]\nexclude = [\"crates/shared\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &repo_wc.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&repo_wc.join("sdk/crates/app/src/lib.rs"), "");
+
+    let (ok_wc_inst, out_wc_inst, err_wc_inst) = run_hachi(
+        &repo_wc,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_wc_inst,
+        "excluded wildcard default-members control MUST pass install:\n{out_wc_inst}\n{err_wc_inst}"
+    );
+    let (cm_wc, cm_wc_err) = run_cargo_metadata_offline(&repo_wc.join("sdk"));
+    assert!(
+        cm_wc,
+        "cargo metadata must pass on excluded wildcard control:\n{cm_wc_err}"
+    );
+    let (ok_wc_v, out_wc_v, err_wc_v) = run_hachi(
+        &repo_wc,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_wc_v,
+        "excluded wildcard default-members control MUST pass verify:\n{out_wc_v}\n{err_wc_v}"
+    );
+
+    // 3a-2: `plugins/foo` + `plugins/bar` with `exclude = ["plugins/foo"]`,
+    // `default-members = ["plugins/foo"]` OR `["plugins/*"]` PASSES when `plugins/foo` exists,
+    // and FAILS when `plugins/foo` is missing!
+    for dm_expr in ["[\"plugins/foo\"]", "[\"plugins/*\"]"] {
+        let repo_pl = tmp.path().join(format!(
+            "plugins-dm-{}",
+            if dm_expr.contains('*') { "glob" } else { "lit" }
+        ));
+        init_consumer_repo(&repo_pl, &["rust-sdk"]);
+        write_file(
+            &repo_pl.join("sdk/Cargo.toml"),
+            &format!(
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\", \"plugins/*\"]\ndefault-members = {dm_expr}\nexclude = [\"plugins/foo\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n"
+            ),
+        );
+        write_file(
+            &repo_pl.join("sdk/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo_pl.join("sdk/app/src/lib.rs"), "");
+        write_file(
+            &repo_pl.join("sdk/plugins/foo/Cargo.toml"),
+            "[package]\nname = \"foo\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo_pl.join("sdk/plugins/foo/src/lib.rs"), "");
+        write_file(
+            &repo_pl.join("sdk/plugins/bar/Cargo.toml"),
+            "[package]\nname = \"bar\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo_pl.join("sdk/plugins/bar/src/lib.rs"), "");
+
+        assert!(run_cargo_metadata_offline(&repo_pl.join("sdk")).0);
+        let (ok_pl, out_pl, err_pl) = run_hachi(
+            &repo_pl,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &obs_cat_str,
+                "--cache-dir",
+                &obs_dist_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(ok_pl, "{dm_expr}: MUST pass install:\n{out_pl}\n{err_pl}");
+        assert!(run_cargo_metadata_offline(&repo_pl.join("sdk")).0);
+        assert!(
+            run_hachi(
+                &repo_pl,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    &obs_cat_str,
+                    "--cache-dir",
+                    &obs_dist_str,
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+
+        // Removing `plugins/foo` when literal `default-members = ["plugins/foo"]` MUST fail BOTH cargo and verify!
+        if !dm_expr.contains('*') {
+            fs::remove_dir_all(repo_pl.join("sdk/plugins/foo")).unwrap();
+            assert!(!run_cargo_metadata_offline(&repo_pl.join("sdk")).0);
+            let (ok_v_miss, out_v_miss, _) = run_hachi(
+                &repo_pl,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    &obs_cat_str,
+                    "--cache-dir",
+                    &obs_dist_str,
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(
+                !ok_v_miss,
+                "missing excluded literal default-members MUST fail verify:\n{out_v_miss}"
+            );
+        }
+    }
+
+    // 3b: Child-dir symlink (`sdk/modules -> crates`) & two-hop dangling symlink
+    // (`packages/ptr -> ../bridge -> sdk/crates/shared`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let (clock_dist, clock_rev, clock_files, clock_tree) =
+            create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+        let clock_cat = write_external_clock_catalog(
+            tmp.path(),
+            "0.1.0",
+            &clock_dist,
+            &clock_rev,
+            &clock_files,
+            &clock_tree,
+        );
+        let clock_cat_str = clock_cat.display().to_string();
+        let clock_dist_str = clock_dist.display().to_string();
+
+        // Case 1: Parent `members = ["*/modules/*"]`, symlink INSIDE child workspace `sdk/modules -> crates`.
+        let repo_child_sym = tmp.path().join("child-dir-ancestor-symlink");
+        init_consumer_repo(&repo_child_sym, &["rust-sdk"]);
+        write_file(
+            &repo_child_sym.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"*/modules/*\"]\n",
+        );
+        write_file(
+            &repo_child_sym.join("server/modules/api/Cargo.toml"),
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&repo_child_sym.join("server/modules/api/src/lib.rs"), "");
+        write_file(
+            &repo_child_sym.join("sdk/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+        );
+        fs::create_dir_all(repo_child_sym.join("sdk/crates")).unwrap();
+        symlink("crates", repo_child_sym.join("sdk/modules")).unwrap();
+
+        let (ok_sym1, out_sym1, err_sym1) = run_hachi(
+            &repo_child_sym,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--approve",
+                "--extra-catalog",
+                &clock_cat_str,
+                "--cache-dir",
+                &clock_dist_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_sym1,
+            "unexcluded child symlink sdk/modules -> crates MUST fail before writes:\n{out_sym1}\n{err_sym1}"
+        );
+        assert!(!repo_child_sym.join("sdk/crates/shared").exists());
+
+        // Control: Adding `exclude = ["sdk"]` in parent allows install, verify, AND parent cargo metadata!
+        write_file(
+            &repo_child_sym.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"*/modules/*\"]\nexclude = [\"sdk\"]\n",
+        );
+        let (ok_sym1_excl, out_sym1_excl, err_sym1_excl) = run_hachi(
+            &repo_child_sym,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--approve",
+                "--extra-catalog",
+                &clock_cat_str,
+                "--cache-dir",
+                &clock_dist_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_sym1_excl,
+            "parent exclude = [\"sdk\"] MUST allow install:\n{out_sym1_excl}\n{err_sym1_excl}"
+        );
+        assert!(run_cargo_metadata_offline(&repo_child_sym).0);
+        assert!(
+            run_hachi(
+                &repo_child_sym,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    &clock_cat_str,
+                    "--cache-dir",
+                    &clock_dist_str,
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+
+        // Case 2: Two-hop dangling symlink `packages/ptr -> ../bridge -> sdk/crates/shared`.
+        let repo_two_hop = tmp.path().join("two-hop-ancestor-symlink");
+        init_consumer_repo(&repo_two_hop, &["rust-sdk"]);
+        write_file(
+            &repo_two_hop.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"packages/*/*\"]\nexclude = [\"sdk\"]\n",
+        );
+        write_file(
+            &repo_two_hop.join("packages/ok/api/Cargo.toml"),
+            "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(&repo_two_hop.join("packages/ok/api/src/lib.rs"), "");
+        write_file(
+            &repo_two_hop.join("sdk/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = []\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+        );
+        symlink("sdk/crates/shared", repo_two_hop.join("bridge")).unwrap();
+        symlink("../bridge", repo_two_hop.join("packages/ptr")).unwrap();
+
+        let (ok_hop, out_hop, err_hop) = run_hachi(
+            &repo_two_hop,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--approve",
+                "--extra-catalog",
+                &clock_cat_str,
+                "--cache-dir",
+                &clock_dist_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_hop,
+            "two-hop dangling symlink packages/ptr -> ../bridge -> sdk/crates/shared MUST fail before writes:\n{out_hop}\n{err_hop}"
+        );
+        assert!(!repo_two_hop.join("sdk/crates/shared").exists());
+    }
+}
+
+#[test]
+fn cargo_member_and_external_workspace_parity_lints_edition2024_targets_and_inheritance() {
+    let tmp = TempDir::new("cargo-member-ext-parity");
+    let obs_dist = tmp.path().join("hachi-observability-dist");
+    let obs_cat = tmp.path().join("obs-catalog");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &obs_cat);
+    let obs_cat_str = obs_cat.display().to_string();
+    let obs_dist_str = obs_dist.display().to_string();
+
+    let assert_refused_in_install_verify_and_cargo =
+        |name: &str, setup_broken: &dyn Fn(&Path), setup_valid: &dyn Fn(&Path)| {
+            // 1. Broken workspace MUST fail real `cargo metadata` AND refuse `install` BEFORE writes.
+            let repo_bad = tmp.path().join(format!("{name}-bad"));
+            init_consumer_repo(&repo_bad, &["rust-sdk"]);
+            setup_broken(&repo_bad);
+            let (cm_bad, _) = run_cargo_metadata_offline(&repo_bad.join("sdk"));
+            assert!(
+                !cm_bad,
+                "{name}: expected cargo metadata to reject broken workspace"
+            );
+            let (ok_inst_bad, out_inst_bad, err_inst_bad) = run_hachi(
+                &repo_bad,
+                &[
+                    "blocks",
+                    "install",
+                    "rust-observability",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "reference",
+                    "--approve",
+                    "--extra-catalog",
+                    &obs_cat_str,
+                    "--cache-dir",
+                    &obs_dist_str,
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(
+                !ok_inst_bad,
+                "{name}: install MUST refuse broken workspace before writes:\n{out_inst_bad}\n{err_inst_bad}"
+            );
+            assert!(!repo_bad.join("sdk/crates/shared/observability").exists());
+
+            // 2. Valid control MUST pass real `cargo metadata`, `install`, AND `verify`!
+            let repo_ok = tmp.path().join(format!("{name}-ok"));
+            init_consumer_repo(&repo_ok, &["rust-sdk"]);
+            setup_valid(&repo_ok);
+            let (cm_ok, cm_ok_err) = run_cargo_metadata_offline(&repo_ok.join("sdk"));
+            assert!(
+                cm_ok,
+                "{name}: valid control MUST pass cargo metadata:\n{cm_ok_err}"
+            );
+            let (ok_inst, out_inst, err_inst) = run_hachi(
+                &repo_ok,
+                &[
+                    "blocks",
+                    "install",
+                    "rust-observability",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "reference",
+                    "--approve",
+                    "--extra-catalog",
+                    &obs_cat_str,
+                    "--cache-dir",
+                    &obs_dist_str,
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(
+                ok_inst,
+                "{name}: valid control MUST pass install:\n{out_inst}\n{err_inst}"
+            );
+            assert!(run_cargo_metadata_offline(&repo_ok.join("sdk")).0);
+            assert!(
+                run_hachi(
+                    &repo_ok,
+                    &[
+                        "blocks",
+                        "verify",
+                        "--extra-catalog",
+                        &obs_cat_str,
+                        "--cache-dir",
+                        &obs_dist_str,
+                        "--format",
+                        "json",
+                    ],
+                )
+                .0
+            );
+
+            // 3. Injecting the broken manifest post-install MUST fail `verify`!
+            let installed_ws = fs::read_to_string(repo_ok.join("sdk/Cargo.toml")).unwrap();
+            setup_broken(&repo_ok);
+            // Preserve the installed members/workspace.dependencies lines while keeping broken crate/ext files.
+            let broken_ws = fs::read_to_string(repo_ok.join("sdk/Cargo.toml")).unwrap();
+            if !broken_ws.contains("crates/shared/observability/domain") {
+                write_file(&repo_ok.join("sdk/Cargo.toml"), &installed_ws);
+            }
+            let (ok_v_bad, out_v_bad, _) = run_hachi(
+                &repo_ok,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    &obs_cat_str,
+                    "--cache-dir",
+                    &obs_dist_str,
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(
+                !ok_v_bad,
+                "{name}: post-install verify MUST reject broken manifest:\n{out_v_bad}"
+            );
+        };
+
+    // 4.1: `[lints] workspace = true` + `[lints.rust] unused = "deny"` vs pure `[lints] workspace = true`.
+    assert_refused_in_install_verify_and_cargo(
+        "lints-ws-override",
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[lints]\nworkspace = true\n[lints.rust]\nunused = \"deny\"\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+        },
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[lints]\nworkspace = true\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+        },
+    );
+
+    // 4.2: Edition 2024 (inherited) + `[dev_dependencies]` vs hyphenated `[dev-dependencies]`.
+    assert_refused_in_install_verify_and_cargo(
+        "edition2024-underscored-dep-table",
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dev_dependencies]\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+        },
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dev-dependencies]\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+        },
+    );
+
+    // 4.3: Edition 2024 disabling inherited workspace default-features vs Rust 2021 control.
+    assert_refused_in_install_verify_and_cargo(
+        "edition2024-disable-ws-default-features",
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\", \"dep\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n[workspace.dependencies]\ndep = { path = \"dep\" }\n",
+            );
+            write_file(
+                &repo.join("sdk/dep/Cargo.toml"),
+                "[package]\nname = \"dep\"\nversion.workspace = true\nedition.workspace = true\n",
+            );
+            write_file(&repo.join("sdk/dep/src/lib.rs"), "");
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition = \"2024\"\n[dependencies]\ndep = { workspace = true, default-features = false }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+        },
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"dep\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2021\"\nrust-version = \"1.89\"\n[workspace.dependencies]\ndep = { path = \"dep\" }\n",
+            );
+            write_file(
+                &repo.join("sdk/dep/Cargo.toml"),
+                "[package]\nname = \"dep\"\nversion.workspace = true\nedition.workspace = true\n",
+            );
+            write_file(&repo.join("sdk/dep/src/lib.rs"), "");
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition = \"2021\"\n[dependencies]\ndep = { workspace = true, default-features = false }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+        },
+    );
+
+    // 4.4: Workspace member with NO Cargo targets (missing src/lib.rs) vs valid src/lib.rs.
+    assert_refused_in_install_verify_and_cargo(
+        "member-missing-cargo-target",
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+            );
+            let _ = fs::remove_file(repo.join("sdk/app/src/lib.rs"));
+        },
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+        },
+    );
+
+    // 4.5: External path member's OWN enclosing workspace parity (missing `[workspace.package]`
+    // field, missing `[workspace.lints]`, `[lints]` override, Edition 2024 `[dev_dependencies]` /
+    // default-features override, and missing target).
+    assert_refused_in_install_verify_and_cargo(
+        "external-member-own-ws-missing-pkg-field",
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\next = { path = \"../../ext-ws/crates/ext\" }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext\"]\n",
+            );
+            write_file(
+                &repo.join("ext-ws/crates/ext/Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion.workspace = true\nedition = \"2024\"\n",
+            );
+            write_file(&repo.join("ext-ws/crates/ext/src/lib.rs"), "");
+        },
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\next = { path = \"../../ext-ws/crates/ext\" }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext\"]\n[workspace.package]\nversion = \"0.2.0\"\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+            );
+            write_file(
+                &repo.join("ext-ws/crates/ext/Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion.workspace = true\nedition = \"2024\"\n[lints]\nworkspace = true\n",
+            );
+            write_file(&repo.join("ext-ws/crates/ext/src/lib.rs"), "");
+        },
+    );
+
+    assert_refused_in_install_verify_and_cargo(
+        "external-member-own-ws-ed2024-dev-dep-df-false",
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\next = { path = \"../../ext-ws/crates/ext\" }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext\", \"crates/dep\"]\n[workspace.dependencies]\ndep = { path = \"crates/dep\" }\n",
+            );
+            write_file(
+                &repo.join("ext-ws/crates/dep/Cargo.toml"),
+                "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write_file(&repo.join("ext-ws/crates/dep/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/crates/ext/Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dev-dependencies]\ndep = { workspace = true, default-features = false }\n",
+            );
+            write_file(&repo.join("ext-ws/crates/ext/src/lib.rs"), "");
+        },
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\next = { path = \"../../ext-ws/crates/ext\" }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext\", \"crates/dep\"]\n[workspace.dependencies]\ndep = { path = \"crates/dep\", default-features = false }\n",
+            );
+            write_file(
+                &repo.join("ext-ws/crates/dep/Cargo.toml"),
+                "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            );
+            write_file(&repo.join("ext-ws/crates/dep/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/crates/ext/Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dev-dependencies]\ndep = { workspace = true, default-features = false }\n",
+            );
+            write_file(&repo.join("ext-ws/crates/ext/src/lib.rs"), "");
+        },
+    );
+
+    // 4.5b: External path member with NO Cargo targets & `[lints]` override in its own workspace.
+    assert_refused_in_install_verify_and_cargo(
+        "external-member-own-ws-missing-target",
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\next = { path = \"../../ext-ws/crates/ext\" }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext\"]\n",
+            );
+            write_file(
+                &repo.join("ext-ws/crates/ext/Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            let _ = fs::remove_file(repo.join("ext-ws/crates/ext/src/lib.rs"));
+        },
+        &|repo| {
+            write_file(
+                &repo.join("sdk/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+            );
+            write_file(
+                &repo.join("sdk/app/Cargo.toml"),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\next = { path = \"../../ext-ws/crates/ext\" }\n",
+            );
+            write_file(&repo.join("sdk/app/src/lib.rs"), "");
+            write_file(
+                &repo.join("ext-ws/Cargo.toml"),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/ext\"]\n",
+            );
+            write_file(
+                &repo.join("ext-ws/crates/ext/Cargo.toml"),
+                "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            write_file(&repo.join("ext-ws/crates/ext/src/lib.rs"), "");
+        },
+    );
+
+    // 4.6: Newly exposed member via un-exclusion (initially excluded under `exclude = ["crates/shared"]`,
+    //      newly exposed when literal `crates/shared/observability/domain` un-excludes its subtree!).
+    let repo_unexcl = tmp.path().join("newly-exposed-unexcluded-member");
+    init_consumer_repo(&repo_unexcl, &["rust-sdk"]);
+    write_file(
+        &repo_unexcl.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\", \"crates/shared/observability/domain/*\"]\nexclude = [\"crates/shared\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+    );
+    write_file(
+        &repo_unexcl.join("sdk/crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&repo_unexcl.join("sdk/crates/app/src/lib.rs"), "");
+    // Pre-existing crate inside excluded subtree with `[lints] workspace = true` + `[lints.rust]` override AND no target!
+    write_file(
+        &repo_unexcl.join("sdk/crates/shared/observability/domain/hidden/Cargo.toml"),
+        "[package]\nname = \"hidden\"\nversion.workspace = true\nedition.workspace = true\n[lints]\nworkspace = true\n[lints.rust]\nunused = \"deny\"\n",
+    );
+    // Before install, `hidden` is excluded so `cargo metadata` succeeds!
+    assert!(run_cargo_metadata_offline(&repo_unexcl.join("sdk")).0);
+    // Installing `rust-observability` adds literal `crates/shared/observability/domain`, un-excluding `hidden`!
+    let (ok_unexcl, out_unexcl, err_unexcl) = run_hachi(
+        &repo_unexcl,
+        &[
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &obs_cat_str,
+            "--cache-dir",
+            &obs_dist_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_unexcl,
+        "newly exposed un-excluded broken member MUST be caught BEFORE writes:\n{out_unexcl}\n{err_unexcl}"
+    );
+    assert!(
+        !repo_unexcl
+            .join("sdk/crates/shared/observability/domain/Cargo.toml")
+            .exists()
+    );
+}
+
+#[test]
+fn generated_pin_key_collisions_default_features_upgrade_msrv_floors_semver_and_punycode() {
+    let tmp = TempDir::new("pins-df-msrv-semver-punycode");
+    let (clock_dist_v1, clock_rev_v1, clock_files_v1, clock_tree_v1) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let (clock_dist_v2, clock_rev_v2, clock_files_v2, clock_tree_v2) =
+        create_self_contained_clock_distribution(tmp.path(), "0.2.0");
+    let base_cat_v1 = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist_v1,
+        &clock_rev_v1,
+        &clock_files_v1,
+        &clock_tree_v1,
+    );
+    let base_cat_v2 = write_external_clock_catalog(
+        tmp.path(),
+        "0.2.0",
+        &clock_dist_v2,
+        &clock_rev_v2,
+        &clock_files_v2,
+        &clock_tree_v2,
+    );
+    let _ = fs::remove_file(base_cat_v1.join("index.toml"));
+    let _ = fs::remove_file(base_cat_v2.join("index.toml"));
+    let base_manifest_v1 = fs::read_to_string(base_cat_v1.join("blocks/rust-clock.toml")).unwrap();
+    let base_manifest_v2 = fs::read_to_string(base_cat_v2.join("blocks/rust-clock.toml")).unwrap();
+    let dist_v1_str = clock_dist_v1.display().to_string();
+    let dist_v2_str = clock_dist_v2.display().to_string();
+
+    // 5a: `[reference].package_name` colliding with `shared-clock-infrastructure` or `shared-clock-domain`
+    //     MUST be refused BEFORE writes with `workspace_dep_key_collision`!
+    for colliding_pkg in ["shared-clock-infrastructure", "shared-clock-domain"] {
+        let col_cat = tmp.path().join(format!("cat-collide-{colliding_pkg}"));
+        copy_dir_recursive(&base_cat_v1, &col_cat);
+        write_file(
+            &col_cat.join("blocks/rust-clock.toml"),
+            &base_manifest_v1.replace(
+                "package_name = \"hachi-clock\"",
+                &format!("package_name = \"{colliding_pkg}\""),
+            ),
+        );
+        let _ = fs::remove_file(col_cat.join("index.toml"));
+
+        let repo_col = tmp.path().join(format!("repo-collide-{colliding_pkg}"));
+        init_consumer_repo(&repo_col, &["rust-sdk"]);
+        write_file(
+            &repo_col.join("sdk/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+        );
+        write_file(
+            &repo_col.join("sdk/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo_col.join("sdk/app/src/lib.rs"), "");
+
+        let (_, prev_col, prev_col_err) = run_hachi(
+            &repo_col,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--extra-catalog",
+                &col_cat.display().to_string(),
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            prev_col.contains("workspace_dep_key_collision"),
+            "{colliding_pkg}: preview expected workspace_dep_key_collision:\n{prev_col}\n{prev_col_err}"
+        );
+
+        let (ok_col, out_col, err_col) = run_hachi(
+            &repo_col,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &col_cat.display().to_string(),
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_col,
+            "{colliding_pkg}: colliding [reference].package_name MUST be refused before writes:\n{out_col}\n{err_col}"
+        );
+        assert!(
+            err_col.contains("collides with managed crate"),
+            "{colliding_pkg}: expected key collision message:\n{out_col}\n{err_col}"
+        );
+        assert!(!repo_col.join("sdk/crates/shared/clock").exists());
+    }
+
+    // 5b: `default_features = false -> true` upgrade updates `[workspace.dependencies]` in place,
+    //     passes `verify`, and tampering back to `default-features = false` FAILS `verify`!
+    let df_true_cat_v2 = tmp.path().join("cat-df-true-v2");
+    copy_dir_recursive(&base_cat_v2, &df_true_cat_v2);
+    write_file(
+        &df_true_cat_v2.join("blocks/rust-clock.toml"),
+        &base_manifest_v2.replace("default_features = false", "default_features = true"),
+    );
+    let _ = fs::remove_file(df_true_cat_v2.join("index.toml"));
+
+    let repo_df = tmp.path().join("repo-df-upgrade");
+    init_consumer_repo(&repo_df, &["rust-sdk"]);
+    write_file(
+        &repo_df.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &repo_df.join("sdk/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&repo_df.join("sdk/app/src/lib.rs"), "");
+
+    assert!(
+        run_hachi(
+            &repo_df,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &base_cat_v1.display().to_string(),
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+    assert!(
+        fs::read_to_string(repo_df.join("sdk/Cargo.toml"))
+            .unwrap()
+            .contains("default-features = false")
+    );
+
+    let (ok_upg, out_upg, err_upg) = run_hachi(
+        &repo_df,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &df_true_cat_v2.display().to_string(),
+            "--cache-dir",
+            &dist_v2_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_upg,
+        "default_features false -> true upgrade MUST succeed:\n{out_upg}\n{err_upg}"
+    );
+    let ws_after_upg = fs::read_to_string(repo_df.join("sdk/Cargo.toml")).unwrap();
+    assert!(
+        !ws_after_upg.contains("default-features = false"),
+        "upgrade MUST clear default-features = false in Cargo.toml:\n{ws_after_upg}"
+    );
+    let (ok_v_upg, out_v_upg, err_v_upg) = run_hachi(
+        &repo_df,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &df_true_cat_v2.display().to_string(),
+            "--cache-dir",
+            &dist_v2_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_v_upg,
+        "verify after default_features false -> true upgrade MUST pass:\n{out_v_upg}\n{err_v_upg}"
+    );
+
+    // Tampering back to `default-features = false` MUST fail verify!
+    let tampered_ws = ws_after_upg.replace(
+        &format!("rev = \"{clock_rev_v2}\""),
+        &format!("rev = \"{clock_rev_v2}\", default-features = false"),
+    );
+    assert!(
+        tampered_ws.contains("default-features = false"),
+        "expected tampered Cargo.toml to contain default-features = false:\n{tampered_ws}"
+    );
+    write_file(&repo_df.join("sdk/Cargo.toml"), &tampered_ws);
+    let (ok_v_tamper, out_v_tamper, _) = run_hachi(
+        &repo_df,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &df_true_cat_v2.display().to_string(),
+            "--cache-dir",
+            &dist_v2_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_v_tamper,
+        "verify MUST fail when Cargo.toml has default-features = false while manifest expects true:\n{out_v_tamper}"
+    );
+
+    // 5c: Edition/MSRV floor: custom `msrv = "1.84"` with no `[workspace.package].edition`
+    //     (generates `edition = "2024"`) MUST be refused; `[workspace.package] edition = "2021"`
+    //     and `msrv = "1.85"` + `2024` MUST pass!
+    let cat_msrv_184 = tmp.path().join("cat-msrv-184");
+    copy_dir_recursive(&base_cat_v1, &cat_msrv_184);
+    write_file(
+        &cat_msrv_184.join("blocks/rust-clock.toml"),
+        &base_manifest_v1.replace("msrv = \"1.89\"", "msrv = \"1.84\""),
+    );
+    let _ = fs::remove_file(cat_msrv_184.join("index.toml"));
+
+    let cat_msrv_185 = tmp.path().join("cat-msrv-185");
+    copy_dir_recursive(&base_cat_v1, &cat_msrv_185);
+    write_file(
+        &cat_msrv_185.join("blocks/rust-clock.toml"),
+        &base_manifest_v1.replace("msrv = \"1.89\"", "msrv = \"1.85\""),
+    );
+    let _ = fs::remove_file(cat_msrv_185.join("index.toml"));
+
+    let repo_m184_bad = tmp.path().join("repo-msrv-184-ed2024");
+    init_consumer_repo(&repo_m184_bad, &["rust-sdk"]);
+    write_file(
+        &repo_m184_bad.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n",
+    );
+    let (ok_m184_bad, out_m184_bad, err_m184_bad) = run_hachi(
+        &repo_m184_bad,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &cat_msrv_184.display().to_string(),
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_m184_bad,
+        "msrv=1.84 with generated edition=2024 MUST be refused before writes:\n{out_m184_bad}\n{err_m184_bad}"
+    );
+    assert!(!repo_m184_bad.join("sdk/crates/shared/clock").exists());
+
+    // Control 1: explicit `[workspace.package] edition = "2021"` + `msrv = "1.84"` PASSES!
+    let repo_m184_2021 = tmp.path().join("repo-msrv-184-ed2021");
+    init_consumer_repo(&repo_m184_2021, &["rust-sdk"]);
+    write_file(
+        &repo_m184_2021.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = []\n[workspace.package]\nedition = \"2021\"\n",
+    );
+    let (ok_m184_2021, out_m184_2021, err_m184_2021) = run_hachi(
+        &repo_m184_2021,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &cat_msrv_184.display().to_string(),
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_m184_2021,
+        "msrv=1.84 with edition=2021 MUST pass:\n{out_m184_2021}\n{err_m184_2021}"
+    );
+    assert!(run_cargo_metadata_offline(&repo_m184_2021.join("sdk")).0);
+
+    // Control 2: `msrv = "1.85"` + generated `edition = "2024"` PASSES!
+    let repo_m185_2024 = tmp.path().join("repo-msrv-185-ed2024");
+    init_consumer_repo(&repo_m185_2024, &["rust-sdk"]);
+    write_file(
+        &repo_m185_2024.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n",
+    );
+    let (ok_m185_2024, out_m185_2024, err_m185_2024) = run_hachi(
+        &repo_m185_2024,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &cat_msrv_185.display().to_string(),
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_m185_2024,
+        "msrv=1.85 with edition=2024 MUST pass:\n{out_m185_2024}\n{err_m185_2024}"
+    );
+    assert!(run_cargo_metadata_offline(&repo_m185_2024.join("sdk")).0);
+
+    // 5d: SemVer 2.0.0 pre-release numeric precedence (`rc.10 > rc.2`) + strict `package_version`!
+    let obs_dist = tmp.path().join("hachi-obs-semver-dist");
+    let obs_cat_rc2 = tmp.path().join("obs-cat-rc2");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &obs_cat_rc2);
+    let obs_raw = fs::read_to_string(obs_cat_rc2.join("blocks/rust-observability.toml")).unwrap();
+    write_file(
+        &obs_cat_rc2.join("blocks/rust-observability.toml"),
+        &obs_raw
+            .replace("version = \"0.1.0\"", "version = \"0.1.0-rc.2\"")
+            .replace(
+                "package_version = \"0.1.0\"",
+                "package_version = \"0.1.0-rc.2\"",
+            ),
+    );
+    let _ = fs::remove_file(obs_cat_rc2.join("index.toml"));
+
+    let obs_cat_rc10 = tmp.path().join("obs-cat-rc10");
+    copy_dir_recursive(&obs_cat_rc2, &obs_cat_rc10);
+    write_file(
+        &obs_cat_rc10.join("blocks/rust-observability.toml"),
+        &obs_raw
+            .replace("version = \"0.1.0\"", "version = \"0.1.0-rc.10\"")
+            .replace(
+                "package_version = \"0.1.0\"",
+                "package_version = \"0.1.0-rc.10\"",
+            ),
+    );
+    let _ = fs::remove_file(obs_cat_rc10.join("index.toml"));
+
+    let parent_cat = tmp.path().join("parent-req-obs-cat");
+    copy_dir_recursive(&base_cat_v1, &parent_cat);
+    let _ = fs::remove_file(parent_cat.join("blocks/rust-clock.toml"));
+    let _ = fs::remove_file(parent_cat.join("index.toml"));
+    write_file(
+        &parent_cat.join("blocks/test-clock.toml"),
+        &base_manifest_v1
+            .replace("id = \"rust-clock\"", "id = \"test-clock\"")
+            .replace(
+                "requires_blocks = []",
+                "requires_blocks = [\"rust-observability\"]",
+            ),
+    );
+
+    // Transitive downgrade `rc.10 -> rc.2` MUST be refused!
+    let repo_rc_down = tmp.path().join("repo-rc-downgrade");
+    init_consumer_repo(&repo_rc_down, &["rust-sdk"]);
+    write_file(
+        &repo_rc_down.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    assert!(
+        run_hachi(
+            &repo_rc_down,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &obs_cat_rc10.display().to_string(),
+                "--cache-dir",
+                &obs_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+    let (ok_rc_down, out_rc_down, err_rc_down) = run_hachi(
+        &repo_rc_down,
+        &[
+            "blocks",
+            "install",
+            "test-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &obs_cat_rc2.display().to_string(),
+            "--extra-catalog",
+            &parent_cat.display().to_string(),
+            "--cache-dir",
+            &obs_dist.display().to_string(),
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_rc_down,
+        "transitive downgrade rc.10 -> rc.2 MUST be refused:\n{out_rc_down}\n{err_rc_down}"
+    );
+
+    // Transitive upgrade `rc.2 -> rc.10` MUST succeed!
+    let repo_rc_up = tmp.path().join("repo-rc-upgrade");
+    init_consumer_repo(&repo_rc_up, &["rust-sdk"]);
+    write_file(
+        &repo_rc_up.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    assert!(
+        run_hachi(
+            &repo_rc_up,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                &obs_cat_rc2.display().to_string(),
+                "--cache-dir",
+                &obs_dist.display().to_string(),
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+    let (ok_rc_up, out_rc_up, err_rc_up) = run_hachi(
+        &repo_rc_up,
+        &[
+            "blocks",
+            "install",
+            "test-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &obs_cat_rc10.display().to_string(),
+            "--extra-catalog",
+            &parent_cat.display().to_string(),
+            "--cache-dir",
+            &obs_dist.display().to_string(),
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_rc_up,
+        "transitive upgrade rc.2 -> rc.10 MUST succeed:\n{out_rc_up}\n{err_rc_up}"
+    );
+
+    // Invalid `package_version = "^0.1.0"` MUST be rejected!
+    let cat_bad_pkgver = tmp.path().join("cat-bad-pkgver");
+    copy_dir_recursive(&base_cat_v1, &cat_bad_pkgver);
+    write_file(
+        &cat_bad_pkgver.join("blocks/rust-clock.toml"),
+        &base_manifest_v1.replace(
+            "package_version = \"0.1.0\"",
+            "package_version = \"^0.1.0\"",
+        ),
+    );
+    let _ = fs::remove_file(cat_bad_pkgver.join("index.toml"));
+    let (ok_caret, out_caret, err_caret) = run_hachi(
+        &repo_rc_up,
+        &[
+            "blocks",
+            "show",
+            "rust-clock",
+            "--extra-catalog",
+            &cat_bad_pkgver.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_caret,
+        "range operator package_version='^0.1.0' MUST be rejected:\n{out_caret}\n{err_caret}"
+    );
+
+    // 5e: Punycode/IDNA `xn--` host label validation (cross-checked against `cargo metadata`).
+    let repo_puny = tmp.path().join("repo-punycode");
+    init_consumer_repo(&repo_puny, &["rust-sdk"]);
+    write_file(
+        &repo_puny.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = []\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    for bad_url in [
+        "https://xn--a.example/org/repo.git",
+        "https://xn--abc.example/org/repo.git",
+    ] {
+        let (ok_u, out_u, err_u) = run_hachi(
+            &repo_puny,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--reference-git-url",
+                bad_url,
+                "--extra-catalog",
+                &base_cat_v1.display().to_string(),
+                "--cache-dir",
+                &dist_v1_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_u,
+            "invalid Punycode URL {bad_url} MUST be rejected:\n{out_u}\n{err_u}"
+        );
+    }
+
+    let valid_puny = "https://xn--bcher-kva.example/org/repo.git";
+    let (ok_good_u, out_good_u, err_good_u) = run_hachi(
+        &repo_puny,
+        &[
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "reference",
+            "--reference-git-url",
+            valid_puny,
+            "--extra-catalog",
+            &base_cat_v1.display().to_string(),
+            "--cache-dir",
+            &dist_v1_str,
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        ok_good_u,
+        "valid Punycode URL {valid_puny} MUST be accepted in preview:\n{out_good_u}\n{err_good_u}"
+    );
+    let puny_cargo_dir = tmp.path().join("puny-cargo-check");
+    write_file(
+        &puny_cargo_dir.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo = {{ git = \"{valid_puny}\" }}\n"
+        ),
+    );
+    write_file(&puny_cargo_dir.join("src/lib.rs"), "");
+    assert!(run_cargo_metadata_offline(&puny_cargo_dir).0);
+}
+
+#[test]
+fn bounded_ancestor_selectors_missing_inherited_deps_and_readme_cache_layout() {
+    let tmp = TempDir::new("bounded-anc-missing-deps-readme");
+
+    // 6a: Verify README.md documents the actual working cache layouts (never broken `<block-id>/<rev>/`)
+    //     and verify XDG_CACHE_HOME `<block-id>-<rev>-<first16>/` works end-to-end!
+    let readme = fs::read_to_string(stack_root().join("README.md")).unwrap();
+    assert!(
+        !readme.contains("<block-id>/<rev>/"),
+        "README.md must not document unsupported '<block-id>/<rev>/' cache layout"
+    );
+    assert!(
+        readme.contains("<block-id>-<rev>-<first16>/")
+            && readme.contains("--cache-dir <export-dir>"),
+        "README.md must document '<block-id>-<rev>-<first16>/' and '--cache-dir <export-dir>'"
+    );
+
+    let (clock_dist, clock_rev, clock_files, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_files,
+        &clock_tree,
+    );
+    let clock_cat_str = clock_cat.display().to_string();
+    let short_sha = &clock_tree[..16];
+    let xdg_home = tmp.path().join("xdg-cache");
+    let bundle_dir = xdg_home.join(format!("hachi/catalogs/rust-clock-{clock_rev}-{short_sha}"));
+    copy_dir_recursive(&clock_dist, &bundle_dir);
+
+    let repo_xdg = tmp.path().join("repo-xdg-cache");
+    init_consumer_repo(&repo_xdg, &["rust-sdk"]);
+    write_file(
+        &repo_xdg.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\n",
+    );
+    write_file(
+        &repo_xdg.join("sdk/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&repo_xdg.join("sdk/app/src/lib.rs"), "");
+
+    let xdg_out = Command::new(hachi_bin())
+        .current_dir(&repo_xdg)
+        .env("HACHI_LOCAL_PATH", stack_root())
+        .env("XDG_CACHE_HOME", &xdg_home)
+        .env_remove("HACHI_BLOCKS_CACHE_DIR")
+        .args(["--offline", "--repo-dir"])
+        .arg(&repo_xdg)
+        .args([
+            "blocks",
+            "install",
+            "rust-clock",
+            "--target",
+            "rust-sdk",
+            "--mode",
+            "copy",
+            "--approve",
+            "--extra-catalog",
+            &clock_cat_str,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("xdg install");
+    assert!(
+        xdg_out.status.success(),
+        "XDG_CACHE_HOME <block-id>-<rev>-<first16>/ layout MUST work without --cache-dir:\n{}\n{}",
+        String::from_utf8_lossy(&xdg_out.stdout),
+        String::from_utf8_lossy(&xdg_out.stderr)
+    );
+
+    // Replicate the lock row to 8 rows sharing `workspace_root = "sdk"` for bounded diagnostic checks.
+    let base_lock = fs::read_to_string(repo_xdg.join(".hachi/blocks.lock.toml")).unwrap();
+    let (_, block_section) = base_lock
+        .split_once("[blocks.\"rust-sdk::rust-clock\"]")
+        .unwrap();
+    let mut expanded_lock = base_lock.clone();
+    for i in 1..8 {
+        let target_name = format!("rust-synthetic-{i:02}");
+        let cloned = format!("\n[blocks.\"{target_name}::rust-clock\"]{block_section}")
+            .replace(
+                "[[blocks.\"rust-sdk::rust-clock\".files]]",
+                &format!("[[blocks.\"{target_name}::rust-clock\".files]]"),
+            )
+            .replace(
+                "[blocks.\"rust-sdk::rust-clock\".target_gated_features]",
+                &format!("[blocks.\"{target_name}::rust-clock\".target_gated_features]"),
+            )
+            .replace(
+                "target = \"rust-sdk\"",
+                &format!("target = \"{target_name}\""),
+            );
+        expanded_lock.push_str(&cloned);
+    }
+    write_file(&repo_xdg.join(".hachi/blocks.lock.toml"), &expanded_lock);
+
+    // 6b-1: 72 unsupported 1 KiB parent selectors x 8 lock rows -> strictly bounded to a few KiB!
+    let mut bad_selectors = Vec::new();
+    for i in 0..72 {
+        bad_selectors.push(format!("\"../sel_{i:02}_{}\"", "a".repeat(1000)));
+    }
+    write_file(
+        &repo_xdg.join("Cargo.toml"),
+        &format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [{}]\n",
+            bad_selectors.join(", ")
+        ),
+    );
+    let (ok_anc, out_anc, err_anc) = run_hachi(
+        &repo_xdg,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &clock_cat_str,
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_anc,
+        "verify MUST fail on unsupported parent selectors:\n{err_anc}"
+    );
+    let rep_anc: Value = serde_json::from_str(&out_anc).unwrap();
+    let mut anc_bytes = 0usize;
+    for row in rep_anc["blocks"].as_array().unwrap() {
+        for msg in row["wiring_issues"].as_array().unwrap() {
+            let s = msg.as_str().unwrap();
+            if s.contains("enclosing ancestor workspace") {
+                anc_bytes += s.len();
+            }
+        }
+    }
+    assert!(
+        anc_bytes > 0 && anc_bytes < 8 * 1024,
+        "72x1KiB ancestor selectors across 8 rows MUST stay within a few KiB (got {anc_bytes} bytes)"
+    );
+
+    // 6b-2: 128 missing inherited workspace dependencies across 8 rows -> strictly bounded!
+    let _ = fs::remove_file(repo_xdg.join("Cargo.toml"));
+    let mut missing_deps_toml = String::from(
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\n",
+    );
+    for i in 0..128 {
+        missing_deps_toml.push_str(&format!("missing_dep_{i:03} = {{ workspace = true }}\n"));
+    }
+    write_file(&repo_xdg.join("sdk/app/Cargo.toml"), &missing_deps_toml);
+
+    let (ok_miss, out_miss, err_miss) = run_hachi(
+        &repo_xdg,
+        &[
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &clock_cat_str,
+            "--cache-dir",
+            &clock_dist.display().to_string(),
+            "--format",
+            "json",
+        ],
+    );
+    assert!(
+        !ok_miss,
+        "verify MUST fail on 128 missing inherited deps:\n{err_miss}"
+    );
+    let rep_miss: Value = serde_json::from_str(&out_miss).unwrap();
+    let mut miss_bytes = 0usize;
+    for row in rep_miss["blocks"].as_array().unwrap() {
+        for msg in row["wiring_issues"].as_array().unwrap() {
+            let s = msg.as_str().unwrap();
+            if s.contains("[workspace.dependencies]") || s.contains("missing inherited") {
+                miss_bytes += s.len();
+            }
+        }
+    }
+    assert!(
+        miss_bytes > 0 && miss_bytes < 8 * 1024,
+        "128 missing inherited deps across 8 rows MUST stay within a few KiB (got {miss_bytes} bytes)"
+    );
+}

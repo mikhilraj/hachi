@@ -110,8 +110,15 @@ pub struct CratePackageObserved {
     /// Inheritable `[package]` fields (or `"lints"`) with invalid `workspace = false` /
     /// non-boolean / extra-key inheritance tables.
     pub invalid_workspace_fields: Vec<String>,
-    /// True when `[lints] workspace = true` is declared.
+    /// True when `[lints] workspace = true` is declared cleanly with no extra keys/tables.
     pub lints_workspace: bool,
+    /// Deprecated underscored dependency table names (`dev_dependencies`, `build_dependencies`,
+    /// `target.<cfg>.dev_dependencies`, `target.<cfg>.build_dependencies`) rejected under Edition 2024.
+    pub deprecated_2024_dep_tables: Vec<String>,
+    /// True when the crate declares neither an explicit nor an auto-discovered Cargo target.
+    pub missing_cargo_target: bool,
+    /// Explicit `[lib]` or `[[bin]]` targets declared without `path` whose inferred source file is missing.
+    pub missing_explicit_targets: Vec<String>,
 }
 
 impl CratePackageObserved {
@@ -166,6 +173,16 @@ pub struct LocalCrateObserved {
     /// Resolved repo-relative target directories for non-dev `workspace = true` path
     /// dependencies inherited from this external crate's own enclosing workspace.
     pub inherited_path_targets: BTreeMap<String, String>,
+    /// Enclosing workspace root when this external crate belongs to its own workspace.
+    pub enclosing_workspace_root: Option<String>,
+    /// `[workspace.package]` fields from this external crate's own enclosing workspace.
+    pub enclosing_workspace_package: Option<WorkspacePackageFields>,
+    /// True when this external crate's own enclosing workspace defines `[workspace.lints]`.
+    pub enclosing_has_workspace_lints: bool,
+    /// Relevant `[workspace.dependencies]` entries from this external crate's own enclosing workspace.
+    pub enclosing_workspace_deps: BTreeMap<String, WorkspaceDepObserved>,
+    /// Non-empty when resolving this external crate's own enclosing workspace failed.
+    pub enclosing_workspace_error: Option<String>,
 }
 
 /// Observed manifest metadata for canonical `contracts/crates/shared/kernel/domain/Cargo.toml`.
@@ -342,8 +359,12 @@ pub struct AncestorWorkspaceObserved {
     /// Unparsed/unsupported `[workspace].members` entries (e.g. containing `..` or invalid globs)
     /// preserved fail-closed rather than silently discarded.
     pub unparsed_member_patterns: Vec<String>,
+    /// Count of additional unparsed `[workspace].members` patterns omitted after cap.
+    pub unparsed_member_patterns_omitted: usize,
     /// Unparsed/unsupported `[workspace].default-members` entries preserved fail-closed.
     pub unparsed_default_member_patterns: Vec<String>,
+    /// Count of additional unparsed `[workspace].default-members` patterns omitted after cap.
+    pub unparsed_default_member_patterns_omitted: usize,
     /// Symlinks along non-excluded ancestor `members`/`default-members` prefixes that resolve
     /// into, alias, or contain the inspected child `workspace_root`.
     pub symlink_alias_conflicts: Vec<String>,
@@ -363,6 +384,9 @@ pub struct WorkspaceWiringSnapshot {
     pub workspace_member_glob_raw_hits: BTreeMap<String, usize>,
     /// Validated literal (non-glob) `[workspace].default-members` entries (including `"."`).
     pub workspace_default_member_literals: Vec<String>,
+    /// Existing non-symlink filesystem entries matching literal `[workspace].default-members`
+    /// entries, mapped to `is_dir` (used to distinguish existing excluded paths from missing paths).
+    pub workspace_default_member_existing_literals: BTreeMap<String, bool>,
     /// Validated raw `[workspace].default-members` glob patterns (e.g. `"crates/*"`).
     pub workspace_default_member_globs: Vec<String>,
     /// Raw filesystem hit count per `[workspace].default-members` glob (matches Cargo semantics).
@@ -423,6 +447,8 @@ pub struct CrateDepObserved {
     pub registry_index: Option<String>,
     pub package_alias: Option<String>,
     pub default_features: Option<bool>,
+    /// True when the dependency used deprecated underscored `default_features` (rejected in Edition 2024).
+    pub uses_underscore_default_features: bool,
     pub features: Vec<String>,
     pub target_cfg: Option<String>,
     /// Unrecognized or extra keys present on the crate dependency table.
@@ -443,6 +469,8 @@ pub struct WorkspaceDepObserved {
     pub registry_index: Option<String>,
     pub package_alias: Option<String>,
     pub default_features: Option<bool>,
+    /// True when `[workspace.dependencies]` used deprecated underscored `default_features` (rejected when inherited in Edition 2024).
+    pub uses_underscore_default_features: bool,
     pub features: Vec<String>,
     /// True whenever the raw `features` key is present (even if `features = []`).
     pub has_features_key: bool,

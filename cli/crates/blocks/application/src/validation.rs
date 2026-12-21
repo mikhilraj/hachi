@@ -5,8 +5,8 @@
 use crate::glob::{CargoGlob, is_excluded_path_with_literals};
 use crate::kernel::{CANONICAL_KERNEL_DIR, CANONICAL_KERNEL_PKG, normalize_joined_rel_path};
 use crate::ports::{
-    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, PhysicalPathKey, WorkspaceDepObserved,
-    WorkspaceStore, WorkspaceWiringSnapshot,
+    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, PhysicalPathKey,
+    WorkspaceDepObserved, WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
     BlockManifest, CopyMapping, InstallMode, LocalOwner, ReferenceSpec, join_workspace_rel_path,
@@ -115,19 +115,58 @@ pub(crate) enum ExpectedReferencePin<'a> {
     Version { version: &'a str },
 }
 
-/// Resolves the normalized Cargo package name (`_` -> `-`) for a crate dependency edge,
-/// consulting `[workspace.dependencies]` package aliases ONLY when `edge.workspace == true`.
+/// Returns the minimum Rust version (MSRV) required by Cargo for a given Rust edition.
+pub(crate) fn edition_min_rust_version(edition: &str) -> Option<&'static str> {
+    match edition {
+        "2024" => Some("1.85.0"),
+        "2021" => Some("1.56.0"),
+        "2018" => Some("1.31.0"),
+        _ => None,
+    }
+}
+
+/// Resolves the effective Cargo package edition for a crate (honoring `edition.workspace = true`).
+pub(crate) fn effective_crate_edition<'a>(
+    pkg: &'a CratePackageObserved,
+    ws_package: &'a WorkspacePackageFields,
+) -> Option<&'a str> {
+    if pkg.edition_workspace {
+        ws_package.edition.as_deref()
+    } else {
+        pkg.edition.as_deref()
+    }
+}
+
+/// Resolves the effective Cargo `rust-version` for a crate (honoring `rust-version.workspace = true`).
+pub(crate) fn effective_crate_rust_version<'a>(
+    pkg: &'a CratePackageObserved,
+    ws_package: &'a WorkspacePackageFields,
+) -> Option<&'a str> {
+    if pkg.rust_version_workspace {
+        ws_package.rust_version.as_deref()
+    } else {
+        pkg.rust_version.as_deref()
+    }
+}
+
+/// Resolves the normalized Cargo package name (`_` -> `-`) for a crate dependency edge.
+///
+/// Matches Cargo semantics: when `edge.workspace == true`, Cargo ignores any stale member-level
+/// `package = "..."` override and resolves the package name strictly from
+/// `[workspace.dependencies.<key>]`.
 pub(crate) fn resolve_edge_crate_name(
     edge: &CrateDepObserved,
     wiring: &WorkspaceWiringSnapshot,
 ) -> String {
-    if let Some(alias) = edge.package_alias.as_deref() {
-        return alias.replace('_', "-");
+    if edge.workspace {
+        if let Some(ws_dep) = wiring.workspace_dep_keys.get(&edge.key)
+            && let Some(alias) = ws_dep.package_alias.as_deref()
+        {
+            return alias.replace('_', "-");
+        }
+        return edge.key.replace('_', "-");
     }
-    if edge.workspace
-        && let Some(ws_dep) = wiring.workspace_dep_keys.get(&edge.key)
-        && let Some(alias) = ws_dep.package_alias.as_deref()
-    {
+    if let Some(alias) = edge.package_alias.as_deref() {
         return alias.replace('_', "-");
     }
     edge.key.replace('_', "-")
@@ -515,9 +554,266 @@ fn validate_whatwg_non_bracketed_host(host: &str) -> std::result::Result<(), Str
             {
                 return Err(format!("git URL contains invalid host '{host}'"));
             }
+            if label.len() >= 4 && label[..4].eq_ignore_ascii_case("xn--") {
+                validate_idna_punycode_label(host, label)?;
+            }
         }
         Ok(())
     }
+}
+
+const PUNY_BASE: u32 = 36;
+const PUNY_TMIN: u32 = 1;
+const PUNY_TMAX: u32 = 26;
+const PUNY_SKEW: u32 = 38;
+const PUNY_DAMP: u32 = 700;
+const PUNY_INITIAL_BIAS: u32 = 72;
+const PUNY_INITIAL_N: u32 = 0x80;
+
+fn punycode_adapt(delta: u32, num_points: u32, first_time: bool) -> u32 {
+    let mut d = if first_time {
+        delta / PUNY_DAMP
+    } else {
+        delta >> 1
+    };
+    d += d / num_points;
+    let mut k = 0u32;
+    while d > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2 {
+        d /= PUNY_BASE - PUNY_TMIN;
+        k += PUNY_BASE;
+    }
+    k + (((PUNY_BASE - PUNY_TMIN + 1) * d) / (d + PUNY_SKEW))
+}
+
+fn punycode_digit_value(b: u8) -> Option<u32> {
+    match b {
+        b'a'..=b'z' => Some((b - b'a') as u32),
+        b'0'..=b'9' => Some((b - b'0') as u32 + 26),
+        _ => None,
+    }
+}
+
+fn punycode_encode_digit(d: u32) -> Option<char> {
+    match d {
+        0..=25 => Some((b'a' + d as u8) as char),
+        26..=35 => Some((b'0' + (d - 26) as u8) as char),
+        _ => None,
+    }
+}
+
+fn punycode_decode(encoded: &str) -> Option<Vec<char>> {
+    if encoded.is_empty() || encoded.len() > 255 {
+        return None;
+    }
+    let (basic, delta_part) = match encoded.rfind('-') {
+        Some(delim) => {
+            let b = &encoded[..delim];
+            let d = &encoded[delim + 1..];
+            if b.is_empty() || d.is_empty() {
+                return None;
+            }
+            (b, d)
+        }
+        None => ("", encoded),
+    };
+    let mut output: Vec<char> = basic.chars().collect();
+    if output.iter().any(|c| !c.is_ascii()) {
+        return None;
+    }
+
+    let mut n = PUNY_INITIAL_N;
+    let mut i = 0u32;
+    let mut bias = PUNY_INITIAL_BIAS;
+    let bytes = delta_part.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let oldi = i;
+        let mut w = 1u32;
+        let mut k = PUNY_BASE;
+        loop {
+            if pos >= bytes.len() {
+                return None;
+            }
+            let digit = punycode_digit_value(bytes[pos])?;
+            pos += 1;
+            let inc = digit.checked_mul(w)?;
+            i = i.checked_add(inc)?;
+            let t = if k <= bias {
+                PUNY_TMIN
+            } else if k >= bias + PUNY_TMAX {
+                PUNY_TMAX
+            } else {
+                k - bias
+            };
+            if digit < t {
+                break;
+            }
+            w = w.checked_mul(PUNY_BASE - t)?;
+            k = k.checked_add(PUNY_BASE)?;
+        }
+        let out_len_plus_1 = (output.len() as u32).checked_add(1)?;
+        bias = punycode_adapt(i - oldi, out_len_plus_1, oldi == 0);
+        n = n.checked_add(i / out_len_plus_1)?;
+        i %= out_len_plus_1;
+        let ch = char::from_u32(n)?;
+        if ch.is_ascii() || output.len() >= 255 {
+            return None;
+        }
+        output.insert(i as usize, ch);
+        i = i.checked_add(1)?;
+    }
+
+    if !output.iter().any(|c| !c.is_ascii()) {
+        return None;
+    }
+    Some(output)
+}
+
+fn punycode_encode(input: &[char]) -> Option<String> {
+    let mut out = String::new();
+    let mut basic_count = 0u32;
+    for &ch in input {
+        if ch.is_ascii() {
+            out.push(ch);
+            basic_count += 1;
+        }
+    }
+    let mut handled = basic_count;
+    if basic_count > 0 {
+        out.push('-');
+    }
+    let mut n = PUNY_INITIAL_N;
+    let mut delta = 0u32;
+    let mut bias = PUNY_INITIAL_BIAS;
+    let total = input.len() as u32;
+
+    while handled < total {
+        let min_cp = input
+            .iter()
+            .map(|&c| c as u32)
+            .filter(|&cp| cp >= n)
+            .min()?;
+        delta = delta.checked_add((min_cp - n).checked_mul(handled + 1)?)?;
+        n = min_cp;
+        for &ch in input {
+            let cp = ch as u32;
+            if cp < n {
+                delta = delta.checked_add(1)?;
+            } else if cp == n {
+                let mut q = delta;
+                let mut k = PUNY_BASE;
+                loop {
+                    let t = if k <= bias {
+                        PUNY_TMIN
+                    } else if k >= bias + PUNY_TMAX {
+                        PUNY_TMAX
+                    } else {
+                        k - bias
+                    };
+                    if q < t {
+                        break;
+                    }
+                    let digit = t + ((q - t) % (PUNY_BASE - t));
+                    out.push(punycode_encode_digit(digit)?);
+                    q = (q - t) / (PUNY_BASE - t);
+                    k = k.checked_add(PUNY_BASE)?;
+                }
+                out.push(punycode_encode_digit(q)?);
+                bias = punycode_adapt(delta, handled + 1, handled == basic_count);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta = delta.checked_add(1)?;
+        n = n.checked_add(1)?;
+    }
+    Some(out)
+}
+
+fn is_valid_uts46_decoded_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        return matches!(ch, 'a'..='z' | '0'..='9' | '-' | '_');
+    }
+    let cp = ch as u32;
+    if ch.is_control() || ch.is_whitespace() {
+        return false;
+    }
+    // Reject Latin-1 C1 controls, punctuation, symbols, uppercase letters, and fractions:
+    // the only valid UTS #46 NonTransitional code points in U+0080..=U+00FF are U+00DF..=U+00F6
+    // and U+00F8..=U+00FF.
+    if (0x0080..=0x00DF).contains(&cp) && cp != 0x00DF {
+        return false;
+    }
+    if cp == 0x00F7 {
+        return false;
+    }
+    // Reject Unicode noncharacters, private-use planes, and default-ignorable formatting chars.
+    if (cp & 0xFFFE) == 0xFFFE
+        || (0xFDD0..=0xFDEF).contains(&cp)
+        || (0xE000..=0xF8FF).contains(&cp)
+        || (0xF0000..=0xFFFFD).contains(&cp)
+        || (0x100000..=0x10FFFD).contains(&cp)
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2060..=0x206F).contains(&cp)
+        || cp == 0xFEFF
+    {
+        return false;
+    }
+    // Reject any uppercase / titlecase / case-mapped character (UTS #46 A-labels decode strictly
+    // to already case-folded U-labels).
+    let mut lower = ch.to_lowercase();
+    if lower.next() != Some(ch) || lower.next().is_some() {
+        return false;
+    }
+    true
+}
+
+/// Validates an RFC 3492 / UTS #46 Punycode `xn--` host label (matching Cargo's `url`/`idna`
+/// international domain name validation).
+fn validate_idna_punycode_label(host: &str, label: &str) -> std::result::Result<(), String> {
+    let lower = label.to_ascii_lowercase();
+    let encoded = &lower[4..];
+    let Some(decoded) = punycode_decode(encoded) else {
+        return Err(format!(
+            "git URL contains invalid international domain name label '{label}' in host '{host}'"
+        ));
+    };
+    if decoded.is_empty()
+        || decoded.first() == Some(&'-')
+        || decoded.last() == Some(&'-')
+        || (decoded.len() >= 4 && decoded[2] == '-' && decoded[3] == '-')
+    {
+        return Err(format!(
+            "git URL contains invalid international domain name label '{label}' in host '{host}'"
+        ));
+    }
+    // Reject leading combining diacritical marks and non-NFC Latin diacritics following ASCII letters.
+    if matches!(decoded[0] as u32, 0x0300..=0x036F) {
+        return Err(format!(
+            "git URL contains invalid international domain name label '{label}' in host '{host}'"
+        ));
+    }
+    for (idx, &ch) in decoded.iter().enumerate() {
+        if !is_valid_uts46_decoded_char(ch) {
+            return Err(format!(
+                "git URL contains invalid international domain name label '{label}' in host '{host}'"
+            ));
+        }
+        if idx > 0 && matches!(ch as u32, 0x0300..=0x036F) && decoded[idx - 1].is_ascii_alphabetic()
+        {
+            return Err(format!(
+                "git URL contains non-NFC international domain name label '{label}' in host '{host}'"
+            ));
+        }
+    }
+    if punycode_encode(&decoded).as_deref() != Some(encoded) {
+        return Err(format!(
+            "git URL contains non-canonical Punycode label '{label}' in host '{host}'"
+        ));
+    }
+    Ok(())
 }
 
 fn whatwg_label_is_number(label: &str) -> bool {
@@ -607,13 +903,15 @@ fn validate_url_port(port_str: &str) -> std::result::Result<(), String> {
 ///
 /// When `prev_locked` is `Some(...)` (previewing an upgrade/reinstall of an already-locked
 /// reference block), an existing clean entry matching `prev_locked` is also permitted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_reference_workspace_dep(
     ws_root: &str,
     ref_pkg: &str,
     block_id: &str,
     expected: ExpectedReferencePin<'_>,
     prev_locked: Option<ExpectedReferencePin<'_>>,
-    expect_default_false: bool,
+    expected_default_features: bool,
+    prev_locked_default_features: Option<bool>,
     obs: &WorkspaceDepObserved,
 ) -> Vec<String> {
     let mut issues = Vec::new();
@@ -670,11 +968,20 @@ pub(crate) fn validate_reference_workspace_dep(
             obs.features
         ));
     }
-    if expect_default_false && obs.default_features != Some(false) {
-        issues.push(format!(
-            "{prefix} must explicitly set default-features = false for '{block_id}' (found {:?})",
-            obs.default_features
-        ));
+    let observed_default_features = obs.default_features.unwrap_or(true);
+    if observed_default_features != expected_default_features
+        && prev_locked_default_features != Some(observed_default_features)
+    {
+        if !expected_default_features {
+            issues.push(format!(
+                "{prefix} must explicitly set default-features = false for '{block_id}' (found {:?})",
+                obs.default_features
+            ));
+        } else {
+            issues.push(format!(
+                "{prefix} sets default-features = false, but '{block_id}' requires default-features = true"
+            ));
+        }
     }
     if let Some(git_url) = obs.git.as_deref()
         && let Err(reason) = validate_cargo_git_url(git_url)
@@ -1363,55 +1670,254 @@ pub(crate) fn validate_all_workspace_package_collisions(
     issues
 }
 
-/// Validates that EVERY effective workspace member declaring `[package].<field>.workspace = true`
-/// (across all 16 Cargo inheritable `[package]` fields) has `<field>` defined in
-/// `[workspace.package]`, EVERY member declaring `[lints] workspace = true` has `[workspace.lints]`
-/// defined, and NO member declares invalid `workspace = false` / non-boolean inheritance.
+const MAX_BOUNDED_DIAG_ISSUES: usize = 16;
+const MAX_BOUNDED_DIAG_BYTES: usize = 4 * 1024;
+const BOUNDED_DIAG_NOTICE_RESERVE: usize = 112;
+const BOUNDED_DIAG_BODY_BUDGET: usize = MAX_BOUNDED_DIAG_BYTES - BOUNDED_DIAG_NOTICE_RESERVE;
+const MAX_BOUNDED_DIAG_TOKEN_BYTES: usize = 128;
+
+#[allow(clippy::too_many_arguments)]
+fn validate_single_crate_cargo_rules(
+    manifest_path: &str,
+    ws_cargo: &str,
+    pkg: &CratePackageObserved,
+    edges: &[CrateDepObserved],
+    ws_package: &WorkspacePackageFields,
+    has_workspace_lints: bool,
+    ws_deps: &BTreeMap<String, WorkspaceDepObserved>,
+    check_enclosing_ws_inheritance: bool,
+    push_issue: &mut impl FnMut(String, String),
+) {
+    let manifest_tok = truncate_overlap_token(manifest_path, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+    let ws_cargo_tok = truncate_overlap_token(ws_cargo, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+
+    for bad in &pkg.invalid_workspace_fields {
+        if bad == "lints" {
+            push_issue(
+                manifest_path.to_string(),
+                format!(
+                    "{manifest_tok} [lints].workspace must be `true` with no additional lint tables or keys (Cargo rejects `workspace = false`, non-boolean, or lint overrides alongside `workspace = true`)"
+                ),
+            );
+        } else {
+            push_issue(
+                manifest_path.to_string(),
+                format!(
+                    "{manifest_tok} [package].{bad}.workspace must be `true` (Cargo rejects `workspace = false`, non-boolean, or extra keys)"
+                ),
+            );
+        }
+    }
+
+    if check_enclosing_ws_inheritance {
+        for field in pkg.all_inherited_package_fields() {
+            if !ws_package.has_field(field) {
+                push_issue(
+                    manifest_path.to_string(),
+                    format!(
+                        "{manifest_tok} inherits [package].{field}.workspace = true, but {ws_cargo_tok} [workspace.package] lacks '{field}'"
+                    ),
+                );
+            }
+        }
+        if pkg.lints_workspace && !has_workspace_lints {
+            push_issue(
+                manifest_path.to_string(),
+                format!(
+                    "{manifest_tok} inherits [lints] workspace = true, but {ws_cargo_tok} lacks [workspace.lints]"
+                ),
+            );
+        }
+    }
+
+    for missing_target in &pkg.missing_explicit_targets {
+        push_issue(
+            manifest_path.to_string(),
+            format!("{manifest_tok}: {missing_target}"),
+        );
+    }
+    if pkg.missing_cargo_target && pkg.missing_explicit_targets.is_empty() {
+        push_issue(
+            manifest_path.to_string(),
+            format!(
+                "{manifest_tok}: no Cargo targets specified in manifest (add src/lib.rs, src/main.rs, or an explicit target section)"
+            ),
+        );
+    }
+
+    let eff_edition = effective_crate_edition(pkg, ws_package);
+    let eff_rust_version = effective_crate_rust_version(pkg, ws_package);
+
+    if eff_edition == Some("2024") {
+        for dep_tbl in &pkg.deprecated_2024_dep_tables {
+            let tbl_tok = truncate_overlap_token(dep_tbl, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+            push_issue(
+                manifest_path.to_string(),
+                format!(
+                    "{manifest_tok}: deprecated underscored table '[{tbl_tok}]' is rejected by Cargo in Edition 2024 (use hyphenated dependency table names)"
+                ),
+            );
+        }
+        for edge in edges {
+            let edge_lbl = format_dep_edge(edge);
+            let edge_tok = truncate_overlap_token(&edge_lbl, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+            if edge.uses_underscore_default_features {
+                push_issue(
+                    manifest_path.to_string(),
+                    format!(
+                        "{manifest_tok} dependency '{edge_tok}' uses deprecated `default_features` which is rejected by Cargo in Edition 2024 (use `default-features`)"
+                    ),
+                );
+            }
+            if edge.workspace
+                && let Some(ws_dep) = ws_deps.get(&edge.key)
+            {
+                if ws_dep.uses_underscore_default_features {
+                    push_issue(
+                        manifest_path.to_string(),
+                        format!(
+                            "{manifest_tok} dependency '{edge_tok}' inherits deprecated `default_features` from {ws_cargo_tok} [workspace.dependencies] which is rejected by Cargo in Edition 2024"
+                        ),
+                    );
+                }
+                if edge.default_features == Some(false) && ws_dep.default_features != Some(false) {
+                    push_issue(
+                        manifest_path.to_string(),
+                        format!(
+                            "{manifest_tok} dependency '{edge_tok}' sets `default-features = false` in Edition 2024 while {ws_cargo_tok} [workspace.dependencies].{} has default features enabled (Cargo rejects disabling inherited default features in Edition 2024)",
+                            truncate_overlap_token(&edge.key, MAX_BOUNDED_DIAG_TOKEN_BYTES)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if let (Some(ed), Some(rv)) = (eff_edition, eff_rust_version)
+        && let Some(min_rv) = edition_min_rust_version(ed)
+    {
+        match msrv_compatible(min_rv, rv) {
+            Ok(true) => {}
+            Ok(false) => {
+                push_issue(
+                    manifest_path.to_string(),
+                    format!(
+                        "{manifest_tok}: rust-version '{rv}' is incompatible with minimum Rust version '{min_rv}' required by edition '{ed}'"
+                    ),
+                );
+            }
+            Err(err) => {
+                push_issue(
+                    manifest_path.to_string(),
+                    format!(
+                        "{manifest_tok}: invalid rust-version '{rv}' for edition '{ed}': {err}"
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Validates EVERY effective workspace member AND EVERY referenced external local path crate
+/// (against its own enclosing workspace when present) for:
+/// - `[package].<field>.workspace = true` inheritance across all 16 Cargo inheritable fields
+/// - `[lints] workspace = true` (requiring `[workspace.lints]` and rejecting extra lint keys/tables)
+/// - Edition 2024 deprecated underscored dependency tables (`dev_dependencies`, `build_dependencies`)
+///   and `default_features` / disabling inherited workspace `default-features`
+/// - Missing Cargo targets (no explicit or auto-discovered `lib`/`bin`/`example`/`test`/`bench`)
+/// - Cargo Edition / `rust-version` MSRV floors (`2024 => 1.85.0`, `2021 => 1.56.0`, `2018 => 1.31.0`)
+///
+/// Diagnostics are deduplicated and strictly count- and byte-bounded (`<= 4 KiB`).
 /// Shared identically by `install` preview (on `proposed_wiring`) and `verify`.
 pub(crate) fn validate_all_workspace_inheritance(
     ws_root: &str,
     wiring: &WorkspaceWiringSnapshot,
 ) -> Vec<(String, String)> {
-    let mut issues = Vec::new();
     let ws_cargo = ws_cargo_manifest_path(ws_root);
+    let ws_cargo_tok = truncate_overlap_token(&ws_cargo, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+    let mut issues: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut emitted_bytes = 0usize;
+    let mut omitted = 0usize;
+
+    let mut push_bounded = |path: String, msg: String| {
+        if !seen.insert((path.clone(), msg.clone())) {
+            return;
+        }
+        if issues.len() >= MAX_BOUNDED_DIAG_ISSUES
+            || emitted_bytes.saturating_add(msg.len()) > BOUNDED_DIAG_BODY_BUDGET
+        {
+            omitted = omitted.saturating_add(1);
+            return;
+        }
+        emitted_bytes = emitted_bytes.saturating_add(msg.len());
+        issues.push((path, msg));
+    };
+
     for (member, pkg) in &wiring.crate_packages {
         let member_manifest = member_cargo_manifest_path(ws_root, member);
-        for bad in &pkg.invalid_workspace_fields {
-            if bad == "lints" {
-                issues.push((
-                    member_manifest.clone(),
-                    format!(
-                        "{member_manifest} [lints].workspace must be `true` (Cargo rejects `workspace = false` or non-boolean)"
-                    ),
-                ));
-            } else {
-                issues.push((
-                    member_manifest.clone(),
-                    format!(
-                        "{member_manifest} [package].{bad}.workspace must be `true` (Cargo rejects `workspace = false`, non-boolean, or extra keys)"
-                    ),
-                ));
-            }
-        }
-        for field in pkg.all_inherited_package_fields() {
-            if !wiring.workspace_package.has_field(field) {
-                issues.push((
-                    member_manifest.clone(),
-                    format!(
-                        "{member_manifest} inherits [package].{field}.workspace = true, but {ws_cargo} [workspace.package] lacks '{field}'"
-                    ),
-                ));
-            }
-        }
-        if pkg.lints_workspace && !wiring.has_workspace_lints {
-            issues.push((
-                member_manifest.clone(),
-                format!(
-                    "{member_manifest} inherits [lints] workspace = true, but {ws_cargo} lacks [workspace.lints]"
-                ),
-            ));
-        }
+        let edges = wiring
+            .crate_dep_edges
+            .get(member)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        validate_single_crate_cargo_rules(
+            &member_manifest,
+            &ws_cargo,
+            pkg,
+            edges,
+            &wiring.workspace_package,
+            wiring.has_workspace_lints,
+            &wiring.workspace_dep_keys,
+            true,
+            &mut push_bounded,
+        );
     }
+
+    let empty_ws_pkg = WorkspacePackageFields::default();
+    for (norm_dir, local) in &wiring.path_dep_crates {
+        let ext_manifest = if norm_dir.is_empty() || norm_dir == "." {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{norm_dir}/Cargo.toml")
+        };
+        let ext_ws_cargo = local
+            .enclosing_workspace_root
+            .as_deref()
+            .map(ws_cargo_manifest_path)
+            .unwrap_or_else(|| ws_cargo.clone());
+        let ws_pkg = local
+            .enclosing_workspace_package
+            .as_ref()
+            .unwrap_or(&empty_ws_pkg);
+        // When `enclosing_workspace_error.is_some()`, workspace discovery failure is already
+        // reported in `malformed_manifests`; still validate standalone crate rules (lints
+        // overrides, targets, explicit Edition 2024 tables, and explicit edition/MSRV floors).
+        let check_ws_inh = local.enclosing_workspace_error.is_none();
+        validate_single_crate_cargo_rules(
+            &ext_manifest,
+            &ext_ws_cargo,
+            &local.package,
+            &local.edges,
+            ws_pkg,
+            local.enclosing_has_workspace_lints,
+            &local.enclosing_workspace_deps,
+            check_ws_inh,
+            &mut push_bounded,
+        );
+    }
+
+    if omitted > 0 {
+        let notice = format!(
+            "{ws_cargo_tok}: additional workspace inheritance/manifest rule diagnostics omitted: {omitted}"
+        );
+        let remaining = MAX_BOUNDED_DIAG_BYTES.saturating_sub(emitted_bytes);
+        issues.push((
+            ws_cargo,
+            truncate_overlap_token(&notice, remaining).into_owned(),
+        ));
+    }
+
     issues
 }
 
@@ -1668,6 +2174,35 @@ pub(crate) fn validate_workspace_default_members(
     let (planned_dirs, planned_files) =
         extract_planned_dirs_and_files(ws_root, planned_repo_paths, planned_new_members);
 
+    let parsed_member_globs: Vec<CargoGlob> = wiring
+        .workspace_member_globs
+        .iter()
+        .filter_map(|raw| CargoGlob::parse(raw).ok())
+        .collect();
+    let mut effective_literal_members = wiring.workspace_literal_members.clone();
+    effective_literal_members.extend(planned_new_members.iter().cloned());
+
+    // Cargo tolerates an excluded path matched by `default-members` ONLY when that path exists
+    // on disk (or is planned to be created) AND is covered by BOTH `[workspace].exclude` (not
+    // overridden by a literal member) AND a `[workspace].members` glob.
+    let is_tolerated_excluded = |rel: &str, is_dir: bool| -> bool {
+        if !is_excluded_path_with_literals(
+            rel,
+            &wiring.workspace_excludes,
+            &effective_literal_members,
+        ) {
+            return false;
+        }
+        let segs: Vec<&str> = rel
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        !segs.is_empty()
+            && parsed_member_globs
+                .iter()
+                .any(|g| g.matches_entry(&segs, is_dir))
+    };
+
     let mut issues: Vec<(String, String)> = Vec::new();
     let mut reported_non_member_dirs: BTreeSet<String> = BTreeSet::new();
     let mut reported_unmatched_globs: BTreeSet<String> = BTreeSet::new();
@@ -1686,17 +2221,37 @@ pub(crate) fn validate_workspace_default_members(
     };
 
     for lit in &wiring.workspace_default_member_literals {
-        if !effective_members.contains(lit.as_str()) && reported_non_member_dirs.insert(lit.clone())
-        {
-            let lit_tok = truncate_overlap_token(lit, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
-            push_bounded(format!(
-                "{ws_cargo_tok} [workspace].default-members entry '{lit_tok}' is not a workspace member (Cargo rejects non-member default-members)"
-            ));
+        if !effective_members.contains(lit.as_str()) {
+            let existing_or_planned_is_dir = wiring
+                .workspace_default_member_existing_literals
+                .get(lit)
+                .copied()
+                .or_else(|| {
+                    if planned_dirs.contains(lit) {
+                        Some(true)
+                    } else if planned_files.contains(lit) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(is_dir) = existing_or_planned_is_dir
+                && is_tolerated_excluded(lit, is_dir)
+            {
+                continue;
+            }
+            if reported_non_member_dirs.insert(lit.clone()) {
+                let lit_tok = truncate_overlap_token(lit, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+                push_bounded(format!(
+                    "{ws_cargo_tok} [workspace].default-members entry '{lit_tok}' is not a workspace member (Cargo rejects non-member default-members)"
+                ));
+            }
         }
     }
 
     for (dir_rel, first_glob) in &wiring.workspace_default_member_matched_dirs {
         if !effective_members.contains(dir_rel.as_str())
+            && !is_tolerated_excluded(dir_rel, true)
             && reported_non_member_dirs.insert(dir_rel.clone())
         {
             let glob_tok = truncate_overlap_token(first_glob, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
@@ -1733,6 +2288,7 @@ pub(crate) fn validate_workspace_default_members(
         }
         if let Some(raw_glob) = first_matching_glob
             && !effective_members.contains(dir_rel.as_str())
+            && !is_tolerated_excluded(dir_rel, true)
             && reported_non_member_dirs.insert(dir_rel.clone())
         {
             let glob_tok = truncate_overlap_token(raw_glob, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
@@ -1787,70 +2343,119 @@ pub(crate) fn validate_workspace_default_members(
 /// `[workspace].default-members` globs or literals (honoring ancestor `[workspace].exclude` and
 /// literal-member-overrides-exclude precedence), AND fails closed when an unexcluded enclosing
 /// ancestor workspace contains unsupported/unparsed patterns (e.g. `..`) or symlink aliases into
-/// `ws_root`.
+/// `ws_root`. Diagnostics are strictly deduplicated and count-/byte-bounded (`<= 4 KiB`).
 pub(crate) fn validate_enclosing_ancestor_workspace_captures(
     ws_root: &str,
     wiring: &WorkspaceWiringSnapshot,
     candidate_dirs_in_ws: &BTreeSet<String>,
     block_id: &str,
 ) -> Vec<(String, String)> {
+    validate_enclosing_ancestor_workspace_captures_scoped(
+        ws_root,
+        wiring,
+        candidate_dirs_in_ws,
+        block_id,
+        true,
+    )
+}
+
+/// Validates workspace-root-level enclosing ancestor conflicts (unparsed patterns + symlink
+/// aliases) optionally gated by `include_workspace_level` (so `verify` emits full workspace-level
+/// ancestor diagnostics ONCE per physical workspace root while still checking every row's managed
+/// directories within a strict `<= 4 KiB` budget).
+pub(crate) fn validate_enclosing_ancestor_workspace_captures_scoped(
+    ws_root: &str,
+    wiring: &WorkspaceWiringSnapshot,
+    candidate_dirs_in_ws: &BTreeSet<String>,
+    block_id: &str,
+    include_workspace_level: bool,
+) -> Vec<(String, String)> {
     if wiring.ancestor_workspaces.is_empty() {
         return Vec::new();
     }
 
-    let mut issues = Vec::new();
+    let ws_root_tok = truncate_overlap_token(ws_root, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+    let mut issues: Vec<(String, String)> = Vec::new();
     let mut reported: BTreeSet<(String, String, &'static str)> = BTreeSet::new();
+    let mut emitted_bytes = 0usize;
+    let mut omitted = 0usize;
+    let mut upstream_omitted = 0usize;
+
+    let mut push_bounded = |path: String, msg: String| {
+        if issues.len() >= MAX_BOUNDED_DIAG_ISSUES
+            || emitted_bytes.saturating_add(msg.len()) > BOUNDED_DIAG_BODY_BUDGET
+        {
+            omitted = omitted.saturating_add(1);
+            return;
+        }
+        emitted_bytes = emitted_bytes.saturating_add(msg.len());
+        issues.push((path, msg));
+    };
 
     for anc in &wiring.ancestor_workspaces {
         let anc_cargo = ws_cargo_manifest_path(&anc.ancestor_root);
+        let anc_cargo_tok = truncate_overlap_token(&anc_cargo, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+        let anc_root_tok = truncate_overlap_token(&anc.ancestor_root, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+        let child_rel_tok =
+            truncate_overlap_token(&anc.child_rel_in_ancestor, MAX_BOUNDED_DIAG_TOKEN_BYTES);
         let child_excluded_in_anc = is_excluded_path_with_literals(
             &anc.child_rel_in_ancestor,
             &anc.excludes,
             &anc.literal_members,
         );
 
-        if !child_excluded_in_anc {
-            for pat in &anc.unparsed_member_patterns {
-                if reported.insert((anc.ancestor_root.clone(), pat.clone(), "unparsed-members")) {
-                    issues.push((
-                        anc_cargo.clone(),
-                        format!(
-                            "{anc_cargo}: unexcluded enclosing ancestor workspace '{}' contains unsupported [workspace].members pattern '{pat}' (exclude '{}' in '{anc_cargo}' before installing '{block_id}')",
-                            anc.ancestor_root, anc.child_rel_in_ancestor
-                        ),
-                    ));
+        if include_workspace_level {
+            if !child_excluded_in_anc {
+                for pat in &anc.unparsed_member_patterns {
+                    let pat_tok = truncate_overlap_token(pat, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+                    if reported.insert((
+                        anc.ancestor_root.clone(),
+                        pat_tok.clone().into_owned(),
+                        "unparsed-members",
+                    )) {
+                        push_bounded(
+                            anc_cargo.clone(),
+                            format!(
+                                "{anc_cargo_tok}: unexcluded enclosing ancestor workspace '{anc_root_tok}' contains unsupported [workspace].members pattern '{pat_tok}' (exclude '{child_rel_tok}' in '{anc_cargo_tok}' before installing '{block_id}')"
+                            ),
+                        );
+                    }
                 }
+                upstream_omitted =
+                    upstream_omitted.saturating_add(anc.unparsed_member_patterns_omitted);
+                for pat in &anc.unparsed_default_member_patterns {
+                    let pat_tok = truncate_overlap_token(pat, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+                    if reported.insert((
+                        anc.ancestor_root.clone(),
+                        pat_tok.clone().into_owned(),
+                        "unparsed-default-members",
+                    )) {
+                        push_bounded(
+                            anc_cargo.clone(),
+                            format!(
+                                "{anc_cargo_tok}: unexcluded enclosing ancestor workspace '{anc_root_tok}' contains unsupported [workspace].default-members pattern '{pat_tok}' (exclude '{child_rel_tok}' in '{anc_cargo_tok}' before installing '{block_id}')"
+                            ),
+                        );
+                    }
+                }
+                upstream_omitted =
+                    upstream_omitted.saturating_add(anc.unparsed_default_member_patterns_omitted);
             }
-            for pat in &anc.unparsed_default_member_patterns {
+
+            for sym_conflict in &anc.symlink_alias_conflicts {
+                let sym_tok = truncate_overlap_token(sym_conflict, MAX_BOUNDED_DIAG_TOKEN_BYTES);
                 if reported.insert((
                     anc.ancestor_root.clone(),
-                    pat.clone(),
-                    "unparsed-default-members",
+                    sym_tok.clone().into_owned(),
+                    "symlink-alias",
                 )) {
-                    issues.push((
+                    push_bounded(
                         anc_cargo.clone(),
                         format!(
-                            "{anc_cargo}: unexcluded enclosing ancestor workspace '{}' contains unsupported [workspace].default-members pattern '{pat}' (exclude '{}' in '{anc_cargo}' before installing '{block_id}')",
-                            anc.ancestor_root, anc.child_rel_in_ancestor
+                            "{anc_cargo_tok}: enclosing ancestor workspace '{anc_root_tok}' {sym_tok} (exclude the symlink path in '{anc_cargo_tok}' before installing '{block_id}')"
                         ),
-                    ));
+                    );
                 }
-            }
-        }
-
-        for sym_conflict in &anc.symlink_alias_conflicts {
-            if reported.insert((
-                anc.ancestor_root.clone(),
-                sym_conflict.clone(),
-                "symlink-alias",
-            )) {
-                issues.push((
-                    anc_cargo.clone(),
-                    format!(
-                        "{anc_cargo}: enclosing ancestor workspace '{}' {sym_conflict} (exclude the symlink path in '{anc_cargo}' before installing '{block_id}')",
-                        anc.ancestor_root
-                    ),
-                ));
             }
         }
 
@@ -1874,6 +2479,7 @@ pub(crate) fn validate_enclosing_ancestor_workspace_captures(
                 continue;
             }
             let rel_in_anc = format!("{}/{dir_in_ws}", anc.child_rel_in_ancestor);
+            let rel_in_anc_tok = truncate_overlap_token(&rel_in_anc, MAX_BOUNDED_DIAG_TOKEN_BYTES);
             let seg_refs: Vec<&str> = rel_in_anc.split('/').collect();
             let excluded_in_anc =
                 is_excluded_path_with_literals(&rel_in_anc, &anc.excludes, &anc.literal_members);
@@ -1885,13 +2491,12 @@ pub(crate) fn validate_enclosing_ancestor_workspace_captures(
             if (matches_member_literal || (!excluded_in_anc && matches_member_glob))
                 && reported.insert((anc.ancestor_root.clone(), rel_in_anc.clone(), "members"))
             {
-                issues.push((
+                push_bounded(
                     anc_cargo.clone(),
                     format!(
-                        "{anc_cargo}: enclosing ancestor workspace '{}' [workspace].members would capture '{rel_in_anc}' inside independent child workspace '{ws_root}' (exclude '{}' in '{anc_cargo}' before installing '{block_id}')",
-                        anc.ancestor_root, anc.child_rel_in_ancestor
+                        "{anc_cargo_tok}: enclosing ancestor workspace '{anc_root_tok}' [workspace].members would capture '{rel_in_anc_tok}' inside independent child workspace '{ws_root_tok}' (exclude '{child_rel_tok}' in '{anc_cargo_tok}' before installing '{block_id}')"
                     ),
-                ));
+                );
             }
 
             let matches_default_literal =
@@ -1907,53 +2512,139 @@ pub(crate) fn validate_enclosing_ancestor_workspace_captures(
                     "default-members",
                 ))
             {
-                issues.push((
+                push_bounded(
                     anc_cargo.clone(),
                     format!(
-                        "{anc_cargo}: enclosing ancestor workspace '{}' [workspace].default-members would capture '{rel_in_anc}' inside independent child workspace '{ws_root}' (which breaks parent Cargo metadata for '{block_id}')",
-                        anc.ancestor_root
+                        "{anc_cargo_tok}: enclosing ancestor workspace '{anc_root_tok}' [workspace].default-members would capture '{rel_in_anc_tok}' inside independent child workspace '{ws_root_tok}' (which breaks parent Cargo metadata for '{block_id}')"
                     ),
-                ));
+                );
             }
         }
+    }
+
+    let total_omitted = omitted.saturating_add(upstream_omitted);
+    if total_omitted > 0 {
+        let notice = format!(
+            "{ws_root_tok}: additional enclosing ancestor workspace diagnostics omitted: {total_omitted}"
+        );
+        let remaining = MAX_BOUNDED_DIAG_BYTES.saturating_sub(emitted_bytes);
+        let fallback_path = wiring
+            .ancestor_workspaces
+            .first()
+            .map(|a| ws_cargo_manifest_path(&a.ancestor_root))
+            .unwrap_or_else(|| ws_cargo_manifest_path(ws_root));
+        issues.push((
+            fallback_path,
+            truncate_overlap_token(&notice, remaining).into_owned(),
+        ));
     }
 
     issues
 }
 
 /// Validates that every `workspace = true` dependency declared across all effective workspace
-/// members (normal, build, dev, and `[target.<cfg>.*]`) resolves to an existing entry in
-/// `[workspace.dependencies]`, and rejects invalid `workspace = false` / non-boolean values
-/// (exact Cargo parity).
+/// members AND referenced external local path crates (normal, build, dev, and `[target.<cfg>.*]`)
+/// resolves to an existing entry in the crate's enclosing `[workspace.dependencies]`, and rejects
+/// invalid `workspace = false` / non-boolean values (exact Cargo parity). Diagnostics are
+/// deduplicated and strictly count-/byte-bounded (`<= 4 KiB`).
 pub(crate) fn validate_missing_workspace_dependencies(
     ws_root: &str,
     wiring: &WorkspaceWiringSnapshot,
 ) -> Vec<(String, String)> {
-    let mut issues = Vec::new();
     let ws_cargo = ws_cargo_manifest_path(ws_root);
+    let ws_cargo_tok = truncate_overlap_token(&ws_cargo, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+    let mut issues: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut emitted_bytes = 0usize;
+    let mut omitted = 0usize;
+
+    let mut push_bounded = |path: String, msg: String| {
+        if !seen.insert((path.clone(), msg.clone())) {
+            return;
+        }
+        if issues.len() >= MAX_BOUNDED_DIAG_ISSUES
+            || emitted_bytes.saturating_add(msg.len()) > BOUNDED_DIAG_BODY_BUDGET
+        {
+            omitted = omitted.saturating_add(1);
+            return;
+        }
+        emitted_bytes = emitted_bytes.saturating_add(msg.len());
+        issues.push((path, msg));
+    };
+
     for (member, edges) in &wiring.crate_dep_edges {
         let member_manifest = member_cargo_manifest_path(ws_root, member);
+        let manifest_tok = truncate_overlap_token(&member_manifest, MAX_BOUNDED_DIAG_TOKEN_BYTES);
         for edge in edges {
+            let dep_lbl = format_dep_edge(edge);
+            let dep_tok = truncate_overlap_token(&dep_lbl, MAX_BOUNDED_DIAG_TOKEN_BYTES);
             if edge.invalid_keys.iter().any(|k| k == "workspace") {
-                issues.push((
+                push_bounded(
                     member_manifest.clone(),
                     format!(
-                        "{member_manifest} dependency '{}' has invalid `workspace` flag (Cargo requires `workspace = true`)",
-                        format_dep_edge(edge)
+                        "{manifest_tok} dependency '{dep_tok}' has invalid `workspace` flag (Cargo requires `workspace = true`)"
                     ),
-                ));
+                );
             } else if edge.workspace && !wiring.workspace_dep_keys.contains_key(&edge.key) {
-                issues.push((
+                let key_tok = truncate_overlap_token(&edge.key, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+                push_bounded(
                     member_manifest.clone(),
                     format!(
-                        "{member_manifest} dependency '{}' inherits `workspace = true`, but '{}' is not defined in {ws_cargo} [workspace.dependencies]",
-                        format_dep_edge(edge),
-                        edge.key
+                        "{manifest_tok} dependency '{dep_tok}' inherits `workspace = true`, but '{key_tok}' is not defined in {ws_cargo_tok} [workspace.dependencies]"
                     ),
-                ));
+                );
             }
         }
     }
+
+    for (norm_dir, local) in &wiring.path_dep_crates {
+        let ext_manifest = if norm_dir.is_empty() || norm_dir == "." {
+            "Cargo.toml".to_string()
+        } else {
+            format!("{norm_dir}/Cargo.toml")
+        };
+        let manifest_tok = truncate_overlap_token(&ext_manifest, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+        let ext_ws_cargo_opt = local
+            .enclosing_workspace_root
+            .as_deref()
+            .map(ws_cargo_manifest_path);
+        for edge in &local.edges {
+            let dep_lbl = format_dep_edge(edge);
+            let dep_tok = truncate_overlap_token(&dep_lbl, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+            if edge.invalid_keys.iter().any(|k| k == "workspace") {
+                push_bounded(
+                    ext_manifest.clone(),
+                    format!(
+                        "{manifest_tok} dependency '{dep_tok}' has invalid `workspace` flag (Cargo requires `workspace = true`)"
+                    ),
+                );
+            } else if edge.workspace
+                && let Some(ext_ws_cargo) = ext_ws_cargo_opt.as_deref()
+                && !local.enclosing_workspace_deps.contains_key(&edge.key)
+            {
+                let key_tok = truncate_overlap_token(&edge.key, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+                let ext_ws_tok = truncate_overlap_token(ext_ws_cargo, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+                push_bounded(
+                    ext_manifest.clone(),
+                    format!(
+                        "{manifest_tok} dependency '{dep_tok}' inherits `workspace = true`, but '{key_tok}' is not defined in {ext_ws_tok} [workspace.dependencies]"
+                    ),
+                );
+            }
+        }
+    }
+
+    if omitted > 0 {
+        let notice = format!(
+            "{ws_cargo_tok}: additional missing inherited workspace dependency diagnostics omitted: {omitted}"
+        );
+        let remaining = MAX_BOUNDED_DIAG_BYTES.saturating_sub(emitted_bytes);
+        issues.push((
+            ws_cargo,
+            truncate_overlap_token(&notice, remaining).into_owned(),
+        ));
+    }
+
     issues
 }
 
@@ -2024,10 +2715,11 @@ pub(crate) fn validate_copy_mode_no_stale_external_pin(
     if let Some(owner_edges) = wiring.crate_dep_edges.get(owner_path) {
         for edge in owner_edges {
             if edge.key.replace('_', "-") == ref_pkg_norm
-                || edge
-                    .package_alias
-                    .as_deref()
-                    .is_some_and(|a| a.replace('_', "-") == ref_pkg_norm)
+                || (!edge.workspace
+                    && edge
+                        .package_alias
+                        .as_deref()
+                        .is_some_and(|a| a.replace('_', "-") == ref_pkg_norm))
                 || resolve_edge_crate_name(edge, wiring) == ref_pkg_norm
             {
                 issues.push((
@@ -2331,9 +3023,36 @@ pub(crate) fn validate_lock_managed_path_overlaps(
                 }
             }
 
-            // Stream managed file overlaps using symmetric distinct shared-file identities
-            // (so hardlinks `a, b -> inode X` vs `c -> inode X` yield identical shared counts
-            // regardless of lock ordering, with zero String allocations).
+            // Stream managed file overlaps using a zero-BTreeSet fast-path whenever neither
+            // side can fit a detailed preview within the remaining byte budget (including
+            // `remaining < 88`), and symmetric distinct shared-file identities otherwise.
+            if own_a.files.is_empty() || own_b.files.is_empty() {
+                continue;
+            }
+            let emit_a = can_emit(key_a, &issues_by_key_ref, total_emitted_bytes);
+            let emit_b = can_emit(key_b, &issues_by_key_ref, total_emitted_bytes);
+            let remaining = detailed_budget.saturating_sub(total_emitted_bytes);
+            let cannot_fit_detailed = if (!emit_a && !emit_b) || remaining < 88 + tok_a.len() {
+                true
+            } else {
+                let tb: &str = tok_b
+                    .get_or_insert_with(|| truncate_overlap_token(key_b, MAX_OVERLAP_TOKEN_BYTES));
+                remaining < 88 + tok_a.len() + tb.len()
+            };
+            if cannot_fit_detailed {
+                if own_a
+                    .files
+                    .iter()
+                    .any(|fa| own_b.contains_overlapping_file(fa))
+                {
+                    failed_keys_ref.insert(key_a);
+                    failed_keys_ref.insert(key_b);
+                    *omitted_by_key.entry(key_a).or_default() += 1;
+                    *omitted_by_key.entry(key_b).or_default() += 1;
+                }
+                continue;
+            }
+
             let mut shared_file_ids: BTreeSet<SharedFileIdentity<'_>> = BTreeSet::new();
             let mut file_preview: [&str; 3] = [""; 3];
             let mut preview_len = 0usize;
@@ -2366,13 +3085,6 @@ pub(crate) fn validate_lock_managed_path_overlaps(
             if file_overlap_count > 0 {
                 failed_keys_ref.insert(key_a);
                 failed_keys_ref.insert(key_b);
-                let emit_a = can_emit(key_a, &issues_by_key_ref, total_emitted_bytes);
-                let emit_b = can_emit(key_b, &issues_by_key_ref, total_emitted_bytes);
-                if !emit_a && !emit_b {
-                    *omitted_by_key.entry(key_a).or_default() += 1;
-                    *omitted_by_key.entry(key_b).or_default() += 1;
-                    continue;
-                }
                 let tb: &str = tok_b
                     .get_or_insert_with(|| truncate_overlap_token(key_b, MAX_OVERLAP_TOKEN_BYTES));
                 let shown = file_overlap_count.min(file_preview.len());
@@ -2980,6 +3692,197 @@ mod tests {
                 "{key}: expected full detailed message, not omitted summary: {:?}",
                 msgs
             );
+        }
+    }
+
+    #[test]
+    fn cargo_git_url_validates_idna_punycode_labels() {
+        for valid in [
+            "https://xn--bcher-kva.example/org/repo.git",
+            "https://XN--BCHER-KVA.example/org/repo.git",
+            "https://xn--caf-dma.example/org/repo.git",
+            "https://xn--d1acufc.example/org/repo.git",
+            "https://xn--4ca.example/org/repo.git",
+            "https://xn--ls8h.example/org/repo.git",
+            "https://xn--fsq.example/org/repo.git",
+        ] {
+            assert!(
+                validate_cargo_git_url(valid).is_ok(),
+                "expected valid Punycode git URL {valid:?}, got {:?}",
+                validate_cargo_git_url(valid)
+            );
+        }
+        for invalid in [
+            "https://xn--a.example/org/repo.git",
+            "https://xn--abc.example/org/repo.git",
+            "https://xn--.example/org/repo.git",
+            "https://xn--123.example/org/repo.git",
+            "https://xn--abc-.example/org/repo.git",
+            "https://xn---a.example/org/repo.git",
+            "https://xn--0.example/org/repo.git",
+            "https://xn--a-0.example/org/repo.git",
+            "https://xn--bcher-kvb.example/org/repo.git",
+            "https://xn--3ba.example/org/repo.git",
+            "https://xn--1ba.example/org/repo.git",
+            "https://xn--u-ccb.example/org/repo.git",
+        ] {
+            assert!(
+                validate_cargo_git_url(invalid).is_err(),
+                "expected invalid Punycode git URL {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_edge_crate_name_ignores_local_package_override_when_workspace_true() {
+        let mut wiring = WorkspaceWiringSnapshot::default();
+        wiring.workspace_dep_keys.insert(
+            "helper".into(),
+            WorkspaceDepObserved {
+                version: Some("0.1".into()),
+                package_alias: Some("tracing".into()),
+                ..Default::default()
+            },
+        );
+        wiring.workspace_dep_keys.insert(
+            "plain_ws".into(),
+            WorkspaceDepObserved {
+                version: Some("0.1".into()),
+                ..Default::default()
+            },
+        );
+
+        let inherited_with_stale_pkg = CrateDepObserved {
+            key: "helper".into(),
+            workspace: true,
+            package_alias: Some("other".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_edge_crate_name(&inherited_with_stale_pkg, &wiring),
+            "tracing"
+        );
+
+        let inherited_plain_with_stale_pkg = CrateDepObserved {
+            key: "plain_ws".into(),
+            workspace: true,
+            package_alias: Some("other".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_edge_crate_name(&inherited_plain_with_stale_pkg, &wiring),
+            "plain-ws"
+        );
+
+        let direct_with_pkg = CrateDepObserved {
+            key: "helper".into(),
+            workspace: false,
+            package_alias: Some("other".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_edge_crate_name(&direct_with_pkg, &wiring), "other");
+    }
+
+    #[test]
+    fn missing_inherited_dep_and_ancestor_selector_diagnostics_stay_strictly_bounded() {
+        use crate::ports::AncestorWorkspaceObserved;
+
+        let mut wiring = WorkspaceWiringSnapshot::default();
+        let mut edges = Vec::new();
+        for i in 0..128 {
+            edges.push(CrateDepObserved {
+                key: format!("missing_dep_{i:03}_{}", "x".repeat(64)),
+                workspace: true,
+                ..Default::default()
+            });
+        }
+        wiring.crate_dep_edges.insert("app".into(), edges);
+
+        let missing_issues = validate_missing_workspace_dependencies("sdk", &wiring);
+        assert!(missing_issues.len() <= MAX_BOUNDED_DIAG_ISSUES + 1);
+        let missing_bytes: usize = missing_issues.iter().map(|(_, m)| m.len()).sum();
+        assert!(
+            missing_bytes <= MAX_BOUNDED_DIAG_BYTES,
+            "128 missing inherited deps exceeded {MAX_BOUNDED_DIAG_BYTES} bytes: {missing_bytes}"
+        );
+        assert!(
+            missing_issues
+                .last()
+                .unwrap()
+                .1
+                .contains("additional missing inherited workspace dependency diagnostics omitted"),
+            "expected omitted summary: {:?}",
+            missing_issues.last()
+        );
+
+        let mut anc_wiring = WorkspaceWiringSnapshot::default();
+        let mut unparsed = Vec::new();
+        for i in 0..16 {
+            unparsed.push(format!("../bad_{i:02}_{}", "z".repeat(120)));
+        }
+        anc_wiring
+            .ancestor_workspaces
+            .push(AncestorWorkspaceObserved {
+                ancestor_root: ".".into(),
+                child_rel_in_ancestor: "sdk".into(),
+                unparsed_member_patterns: unparsed,
+                unparsed_member_patterns_omitted: 56,
+                ..Default::default()
+            });
+        let anc_issues = validate_enclosing_ancestor_workspace_captures(
+            "sdk",
+            &anc_wiring,
+            &BTreeSet::new(),
+            "rust-clock",
+        );
+        assert!(anc_issues.len() <= MAX_BOUNDED_DIAG_ISSUES + 1);
+        let anc_bytes: usize = anc_issues.iter().map(|(_, m)| m.len()).sum();
+        assert!(
+            anc_bytes <= MAX_BOUNDED_DIAG_BYTES,
+            "72 unsupported ancestor selectors exceeded {MAX_BOUNDED_DIAG_BYTES} bytes: {anc_bytes}"
+        );
+        assert!(
+            anc_issues
+                .last()
+                .unwrap()
+                .1
+                .contains("additional enclosing ancestor workspace diagnostics omitted"),
+            "expected omitted summary: {:?}",
+            anc_issues.last()
+        );
+    }
+
+    #[test]
+    fn saturated_file_overlap_fast_path_preserves_exact_failure_set_and_byte_cap() {
+        let mut entries = BTreeMap::new();
+        let shared_files: Vec<String> = (0..64)
+            .map(|i| format!("sdk/crates/shared/observability/domain/src/f{i:03}.rs"))
+            .collect();
+        let file_refs: Vec<TestOwnedPath<'_>> =
+            shared_files.iter().map(|p| (p.as_str(), None)).collect();
+        for i in 0..48usize {
+            entries.insert(
+                format!("target-{i:02}::rust-observability"),
+                ownership_from_normalized(&[], &file_refs),
+            );
+        }
+
+        let res = validate_lock_managed_path_overlaps(&entries);
+        assert_eq!(res.failed_keys.len(), 48);
+        let total_bytes: usize = res
+            .issues_by_key
+            .values()
+            .flat_map(|msgs| msgs.iter())
+            .map(String::len)
+            .sum();
+        assert!(
+            total_bytes <= MAX_OVERLAP_TOTAL_BYTES,
+            "saturated file overlaps exceeded {MAX_OVERLAP_TOTAL_BYTES} bytes: {total_bytes}"
+        );
+        // Every pair of 48 keys collides on files: each key has 47 colliding peers.
+        for key in entries.keys() {
+            let msgs = res.issues_by_key.get(key).unwrap();
+            assert!(!msgs.is_empty(), "{key} missing diagnostic");
         }
     }
 }

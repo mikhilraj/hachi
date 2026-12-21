@@ -206,6 +206,11 @@ struct DefaultMembersGlobExpansion {
     raw_hits: Vec<usize>,
 }
 
+const MAX_ANCESTOR_UNPARSED_PATTERNS: usize = 16;
+const MAX_ANCESTOR_PATTERN_TOKEN_BYTES: usize = 128;
+const MAX_SYMLINK_HOPS: usize = 32;
+const MAX_AUTO_TARGET_SCAN_ENTRIES: usize = 1_024;
+
 struct ExternalWorkspaceData {
     excludes: Vec<String>,
     literal_members: Vec<String>,
@@ -215,7 +220,11 @@ struct ExternalWorkspaceData {
     default_member_globs: Vec<CargoGlob>,
     default_member_glob_raws: Vec<String>,
     unparsed_member_patterns: Vec<String>,
+    unparsed_member_patterns_omitted: usize,
     unparsed_default_member_patterns: Vec<String>,
+    unparsed_default_member_patterns_omitted: usize,
+    workspace_package: WorkspacePackageFields,
+    has_workspace_lints: bool,
     deps: BTreeMap<String, WorkspaceDepObserved>,
 }
 
@@ -313,10 +322,12 @@ impl FsWorkspaceStore {
         if !ws_dir.is_dir() {
             return;
         }
-        // Read workspace dependency aliases without blindly trusting a `shared-kernel-domain` key.
-        // Supports both `[workspace.dependencies]` tables and inline `[workspace] dependencies = {}`.
+        // Read workspace dependency aliases and path keys without blindly trusting a
+        // `shared-kernel-domain` key. Supports both `[workspace.dependencies]` tables and
+        // inline `[workspace] dependencies = {}`.
         let ws_cargo_path = ws_dir.join("Cargo.toml");
         let mut ws_aliases: BTreeMap<String, String> = BTreeMap::new();
+        let mut ws_path_keys: BTreeSet<String> = BTreeSet::new();
         if let Ok(raw) = fs::read_to_string(&ws_cargo_path)
             && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
             && let Some(deps) = doc
@@ -325,12 +336,13 @@ impl FsWorkspaceStore {
                 .and_then(|d| d.as_table_like())
         {
             for (key, item) in deps.iter() {
-                if let Some(pkg) = item
-                    .as_table_like()
-                    .and_then(|t| t.get("package"))
-                    .and_then(|v| v.as_str())
-                {
-                    ws_aliases.insert(key.to_string(), pkg.to_string());
+                if let Some(tbl) = item.as_table_like() {
+                    if let Some(pkg) = tbl.get("package").and_then(|v| v.as_str()) {
+                        ws_aliases.insert(key.to_string(), pkg.to_string());
+                    }
+                    if tbl.contains_key("path") {
+                        ws_path_keys.insert(key.to_string());
+                    }
                 }
             }
         }
@@ -394,7 +406,8 @@ impl FsWorkspaceStore {
                 }
                 let rel_member = format!("crates/shared/{slot_name}/{layer}");
                 let repo_rel = join_workspace_rel_path(&norm_ws, &rel_member);
-                let (pkg_name, crate_ext) = inspect_crate_manifest(&manifest_path, &ws_aliases);
+                let (pkg_name, crate_ext) =
+                    inspect_crate_manifest(&manifest_path, &ws_aliases, &ws_path_keys);
                 let mut owns_external: BTreeSet<String> = crate_ext.into_iter().collect();
                 if let Some(reg) = recorded_external.get(&rel_member) {
                     owns_external.extend(reg.iter().cloned());
@@ -466,6 +479,26 @@ impl FsWorkspaceStore {
                                 let mut member_globs = Vec::new();
                                 let mut member_glob_raws = Vec::new();
                                 let mut unparsed_member_patterns = Vec::new();
+                                let mut unparsed_member_seen: BTreeSet<String> = BTreeSet::new();
+                                let mut unparsed_member_patterns_omitted = 0usize;
+                                let mut push_unparsed_member = |raw: &str| {
+                                    let tok =
+                                        truncate_diag_utf8(raw, MAX_ANCESTOR_PATTERN_TOKEN_BYTES)
+                                            .into_owned();
+                                    if !unparsed_member_seen.insert(tok.clone()) {
+                                        unparsed_member_patterns_omitted =
+                                            unparsed_member_patterns_omitted.saturating_add(1);
+                                        return;
+                                    }
+                                    if unparsed_member_patterns.len()
+                                        < MAX_ANCESTOR_UNPARSED_PATTERNS
+                                    {
+                                        unparsed_member_patterns.push(tok);
+                                    } else {
+                                        unparsed_member_patterns_omitted =
+                                            unparsed_member_patterns_omitted.saturating_add(1);
+                                    }
+                                };
                                 if let Some(members_val) = ws.get("members") {
                                     match members_val.as_array() {
                                         Some(arr) => {
@@ -480,13 +513,7 @@ impl FsWorkspaceStore {
                                                                         .push(s.to_string());
                                                                 }
                                                                 Err(_) => {
-                                                                    if unparsed_member_patterns
-                                                                        .len()
-                                                                        < MAX_WORKSPACE_DIAGNOSTICS
-                                                                    {
-                                                                        unparsed_member_patterns
-                                                                            .push(s.to_string());
-                                                                    }
+                                                                    push_unparsed_member(s);
                                                                 }
                                                             }
                                                         } else {
@@ -497,31 +524,19 @@ impl FsWorkspaceStore {
                                                                     literal_members.push(norm);
                                                                 }
                                                                 Err(_) => {
-                                                                    if unparsed_member_patterns
-                                                                        .len()
-                                                                        < MAX_WORKSPACE_DIAGNOSTICS
-                                                                    {
-                                                                        unparsed_member_patterns
-                                                                            .push(s.to_string());
-                                                                    }
+                                                                    push_unparsed_member(s);
                                                                 }
                                                             }
                                                         }
                                                     }
                                                     None => {
-                                                        if unparsed_member_patterns.len()
-                                                            < MAX_WORKSPACE_DIAGNOSTICS
-                                                        {
-                                                            unparsed_member_patterns
-                                                                .push("<non-string>".to_string());
-                                                        }
+                                                        push_unparsed_member("<non-string>");
                                                     }
                                                 }
                                             }
                                         }
                                         None => {
-                                            unparsed_member_patterns
-                                                .push("<non-array members>".to_string());
+                                            push_unparsed_member("<non-array members>");
                                         }
                                     }
                                 }
@@ -529,6 +544,28 @@ impl FsWorkspaceStore {
                                 let mut default_member_globs = Vec::new();
                                 let mut default_member_glob_raws = Vec::new();
                                 let mut unparsed_default_member_patterns = Vec::new();
+                                let mut unparsed_default_seen: BTreeSet<String> = BTreeSet::new();
+                                let mut unparsed_default_member_patterns_omitted = 0usize;
+                                let mut push_unparsed_default = |raw: &str| {
+                                    let tok =
+                                        truncate_diag_utf8(raw, MAX_ANCESTOR_PATTERN_TOKEN_BYTES)
+                                            .into_owned();
+                                    if !unparsed_default_seen.insert(tok.clone()) {
+                                        unparsed_default_member_patterns_omitted =
+                                            unparsed_default_member_patterns_omitted
+                                                .saturating_add(1);
+                                        return;
+                                    }
+                                    if unparsed_default_member_patterns.len()
+                                        < MAX_ANCESTOR_UNPARSED_PATTERNS
+                                    {
+                                        unparsed_default_member_patterns.push(tok);
+                                    } else {
+                                        unparsed_default_member_patterns_omitted =
+                                            unparsed_default_member_patterns_omitted
+                                                .saturating_add(1);
+                                    }
+                                };
                                 if let Some(def_val) = ws.get("default-members") {
                                     match def_val.as_array() {
                                         Some(arr) => {
@@ -544,13 +581,7 @@ impl FsWorkspaceStore {
                                                                         .push(s.to_string());
                                                                 }
                                                                 Err(_) => {
-                                                                    if unparsed_default_member_patterns
-                                                                        .len()
-                                                                        < MAX_WORKSPACE_DIAGNOSTICS
-                                                                    {
-                                                                        unparsed_default_member_patterns
-                                                                            .push(s.to_string());
-                                                                    }
+                                                                    push_unparsed_default(s);
                                                                 }
                                                             }
                                                         } else {
@@ -562,34 +593,29 @@ impl FsWorkspaceStore {
                                                                         .push(norm);
                                                                 }
                                                                 Err(_) => {
-                                                                    if unparsed_default_member_patterns
-                                                                        .len()
-                                                                        < MAX_WORKSPACE_DIAGNOSTICS
-                                                                    {
-                                                                        unparsed_default_member_patterns
-                                                                            .push(s.to_string());
-                                                                    }
+                                                                    push_unparsed_default(s);
                                                                 }
                                                             }
                                                         }
                                                     }
                                                     None => {
-                                                        if unparsed_default_member_patterns.len()
-                                                            < MAX_WORKSPACE_DIAGNOSTICS
-                                                        {
-                                                            unparsed_default_member_patterns
-                                                                .push("<non-string>".to_string());
-                                                        }
+                                                        push_unparsed_default("<non-string>");
                                                     }
                                                 }
                                             }
                                         }
                                         None => {
-                                            unparsed_default_member_patterns
-                                                .push("<non-array default-members>".to_string());
+                                            push_unparsed_default("<non-array default-members>");
                                         }
                                     }
                                 }
+                                let workspace_package = ws
+                                    .get("package")
+                                    .and_then(toml::Value::as_table)
+                                    .map(parse_workspace_package_fields)
+                                    .unwrap_or_default();
+                                let has_workspace_lints =
+                                    ws.get("lints").is_some_and(toml::Value::is_table);
                                 let mut deps = BTreeMap::new();
                                 if let Some(ws_deps) =
                                     ws.get("dependencies").and_then(toml::Value::as_table)
@@ -608,7 +634,11 @@ impl FsWorkspaceStore {
                                         default_member_globs,
                                         default_member_glob_raws,
                                         unparsed_member_patterns,
+                                        unparsed_member_patterns_omitted,
                                         unparsed_default_member_patterns,
+                                        unparsed_default_member_patterns_omitted,
+                                        workspace_package,
+                                        has_workspace_lints,
                                         deps,
                                     },
                                 ))
@@ -855,8 +885,16 @@ impl FsWorkspaceStore {
         };
 
         let is_nested_workspace = table.contains_key("workspace");
-        let (has_package, package, edges, pkg_errors) =
+        let (has_package, mut package, edges, pkg_errors) =
             parse_crate_package_and_edges_checked(&table, &crate_cargo_rel);
+        if has_package {
+            let crate_dir = if norm_dir.is_empty() {
+                self.repo_root.clone()
+            } else {
+                self.repo_root.join(norm_dir)
+            };
+            attach_crate_cargo_target_status(&crate_dir, &table, &mut package);
+        }
 
         if !pkg_errors.is_empty() {
             visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
@@ -1020,6 +1058,11 @@ impl FsWorkspaceStore {
                 package,
                 edges,
                 inherited_path_targets: BTreeMap::new(),
+                enclosing_workspace_root: None,
+                enclosing_workspace_package: None,
+                enclosing_has_workspace_lints: false,
+                enclosing_workspace_deps: BTreeMap::new(),
+                enclosing_workspace_error: None,
             },
         );
         worklist.push_back((
@@ -1528,27 +1571,8 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 if let Some(pkg_val) = ws.get("package") {
                                     match pkg_val.as_table() {
                                         Some(pkg) => {
-                                            let (has_edition, edition, invalid_edition) =
-                                                match pkg.get("edition") {
-                                                    None => (false, None, false),
-                                                    Some(toml::Value::String(s)) => {
-                                                        (true, Some(s.clone()), false)
-                                                    }
-                                                    Some(_) => (true, None, true),
-                                                };
-                                            snap.workspace_package = WorkspacePackageFields {
-                                                has_version: pkg.contains_key("version"),
-                                                has_edition,
-                                                edition,
-                                                invalid_edition,
-                                                has_rust_version: pkg.contains_key("rust-version"),
-                                                rust_version: pkg
-                                                    .get("rust-version")
-                                                    .and_then(toml::Value::as_str)
-                                                    .map(str::to_string),
-                                                has_license: pkg.contains_key("license"),
-                                                defined_fields: pkg.keys().cloned().collect(),
-                                            };
+                                            snap.workspace_package =
+                                                parse_workspace_package_fields(pkg);
                                         }
                                         None => {
                                             diag.push(format!(
@@ -1578,11 +1602,17 @@ impl WorkspaceStore for FsWorkspaceStore {
                         }
                     }
 
-                    let (root_has_pkg, pkg, edges, pkg_errors) =
+                    let (root_has_pkg, mut pkg, edges, pkg_errors) =
                         parse_crate_package_and_edges_checked(&table, &ws_cargo_rel);
                     diag.extend(pkg_errors);
                     if root_has_pkg {
                         has_root_package = true;
+                        let root_dir = if workspace_root == "." {
+                            self.repo_root.clone()
+                        } else {
+                            self.repo_root.join(workspace_root)
+                        };
+                        attach_crate_cargo_target_status(&root_dir, &table, &mut pkg);
                         let root_pkg_workspace = pkg.workspace.clone();
                         let root_inherits_workspace_pkg = !pkg.inherited_package_fields.is_empty()
                             || pkg.version_workspace
@@ -1667,7 +1697,9 @@ impl WorkspaceStore for FsWorkspaceStore {
                             default_member_globs,
                             default_member_glob_raws,
                             unparsed_member_patterns,
+                            unparsed_member_patterns_omitted,
                             unparsed_default_member_patterns,
+                            unparsed_default_member_patterns_omitted,
                             ..
                         } = ws_data.as_ref();
                         let anc_ws_root = if parent.is_empty() { "." } else { parent };
@@ -1726,8 +1758,11 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 default_member_literals: default_member_literals.clone(),
                                 default_member_globs: default_member_glob_raws.clone(),
                                 unparsed_member_patterns: unparsed_member_patterns.clone(),
+                                unparsed_member_patterns_omitted: *unparsed_member_patterns_omitted,
                                 unparsed_default_member_patterns: unparsed_default_member_patterns
                                     .clone(),
+                                unparsed_default_member_patterns_omitted:
+                                    *unparsed_default_member_patterns_omitted,
                                 symlink_alias_conflicts,
                             });
                         }
@@ -1852,12 +1887,15 @@ impl WorkspaceStore for FsWorkspaceStore {
                 }
             }
             for lit in &snap.workspace_default_member_literals {
-                if lit != "."
-                    && let Some(sym) = first_symlink_component_in_dir(&ws_dir, lit, true)
-                {
-                    diag.push(format!(
-                        "{ws_cargo_rel}: unsupported symlink '{sym}' at [workspace].default-members entry '{lit}' (Cargo follows symlinks in default-members, which Hachi refuses fail-closed)"
-                    ));
+                if lit != "." {
+                    if let Some(sym) = first_symlink_component_in_dir(&ws_dir, lit, true) {
+                        diag.push(format!(
+                            "{ws_cargo_rel}: unsupported symlink '{sym}' at [workspace].default-members entry '{lit}' (Cargo follows symlinks in default-members, which Hachi refuses fail-closed)"
+                        ));
+                    } else if let Ok(meta) = fs::symlink_metadata(ws_dir.join(lit)) {
+                        snap.workspace_default_member_existing_literals
+                            .insert(lit.clone(), meta.is_dir());
+                    }
                 }
             }
         }
@@ -1965,9 +2003,13 @@ impl WorkspaceStore for FsWorkspaceStore {
             match self.read_file(&crate_cargo_rel)? {
                 Some(raw) => match raw.parse::<toml::Table>() {
                     Ok(table) => {
-                        let (member_has_pkg, pkg, edges, pkg_errors) =
+                        let (member_has_pkg, mut pkg, edges, pkg_errors) =
                             parse_crate_package_and_edges_checked(&table, &crate_cargo_rel);
                         diag.extend(pkg_errors);
+                        if member_has_pkg {
+                            let member_dir = ws_dir.join(&member);
+                            attach_crate_cargo_target_status(&member_dir, &table, &mut pkg);
+                        }
                         if table.contains_key("workspace") {
                             diag.push(format!(
                                 "{crate_cargo_rel}: unexcluded nested [workspace] inside '{workspace_root}' (Cargo rejects multiple workspace roots in the same workspace)"
@@ -2042,22 +2084,25 @@ impl WorkspaceStore for FsWorkspaceStore {
                     };
                     if let Some(edges) = snap.crate_dep_edges.get(member) {
                         for edge in edges {
-                            if let Some(rel) = edge.path.as_deref() {
+                            // Cargo ignores member-level `path` when `workspace = true` is set,
+                            // resolving solely from `[workspace.dependencies.<key>]`.
+                            if edge.workspace {
+                                if let Some(ws_dep) = snap.workspace_dep_keys.get(&edge.key)
+                                    && let Some(rel) = ws_dep.path.as_deref()
+                                {
+                                    match normalize_rel_join(workspace_root, rel) {
+                                        Some(norm_dir) => candidate_dirs.push(norm_dir),
+                                        None => diag.push(format!(
+                                            "{ws_cargo_rel}: [workspace.dependencies].{} path '{rel}' escapes repository root",
+                                            edge.key
+                                        )),
+                                    }
+                                }
+                            } else if let Some(rel) = edge.path.as_deref() {
                                 match normalize_rel_join(&member_base, rel) {
                                     Some(norm_dir) => candidate_dirs.push(norm_dir),
                                     None => diag.push(format!(
                                         "{member_cargo}: local path dependency '{rel}' escapes repository root"
-                                    )),
-                                }
-                            } else if edge.workspace
-                                && let Some(ws_dep) = snap.workspace_dep_keys.get(&edge.key)
-                                && let Some(rel) = ws_dep.path.as_deref()
-                            {
-                                match normalize_rel_join(workspace_root, rel) {
-                                    Some(norm_dir) => candidate_dirs.push(norm_dir),
-                                    None => diag.push(format!(
-                                        "{ws_cargo_rel}: [workspace.dependencies].{} path '{rel}' escapes repository root",
-                                        edge.key
                                     )),
                                 }
                             }
@@ -2079,7 +2124,8 @@ impl WorkspaceStore for FsWorkspaceStore {
                     } else {
                         format!("{src_dir}/Cargo.toml")
                     };
-                    let mut inherited_ws_keys: Vec<String> = Vec::new();
+                    let mut all_inherited_ws_keys: BTreeSet<String> = BTreeSet::new();
+                    let mut inherited_non_dev_ws_keys: Vec<String> = Vec::new();
                     let mut pkg_workspace: Option<String> = None;
                     let mut needs_pkg_ws_inherit = false;
                     if let Some(local) = snap.path_dep_crates.get(src_dir) {
@@ -2091,24 +2137,28 @@ impl WorkspaceStore for FsWorkspaceStore {
                             || local.package.license_workspace
                             || local.package.lints_workspace;
                         for edge in &local.edges {
-                            // Cargo ignores dev-dependencies (including target-specific
-                            // dev-dependencies) of external non-member path dependencies.
-                            if edge.kind == CrateDepKind::Dev {
-                                continue;
-                            }
-                            if let Some(rel) = edge.path.as_deref() {
+                            // Cargo resolves `workspace = true` inheritance on ALL sections
+                            // (including dev-dependencies) when parsing an external crate's
+                            // manifest, while skipping dev-dependencies for transitive path
+                            // crate traversal.
+                            if edge.workspace {
+                                all_inherited_ws_keys.insert(edge.key.clone());
+                                if edge.kind != CrateDepKind::Dev {
+                                    inherited_non_dev_ws_keys.push(edge.key.clone());
+                                }
+                            } else if edge.kind != CrateDepKind::Dev
+                                && let Some(rel) = edge.path.as_deref()
+                            {
                                 match normalize_rel_join(src_dir, rel) {
                                     Some(norm_dir) => candidate_dirs.push(norm_dir),
                                     None => diag.push(format!(
                                         "{src_cargo}: local path dependency '{rel}' escapes repository root"
                                     )),
                                 }
-                            } else if edge.workspace {
-                                inherited_ws_keys.push(edge.key.clone());
                             }
                         }
                     }
-                    if !inherited_ws_keys.is_empty() || needs_pkg_ws_inherit {
+                    if !all_inherited_ws_keys.is_empty() || needs_pkg_ws_inherit {
                         match self.resolve_enclosing_external_workspace(
                             src_dir,
                             pkg_workspace.as_deref(),
@@ -2122,6 +2172,9 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 diag.push(format!(
                                     "{src_cargo}: workspace inheritance failed: {reason}"
                                 ));
+                                if let Some(local) = snap.path_dep_crates.get_mut(src_dir) {
+                                    local.enclosing_workspace_error = Some(reason);
+                                }
                             }
                             Ok(ext_ws_root) => {
                                 let ext_ws_cargo = if ext_ws_root.is_empty() {
@@ -2131,39 +2184,50 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 };
                                 let mut resolved_inherited: BTreeMap<String, String> =
                                     BTreeMap::new();
+                                let mut enclosing_pkg: Option<WorkspacePackageFields> = None;
+                                let mut enclosing_lints = false;
+                                let mut enclosing_deps: BTreeMap<String, WorkspaceDepObserved> =
+                                    BTreeMap::new();
                                 if let Some(ExternalWorkspaceCacheEntry::Workspace(ws_data)) =
                                     ext_ws_cache.get(&ext_ws_root)
                                 {
+                                    enclosing_pkg = Some(ws_data.workspace_package.clone());
+                                    enclosing_lints = ws_data.has_workspace_lints;
                                     let deps = &ws_data.deps;
-                                    for key in inherited_ws_keys {
-                                        match deps.get(&key) {
-                                            None => {
-                                                diag.push(format!(
-                                                    "{src_cargo}: inherited dependency '{key}' not found in enclosing workspace '{ext_ws_cargo}'"
-                                                ));
-                                            }
-                                            Some(ws_dep) => {
-                                                if let Some(rel) = ws_dep.path.as_deref() {
-                                                    match normalize_rel_join(&ext_ws_root, rel) {
-                                                        Some(norm_dir) => {
-                                                            resolved_inherited
-                                                                .insert(key, norm_dir.clone());
-                                                            candidate_dirs.push(norm_dir);
-                                                        }
-                                                        None => {
-                                                            diag.push(format!(
-                                                                "{ext_ws_cargo}: [workspace.dependencies].{key} path '{rel}' escapes repository root"
-                                                            ));
-                                                        }
-                                                    }
+                                    for key in &all_inherited_ws_keys {
+                                        if let Some(ws_dep) = deps.get(key) {
+                                            enclosing_deps.insert(key.clone(), ws_dep.clone());
+                                        }
+                                    }
+                                    for key in inherited_non_dev_ws_keys {
+                                        if let Some(ws_dep) = deps.get(&key)
+                                            && let Some(rel) = ws_dep.path.as_deref()
+                                        {
+                                            match normalize_rel_join(&ext_ws_root, rel) {
+                                                Some(norm_dir) => {
+                                                    resolved_inherited
+                                                        .insert(key, norm_dir.clone());
+                                                    candidate_dirs.push(norm_dir);
+                                                }
+                                                None => {
+                                                    diag.push(format!(
+                                                        "{ext_ws_cargo}: [workspace.dependencies].{key} path '{rel}' escapes repository root"
+                                                    ));
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                if !resolved_inherited.is_empty()
-                                    && let Some(local) = snap.path_dep_crates.get_mut(src_dir)
-                                {
+                                if let Some(local) = snap.path_dep_crates.get_mut(src_dir) {
+                                    local.enclosing_workspace_root =
+                                        Some(if ext_ws_root.is_empty() {
+                                            ".".to_string()
+                                        } else {
+                                            ext_ws_root
+                                        });
+                                    local.enclosing_workspace_package = enclosing_pkg;
+                                    local.enclosing_has_workspace_lints = enclosing_lints;
+                                    local.enclosing_workspace_deps = enclosing_deps;
                                     local.inherited_path_targets.extend(resolved_inherited);
                                 }
                             }
@@ -2365,6 +2429,166 @@ fn has_observed_package_fields(pkg: &CratePackageObserved) -> bool {
         || !pkg.inherited_package_fields.is_empty()
         || !pkg.invalid_workspace_fields.is_empty()
         || pkg.lints_workspace
+        || !pkg.deprecated_2024_dep_tables.is_empty()
+        || pkg.missing_cargo_target
+        || !pkg.missing_explicit_targets.is_empty()
+}
+
+fn parse_workspace_package_fields(pkg: &toml::Table) -> WorkspacePackageFields {
+    let (has_edition, edition, invalid_edition) = match pkg.get("edition") {
+        None => (false, None, false),
+        Some(toml::Value::String(s)) => (true, Some(s.clone()), false),
+        Some(_) => (true, None, true),
+    };
+    WorkspacePackageFields {
+        has_version: pkg.contains_key("version"),
+        has_edition,
+        edition,
+        invalid_edition,
+        has_rust_version: pkg.contains_key("rust-version"),
+        rust_version: pkg
+            .get("rust-version")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string),
+        has_license: pkg.contains_key("license"),
+        defined_fields: pkg.keys().cloned().collect(),
+    }
+}
+
+fn dir_has_auto_rs_target(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.take(MAX_AUTO_TARGET_SCAN_ENTRIES).flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if name.ends_with(".rs") && path.is_file() {
+            return true;
+        }
+        if path.is_dir() && path.join("main.rs").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks explicit and auto-discovered Cargo targets on disk (honoring `autolib`, `autobins`,
+/// `autoexamples`, `autotests`, and `autobenches`) to match Cargo's exact target validation.
+fn attach_crate_cargo_target_status(
+    crate_dir: &Path,
+    table: &toml::Table,
+    pkg_obs: &mut CratePackageObserved,
+) {
+    let pkg_tbl = match manifest_package_section(table) {
+        PackageSection::Valid(p) => p,
+        _ => return,
+    };
+    let autolib = pkg_tbl
+        .get("autolib")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let autobins = pkg_tbl
+        .get("autobins")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let autoexamples = pkg_tbl
+        .get("autoexamples")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let autotests = pkg_tbl
+        .get("autotests")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    let autobenches = pkg_tbl
+        .get("autobenches")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+
+    let mut has_any_target = false;
+    let mut missing_explicit = Vec::new();
+
+    if let Some(lib_tbl) = table.get("lib").and_then(toml::Value::as_table) {
+        if lib_tbl.get("path").and_then(toml::Value::as_str).is_some()
+            || crate_dir.join("src/lib.rs").is_file()
+        {
+            has_any_target = true;
+        } else {
+            missing_explicit.push(
+                "can't find library at `src/lib.rs` (add `src/lib.rs` or specify `[lib].path`)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if let Some(bins) = table.get("bin").and_then(toml::Value::as_array) {
+        for bin_tbl in bins.iter().filter_map(toml::Value::as_table) {
+            if bin_tbl.get("path").and_then(toml::Value::as_str).is_some() {
+                has_any_target = true;
+            } else if let Some(name) = bin_tbl.get("name").and_then(toml::Value::as_str) {
+                let found = (pkg_obs.name.as_deref() == Some(name)
+                    && crate_dir.join("src/main.rs").is_file())
+                    || crate_dir.join(format!("src/bin/{name}.rs")).is_file()
+                    || crate_dir.join(format!("src/bin/{name}/main.rs")).is_file();
+                if found {
+                    has_any_target = true;
+                } else {
+                    missing_explicit.push(format!(
+                        "can't find `{name}` bin at `src/bin/{name}.rs` or `src/bin/{name}/main.rs`"
+                    ));
+                }
+            }
+        }
+    }
+
+    for (section, subdir) in [
+        ("example", "examples"),
+        ("test", "tests"),
+        ("bench", "benches"),
+    ] {
+        if let Some(items) = table.get(section).and_then(toml::Value::as_array) {
+            for item_tbl in items.iter().filter_map(toml::Value::as_table) {
+                if item_tbl.get("path").and_then(toml::Value::as_str).is_some() {
+                    has_any_target = true;
+                } else if let Some(name) = item_tbl.get("name").and_then(toml::Value::as_str)
+                    && (crate_dir.join(format!("{subdir}/{name}.rs")).is_file()
+                        || crate_dir.join(format!("{subdir}/{name}/main.rs")).is_file())
+                {
+                    has_any_target = true;
+                }
+            }
+        }
+    }
+
+    if !has_any_target && autolib && crate_dir.join("src/lib.rs").is_file() {
+        has_any_target = true;
+    }
+    if !has_any_target
+        && autobins
+        && (crate_dir.join("src/main.rs").is_file()
+            || dir_has_auto_rs_target(&crate_dir.join("src/bin")))
+    {
+        has_any_target = true;
+    }
+    if !has_any_target && autoexamples && dir_has_auto_rs_target(&crate_dir.join("examples")) {
+        has_any_target = true;
+    }
+    if !has_any_target && autotests && dir_has_auto_rs_target(&crate_dir.join("tests")) {
+        has_any_target = true;
+    }
+    if !has_any_target && autobenches && dir_has_auto_rs_target(&crate_dir.join("benches")) {
+        has_any_target = true;
+    }
+
+    pkg_obs.missing_explicit_targets = missing_explicit;
+    pkg_obs.missing_cargo_target = !has_any_target;
 }
 
 fn table_like_matches_external_pinned(
@@ -2406,13 +2630,17 @@ fn table_like_matches_external_pinned(
     if !source_matches {
         return false;
     }
+    if tbl.contains_key("default_features") {
+        return false;
+    }
     if !default_features {
-        if tbl.contains_key("default_features") {
-            return false;
-        }
         if tbl.get("default-features").and_then(|x| x.as_bool()) != Some(false) {
             return false;
         }
+    } else if let Some(existing_df) = tbl.get("default-features")
+        && existing_df.as_bool() != Some(true)
+    {
+        return false;
     }
     true
 }
@@ -2473,10 +2701,10 @@ fn update_table_like_external_pinned(
             tbl.remove(k);
         }
     }
-    // Keep `default-features = false` (removing any legacy underscore spelling so
-    // both spellings are never emitted simultaneously).
+    // Keep `default-features` synchronized with the manifest in BOTH directions
+    // (removing any legacy underscore spelling so both spellings are never emitted).
+    tbl.remove("default_features");
     if !default_features {
-        tbl.remove("default_features");
         if tbl.get("default-features").and_then(|x| x.as_bool()) != Some(false) {
             if let Some(existing_item) = tbl.get_mut("default-features") {
                 if let Some(existing_val) = existing_item.as_value_mut() {
@@ -2491,6 +2719,8 @@ fn update_table_like_external_pinned(
                 tbl.insert("default-features", toml_edit::value(false));
             }
         }
+    } else if tbl.get("default-features").and_then(|x| x.as_bool()) != Some(true) {
+        tbl.remove("default-features");
     }
 }
 
@@ -2637,6 +2867,7 @@ fn parse_workspace_dep_observed(v: &toml::Value) -> WorkspaceDepObserved {
             let registry_index =
                 opt_str_alias_field(tbl, "registry-index", "registry_index", &mut invalid_keys);
             let package_alias = opt_str_field(tbl, "package", &mut invalid_keys);
+            let uses_underscore_default_features = tbl.contains_key("default_features");
             let default_features = opt_bool_alias_field(
                 tbl,
                 "default-features",
@@ -2685,6 +2916,7 @@ fn parse_workspace_dep_observed(v: &toml::Value) -> WorkspaceDepObserved {
                 registry_index,
                 package_alias,
                 default_features,
+                uses_underscore_default_features,
                 features,
                 has_features_key,
                 extra_keys,
@@ -3192,47 +3424,15 @@ fn expand_workspace_member_globs(
     })
 }
 
-/// Resolves a filesystem symlink to its canonical, mount-case-aware target path string.
-///
-/// Works BOTH when the symlink target already exists (via `fs::canonicalize`) AND when it points
-/// to a not-yet-created path underneath an existing directory (via `fs::read_link` + lexical
-/// normalization + canonicalizing the deepest existing ancestor).
-fn resolve_symlink_target_canonical_path(symlink_path: &Path) -> Option<String> {
-    if let Ok(canon) = fs::canonicalize(symlink_path) {
-        let case_insensitive = is_case_insensitive_mount(&canon);
-        let mut s = canon.to_string_lossy().replace('\\', "/");
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        if case_insensitive {
-            s = s.to_lowercase();
-        }
-        return Some(s);
-    }
+#[derive(Debug, Eq, PartialEq)]
+enum SymlinkResolution {
+    Resolved(String),
+    LoopOrLimit,
+    Unreadable,
+}
 
-    let raw_target = fs::read_link(symlink_path).ok()?;
-    let combined = if raw_target.is_absolute() {
-        raw_target
-    } else {
-        symlink_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(raw_target)
-    };
-    let mut normalized = PathBuf::new();
-    for comp in combined.components() {
-        match comp {
-            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
-            std::path::Component::RootDir => normalized.push(Path::new("/")),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            std::path::Component::Normal(seg) => normalized.push(seg),
-        }
-    }
-
-    let mut cur = normalized.as_path();
+fn format_canonical_mount_path(path: &Path) -> String {
+    let mut cur = path;
     let mut tail_rev: Vec<String> = Vec::new();
     let canon_anc = loop {
         match fs::canonicalize(cur) {
@@ -3263,12 +3463,103 @@ fn resolve_symlink_target_canonical_path(symlink_path: &Path) -> Option<String> 
     if case_insensitive {
         s = s.to_lowercase();
     }
-    Some(s)
+    s
+}
+
+/// Resolves a filesystem symlink to its canonical, mount-case-aware target path string.
+///
+/// Works BOTH when the symlink target already exists (via `fs::canonicalize`) AND across
+/// multi-hop symlink chains targeting not-yet-created paths (e.g. `packages/ptr -> ../bridge
+/// -> sdk/crates/shared`) by resolving symlink hops component-by-component up to
+/// `MAX_SYMLINK_HOPS`.
+fn resolve_symlink_target_canonical_path(symlink_path: &Path) -> SymlinkResolution {
+    if let Ok(canon) = fs::canonicalize(symlink_path) {
+        return SymlinkResolution::Resolved(format_canonical_mount_path(&canon));
+    }
+
+    let abs_start = if symlink_path.is_absolute() {
+        symlink_path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(symlink_path)
+    } else {
+        symlink_path.to_path_buf()
+    };
+
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let mut resolved = PathBuf::new();
+    for comp in abs_start.components() {
+        match comp {
+            std::path::Component::Prefix(p) => pending.push_back(p.as_os_str().to_os_string()),
+            std::path::Component::RootDir => pending.push_back(std::ffi::OsString::from("/")),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => pending.push_back(std::ffi::OsString::from("..")),
+            std::path::Component::Normal(seg) => pending.push_back(seg.to_os_string()),
+        }
+    }
+
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        if part == "/" {
+            resolved.clear();
+            resolved.push(Path::new("/"));
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(&part);
+        if let Ok(meta) = fs::symlink_metadata(&resolved)
+            && meta.file_type().is_symlink()
+        {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return SymlinkResolution::LoopOrLimit;
+            }
+            let Ok(target) = fs::read_link(&resolved) else {
+                return SymlinkResolution::Unreadable;
+            };
+            if target.is_absolute() {
+                resolved.clear();
+            } else {
+                resolved.pop();
+            }
+            let mut target_parts: Vec<std::ffi::OsString> = Vec::new();
+            for comp in target.components() {
+                match comp {
+                    std::path::Component::Prefix(p) => {
+                        target_parts.push(p.as_os_str().to_os_string())
+                    }
+                    std::path::Component::RootDir => {
+                        target_parts.push(std::ffi::OsString::from("/"))
+                    }
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        target_parts.push(std::ffi::OsString::from(".."))
+                    }
+                    std::path::Component::Normal(seg) => target_parts.push(seg.to_os_string()),
+                }
+            }
+            for seg in target_parts.into_iter().rev() {
+                pending.push_front(seg);
+            }
+        }
+    }
+
+    if hops == 0 {
+        return SymlinkResolution::Unreadable;
+    }
+    SymlinkResolution::Resolved(format_canonical_mount_path(&resolved))
 }
 
 /// Walks an enclosing ancestor workspace's non-excluded `members` / `default-members` literal
-/// entries and glob prefixes (bounded by `VisitBudget` and walk limits) to detect any in-repo
-/// symlink along a pattern prefix that resolves into, aliases, or contains `child_ws_phys`.
+/// entries and glob prefixes (including unexcluded child workspace subtrees, bounded by
+/// `VisitBudget` and walk limits) to detect any in-repo symlink (including multi-hop chains
+/// pointing to not-yet-created targets) along a pattern prefix that resolves into, aliases,
+/// or contains `child_ws_phys`.
 #[allow(clippy::too_many_arguments)]
 fn detect_ancestor_symlink_aliases(
     anc_dir: &Path,
@@ -3300,12 +3591,23 @@ fn detect_ancestor_symlink_aliases(
         }
         if let Some(sym_rel) = first_symlink_component_in_dir(anc_dir, lit, false) {
             let sym_path = anc_dir.join(&sym_rel);
-            if let Some(sym_canon) = resolve_symlink_target_canonical_path(&sym_path)
-                && managed_crate_paths_overlap_normalized(&sym_canon, &child_ws_phys.canonical_path)
-            {
-                conflicts.insert(format!(
-                    "symlink '{sym_rel}' along literal pattern '{lit}' aliases child workspace '{child_ws_root}'"
-                ));
+            match resolve_symlink_target_canonical_path(&sym_path) {
+                SymlinkResolution::Resolved(sym_canon)
+                    if managed_crate_paths_overlap_normalized(
+                        &sym_canon,
+                        &child_ws_phys.canonical_path,
+                    ) =>
+                {
+                    conflicts.insert(format!(
+                        "symlink '{sym_rel}' along literal pattern '{lit}' aliases child workspace '{child_ws_root}'"
+                    ));
+                }
+                SymlinkResolution::LoopOrLimit => {
+                    conflicts.insert(format!(
+                        "symlink '{sym_rel}' along literal pattern '{lit}' exceeded symlink hop limit ({MAX_SYMLINK_HOPS})"
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -3314,7 +3616,9 @@ fn detect_ancestor_symlink_aliases(
         return conflicts.into_iter().collect();
     }
 
-    // 2. Bounded prefix walk across non-excluded ancestor `members` and `default-members` globs.
+    // 2. Bounded prefix walk across non-excluded ancestor `members` and `default-members` globs
+    //    (descending into unexcluded child workspace subtrees as well, e.g. `sdk/modules -> crates`
+    //    under `*/modules/*`, while respecting parent `exclude = ["sdk"]`).
     let mut stack: Vec<(PathBuf, Vec<String>, usize)> =
         vec![(anc_dir.to_path_buf(), Vec::new(), 0)];
     let mut visited_dirs = 0usize;
@@ -3396,38 +3700,31 @@ fn detect_ancestor_symlink_aliases(
                 let active_member_sym = !excluded_in_anc && member_glob_hits_or_prefixes;
                 let active_default_sym = default_glob_hits_or_prefixes
                     && !(excluded_in_anc && member_glob_hits_or_prefixes);
-                if (active_member_sym || active_default_sym)
-                    && let Some(sym_canon) = resolve_symlink_target_canonical_path(&child_path)
-                    && managed_crate_paths_overlap_normalized(
-                        &sym_canon,
-                        &child_ws_phys.canonical_path,
-                    )
-                {
-                    conflicts.insert(format!(
-                        "symlink '{child_rel}' aliases child workspace '{child_ws_root}' along ancestor glob prefix"
-                    ));
+                if active_member_sym || active_default_sym {
+                    match resolve_symlink_target_canonical_path(&child_path) {
+                        SymlinkResolution::Resolved(sym_canon)
+                            if managed_crate_paths_overlap_normalized(
+                                &sym_canon,
+                                &child_ws_phys.canonical_path,
+                            ) =>
+                        {
+                            conflicts.insert(format!(
+                                "symlink '{child_rel}' aliases child workspace '{child_ws_root}' along ancestor glob prefix"
+                            ));
+                        }
+                        SymlinkResolution::LoopOrLimit => {
+                            conflicts.insert(format!(
+                                "symlink '{child_rel}' along ancestor glob prefix exceeded symlink hop limit ({MAX_SYMLINK_HOPS})"
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
                 continue;
             }
 
             if !file_type.is_dir() {
                 continue;
-            }
-
-            // Never descend into the child workspace directory itself here; direct child
-            // captures are validated directly against `child_rel_in_ancestor` paths.
-            if let Ok(canon_child) = fs::canonicalize(&child_path) {
-                let case_insensitive = is_case_insensitive_mount(&canon_child);
-                let mut child_str = canon_child.to_string_lossy().replace('\\', "/");
-                while child_str.len() > 1 && child_str.ends_with('/') {
-                    child_str.pop();
-                }
-                if case_insensitive {
-                    child_str = child_str.to_lowercase();
-                }
-                if child_str == child_ws_phys.canonical_path {
-                    continue;
-                }
             }
 
             let has_literal_descendant = anc_literal_members
@@ -3439,7 +3736,11 @@ fn detect_ancestor_symlink_aliases(
                     .any(|g| g.can_match_descendant(&seg_refs));
             let can_descend_default = anc_default_member_globs
                 .iter()
-                .any(|g| g.can_match_descendant(&seg_refs));
+                .any(|g| g.can_match_descendant(&seg_refs))
+                && !(excluded_in_anc
+                    && anc_member_globs
+                        .iter()
+                        .any(|g| g.can_match_descendant(&seg_refs)));
             if can_descend_member || can_descend_default {
                 stack.push((child_path, child_segs, depth + 1));
             }
@@ -3654,6 +3955,9 @@ fn parse_crate_package_and_edges_checked(
                     inherited_package_fields,
                     invalid_workspace_fields,
                     lints_workspace: false,
+                    deprecated_2024_dep_tables: Vec::new(),
+                    missing_cargo_target: false,
+                    missing_explicit_targets: Vec::new(),
                 },
             )
         }
@@ -3663,7 +3967,7 @@ fn parse_crate_package_and_edges_checked(
         match lints_val.as_table() {
             Some(lints_tbl) => {
                 if let Some(ws_flag) = lints_tbl.get("workspace") {
-                    if ws_flag == &toml::Value::Boolean(true) {
+                    if ws_flag == &toml::Value::Boolean(true) && lints_tbl.len() == 1 {
                         pkg_obs.lints_workspace = true;
                     } else {
                         pkg_obs.invalid_workspace_fields.push("lints".to_string());
@@ -3677,14 +3981,21 @@ fn parse_crate_package_and_edges_checked(
     }
 
     let mut edges = Vec::new();
-    collect_dep_sections(table, None, &mut edges);
+    let mut deprecated_2024_dep_tables = Vec::new();
+    collect_dep_sections(table, None, &mut edges, &mut deprecated_2024_dep_tables);
     if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
         for (cfg, cfg_val) in targets {
             if let Some(tbl) = cfg_val.as_table() {
-                collect_dep_sections(tbl, Some(cfg.clone()), &mut edges);
+                collect_dep_sections(
+                    tbl,
+                    Some(cfg.clone()),
+                    &mut edges,
+                    &mut deprecated_2024_dep_tables,
+                );
             }
         }
     }
+    pkg_obs.deprecated_2024_dep_tables = deprecated_2024_dep_tables;
     (has_package, pkg_obs, edges, errors)
 }
 
@@ -3692,16 +4003,24 @@ fn collect_dep_sections(
     table: &toml::Table,
     target_cfg: Option<String>,
     out: &mut Vec<CrateDepObserved>,
+    deprecated_2024_dep_tables: &mut Vec<String>,
 ) {
     let sections = [
-        ("dependencies", CrateDepKind::Normal),
-        ("build-dependencies", CrateDepKind::Build),
-        ("build_dependencies", CrateDepKind::Build),
-        ("dev-dependencies", CrateDepKind::Dev),
-        ("dev_dependencies", CrateDepKind::Dev),
+        ("dependencies", CrateDepKind::Normal, false),
+        ("build-dependencies", CrateDepKind::Build, false),
+        ("build_dependencies", CrateDepKind::Build, true),
+        ("dev-dependencies", CrateDepKind::Dev, false),
+        ("dev_dependencies", CrateDepKind::Dev, true),
     ];
-    for (section_key, kind) in sections {
+    for (section_key, kind, is_deprecated_2024) in sections {
         if let Some(deps) = table.get(section_key).and_then(toml::Value::as_table) {
+            if is_deprecated_2024 {
+                let label = match &target_cfg {
+                    Some(cfg) => format!("target.'{cfg}'.{section_key}"),
+                    None => section_key.to_string(),
+                };
+                deprecated_2024_dep_tables.push(label);
+            }
             collect_observed_crate_edges(deps, kind, target_cfg.clone(), out);
         }
     }
@@ -3750,6 +4069,7 @@ fn collect_observed_crate_edges(
                 let registry_index =
                     opt_str_alias_field(tbl, "registry-index", "registry_index", &mut invalid_keys);
                 let package_alias = opt_str_field(tbl, "package", &mut invalid_keys);
+                let uses_underscore_default_features = tbl.contains_key("default_features");
                 let default_features = opt_bool_alias_field(
                     tbl,
                     "default-features",
@@ -3795,6 +4115,7 @@ fn collect_observed_crate_edges(
                     registry_index,
                     package_alias,
                     default_features,
+                    uses_underscore_default_features,
                     features,
                     target_cfg: target_cfg.clone(),
                     extra_keys,
@@ -3846,6 +4167,7 @@ fn upsert_crate_dep_edge(deps: &mut toml_edit::Table, edge: &CrateDepEdgeSpec) {
 fn inspect_crate_manifest(
     path: &std::path::Path,
     ws_aliases: &BTreeMap<String, String>,
+    ws_path_keys: &BTreeSet<String>,
 ) -> (Option<String>, Vec<String>) {
     let Ok(raw) = fs::read_to_string(path) else {
         return (None, vec![]);
@@ -3868,16 +4190,26 @@ fn inspect_crate_manifest(
                 .and_then(|t| t.get("workspace"))
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(false);
-            let resolved = v
-                .as_table()
-                .and_then(|t| t.get("package"))
-                .and_then(toml::Value::as_str)
-                .map(str::to_string)
-                .or_else(|| uses_workspace.then(|| ws_aliases.get(k).cloned()).flatten())
-                .unwrap_or_else(|| k.clone())
-                .replace('_', "-");
-            let is_local_shared = resolved.starts_with("shared-")
-                || v.as_table().is_some_and(|t| t.contains_key("path"));
+            // When `workspace = true` is set, Cargo ignores member-level `package` and `path`
+            // overrides and resolves both strictly from `[workspace.dependencies.<key>]`.
+            let (resolved, has_effective_path) = if uses_workspace {
+                let pkg = ws_aliases
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| k.clone())
+                    .replace('_', "-");
+                (pkg, ws_path_keys.contains(k))
+            } else {
+                let pkg = v
+                    .as_table()
+                    .and_then(|t| t.get("package"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| k.clone())
+                    .replace('_', "-");
+                (pkg, v.as_table().is_some_and(|t| t.contains_key("path")))
+            };
+            let is_local_shared = resolved.starts_with("shared-") || has_effective_path;
             if !is_local_shared && resolved != "thiserror" {
                 externals.push(resolved);
             }
@@ -4202,8 +4534,9 @@ mod tests {
         let mut ws_aliases = BTreeMap::new();
         ws_aliases.insert("log".to_string(), "tracing".to_string());
         ws_aliases.insert("ws_log".to_string(), "tracing".to_string());
+        let ws_path_keys = BTreeSet::new();
 
-        let (_, externals) = inspect_crate_manifest(&manifest, &ws_aliases);
+        let (_, externals) = inspect_crate_manifest(&manifest, &ws_aliases, &ws_path_keys);
         assert!(
             externals.iter().any(|e| e == "log"),
             "direct `log = \"0.4\"` MUST resolve to `log`, not workspace alias `tracing`: {externals:?}"

@@ -20,7 +20,7 @@ use crate::validation::{
     resolve_expected_notice_sha256, validate_all_workspace_inheritance,
     validate_all_workspace_package_collisions, validate_cargo_git_url,
     validate_copy_mode_no_stale_external_pin, validate_effective_workspace_msrv,
-    validate_enclosing_ancestor_workspace_captures, validate_generated_crate_file_mappings,
+    validate_enclosing_ancestor_workspace_captures_scoped, validate_generated_crate_file_mappings,
     validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
     validate_local_workspace_dep, validate_lock_managed_path_overlaps,
     validate_managed_package_name_collisions, validate_missing_workspace_dependencies,
@@ -29,10 +29,11 @@ use crate::validation::{
     validate_workspace_default_members, validate_workspace_package_edition,
 };
 use blocks_domain::model::{
-    BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, WorkspaceLocalView,
-    check_path_component_hygiene, join_workspace_rel_path, normalize_repo_rel_path,
-    normalize_workspace_root,
+    BlockManifest, BlocksLock, CopyMapping, CopySource, InstallMode, LockedBlock,
+    WorkspaceLocalView, check_path_component_hygiene, join_workspace_rel_path,
+    normalize_repo_rel_path, normalize_workspace_root,
 };
+use blocks_domain::semver::Version;
 use shared_kernel_domain::error::Result;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,7 +122,11 @@ pub fn verify_workspace_with_options(
     let mut wiring_cache: BTreeMap<PhysicalPathKey, (String, WorkspaceWiringSnapshot)> =
         BTreeMap::new();
     let mut shared_ws_emitted_roots: BTreeSet<PhysicalPathKey> = BTreeSet::new();
+    let mut shared_ws_ancestor_root_issue_counts: BTreeMap<PhysicalPathKey, usize> =
+        BTreeMap::new();
     let mut local_owners_cache: BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView> =
+        BTreeMap::new();
+    let mut manifest_cache: BTreeMap<String, std::result::Result<BlockManifest, String>> =
         BTreeMap::new();
     let mut ok = true;
 
@@ -182,7 +187,14 @@ pub fn verify_workspace_with_options(
         // 1. Load authoritative catalog manifest & verify bundle integrity + lock identity parity.
         let require_dist = require_cached_distribution
             && (locked.mode == InstallMode::Copy || !locked.used_kernel_port);
-        let loaded_manifest = catalog.load_manifest(&locked.id);
+        if !manifest_cache.contains_key(&locked.id) {
+            let res = catalog.load_manifest(&locked.id).map_err(|e| e.to_string());
+            manifest_cache.insert(locked.id.clone(), res);
+        }
+        let loaded_manifest = manifest_cache
+            .get(&locked.id)
+            .expect("manifest cached above")
+            .clone();
 
         let (catalog_integrity_ok, catalog_note, manifest_opt) = match loaded_manifest {
             Ok(manifest) => {
@@ -199,7 +211,14 @@ pub fn verify_workspace_with_options(
                     Err(err) => (false, Some(err.to_string()), Some(manifest)),
                 }
             }
-            Err(err) => (false, Some(err.to_string()), None),
+            Err(err) => {
+                if locked.manifest_sha256.is_empty() {
+                    wiring_issues.push(format!(
+                        "unbound_manifest_digest: blocks.lock.toml entry '{lock_key}' is missing manifest_sha256"
+                    ));
+                }
+                (false, Some(err), None)
+            }
         };
 
         // Reuse ONE scanned workspace snapshot per valid physical workspace root.
@@ -353,6 +372,86 @@ pub fn verify_workspace_with_options(
             }
         }
 
+        // 2b. Verify every transitively required `requires_blocks` dependency exists in
+        //     `.hachi/blocks.lock.toml` with the SAME `target` AND the SAME physical
+        //     `workspace_root`.
+        if let Some(manifest) = &manifest_opt
+            && !manifest.requires_blocks.is_empty()
+        {
+            let mut visited_reqs: BTreeSet<String> = BTreeSet::new();
+            visited_reqs.insert(manifest.id.clone());
+            let mut req_queue: std::collections::VecDeque<String> =
+                manifest.requires_blocks.iter().cloned().collect();
+            while let Some(req_id) = req_queue.pop_front() {
+                if !visited_reqs.insert(req_id.clone()) {
+                    continue;
+                }
+                let req_key = BlocksLock::key(&locked.target, &req_id);
+                match lock.blocks.get(&req_key) {
+                    None => {
+                        wiring_issues.push(format!(
+                            "blocks.lock.toml is missing required dependency block '{req_id}' (key '{req_key}') transitively required by '{}' for target '{}'",
+                            locked.id, locked.target
+                        ));
+                    }
+                    Some(req_locked) => {
+                        if req_locked.target != locked.target {
+                            wiring_issues.push(format!(
+                                "required dependency block '{req_id}' ('{req_key}') has target '{}' != expected '{}'",
+                                req_locked.target, locked.target
+                            ));
+                        }
+                        if let Some((_, ws_phys)) = &valid_ws_info {
+                            let req_ws_valid = !req_locked.workspace_root.is_empty()
+                                && check_path_component_hygiene(&req_locked.workspace_root).is_ok()
+                                && !req_locked.workspace_root.contains('\\')
+                                && !req_locked.workspace_root.starts_with('/')
+                                && !req_locked.workspace_root.split('/').any(|seg| seg == "..");
+                            if !req_ws_valid {
+                                wiring_issues.push(format!(
+                                    "required dependency block '{req_id}' ('{req_key}') has invalid workspace_root '{}'",
+                                    req_locked.workspace_root
+                                ));
+                            } else {
+                                let req_ws_norm =
+                                    normalize_workspace_root(&req_locked.workspace_root);
+                                let req_ws_phys =
+                                    workspace.resolve_physical_path_key(&req_ws_norm)?;
+                                if !req_ws_phys.same_target(ws_phys) {
+                                    wiring_issues.push(format!(
+                                        "required dependency block '{req_id}' ('{req_key}') is bound to workspace_root '{}' which does not match '{}' physical workspace_root '{}'",
+                                        req_locked.workspace_root,
+                                        locked.id,
+                                        locked.workspace_root
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !manifest_cache.contains_key(&req_id) {
+                    let res = catalog.load_manifest(&req_id).map_err(|e| e.to_string());
+                    manifest_cache.insert(req_id.clone(), res);
+                }
+                match manifest_cache.get(&req_id) {
+                    Some(Ok(req_manifest)) => {
+                        for transitive in &req_manifest.requires_blocks {
+                            if !visited_reqs.contains(transitive) {
+                                req_queue.push_back(transitive.clone());
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        wiring_issues.push(format!(
+                            "unable to load catalog manifest for required dependency block '{req_id}' of '{}': {err}",
+                            locked.id
+                        ));
+                    }
+                    None => {}
+                }
+            }
+        }
+
         // 3. Strict independently-derived live Cargo.toml (workspace, local/kernel/external deps,
         //    build-dependencies, cycle graph, package inheritance, crate edges) &
         //    dependency-owners.toml verification (strictly for valid workspace roots)!
@@ -366,6 +465,7 @@ pub fn verify_workspace_with_options(
                 wiring,
                 &owned_files,
                 &mut shared_ws_emitted_roots,
+                &mut shared_ws_ancestor_root_issue_counts,
                 &mut local_owners_cache,
                 &mut wiring_issues,
             )?;
@@ -505,24 +605,39 @@ fn verify_lock_identity_against_manifest(
             locked.id, manifest.id
         ));
     }
+    if let Err(err) = Version::parse_semver(&locked.version) {
+        errs.push(format!(
+            "lock version '{}' for '{}' is not a valid SemVer 2.0.0 version: {err}",
+            locked.version, manifest.id
+        ));
+    }
+    if let Err(err) = Version::parse_semver(&manifest.version) {
+        errs.push(format!(
+            "catalog version '{}' for '{}' is not a valid SemVer 2.0.0 version: {err}",
+            manifest.version, manifest.id
+        ));
+    }
     if locked.version != manifest.version {
         errs.push(format!(
             "lock version '{}' != catalog version '{}' for '{}'",
             locked.version, manifest.version, manifest.id
         ));
     }
-    if !locked.manifest_sha256.is_empty() {
-        if !is_valid_sha256_hex(&locked.manifest_sha256) {
-            errs.push(format!(
-                "lock manifest_sha256 '{}' for '{}' is not a valid SHA-256 hex digest",
-                locked.manifest_sha256, manifest.id
-            ));
-        } else if locked.manifest_sha256 != manifest.manifest_sha256 {
-            errs.push(format!(
-                "lock manifest_sha256 '{}' != catalog manifest_sha256 '{}' for '{}' (catalog manifest changed or mismatched overlay)",
-                locked.manifest_sha256, manifest.manifest_sha256, manifest.id
-            ));
-        }
+    if locked.manifest_sha256.is_empty() {
+        errs.push(format!(
+            "unbound_manifest_digest: lock entry for '{}' is missing manifest_sha256; reinstall or rebind explicitly against the active catalog",
+            manifest.id
+        ));
+    } else if !is_valid_sha256_hex(&locked.manifest_sha256) {
+        errs.push(format!(
+            "lock manifest_sha256 '{}' for '{}' is not a valid SHA-256 hex digest",
+            locked.manifest_sha256, manifest.id
+        ));
+    } else if locked.manifest_sha256 != manifest.manifest_sha256 {
+        errs.push(format!(
+            "lock manifest_sha256 '{}' != catalog manifest_sha256 '{}' for '{}' (catalog manifest changed or mismatched overlay)",
+            locked.manifest_sha256, manifest.manifest_sha256, manifest.id
+        ));
     }
     if locked.capability != manifest.capability {
         errs.push(format!(
@@ -664,6 +779,20 @@ fn verify_lock_identity_against_manifest(
                     errs.push(format!(
                         "lock reference_package '{:?}' != catalog '{}'",
                         locked.reference_package, spec.package_name
+                    ));
+                }
+                if let Err(err) = Version::parse_semver(&spec.package_version) {
+                    errs.push(format!(
+                        "catalog [reference].package_version '{}' for '{}' is not valid SemVer 2.0.0: {err}",
+                        spec.package_version, manifest.id
+                    ));
+                }
+                if let Some(lv) = locked.reference_version.as_deref()
+                    && let Err(err) = Version::parse_semver(lv)
+                {
+                    errs.push(format!(
+                        "lock reference_version '{lv}' for '{}' is not valid SemVer 2.0.0: {err}",
+                        manifest.id
                     ));
                 }
                 if locked.reference_version.as_deref() != Some(spec.package_version.as_str()) {
@@ -927,6 +1056,7 @@ fn verify_live_workspace_wiring(
     wiring: &WorkspaceWiringSnapshot,
     owned_files: &BTreeSet<String>,
     shared_ws_emitted_roots: &mut BTreeSet<PhysicalPathKey>,
+    shared_ws_ancestor_root_issue_counts: &mut BTreeMap<PhysicalPathKey, usize>,
     local_owners_cache: &mut BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView>,
     wiring_issues: &mut Vec<String>,
 ) -> Result<()> {
@@ -955,14 +1085,34 @@ fn verify_live_workspace_wiring(
             ));
         }
     }
-    for (_, message) in validate_missing_workspace_dependencies(ws_root, wiring) {
-        wiring_issues.push(message);
+    let missing_ws_deps = validate_missing_workspace_dependencies(ws_root, wiring);
+    if !missing_ws_deps.is_empty() {
+        if first_row_for_ws {
+            for (_, message) in missing_ws_deps {
+                wiring_issues.push(message);
+            }
+        } else {
+            wiring_issues.push(format!(
+                "missing inherited [workspace.dependencies] in shared workspace '{ws_root}' ({} diagnostic(s) reported above)",
+                missing_ws_deps.len()
+            ));
+        }
     }
     wiring_issues.extend(validate_workspace_package_edition(
         ws_root, &locked.id, wiring,
     ));
-    for (_, message) in validate_unmatched_workspace_member_globs(ws_root, wiring, &[]) {
-        wiring_issues.push(message);
+    let unmatched_globs = validate_unmatched_workspace_member_globs(ws_root, wiring, &[]);
+    if !unmatched_globs.is_empty() {
+        if first_row_for_ws {
+            for (_, message) in unmatched_globs {
+                wiring_issues.push(message);
+            }
+        } else {
+            wiring_issues.push(format!(
+                "unmatched [workspace].members glob(s) in shared workspace '{ws_root}' ({} diagnostic(s) reported above)",
+                unmatched_globs.len()
+            ));
+        }
     }
 
     // Shared workspace-wide validators emitted in full ONCE per physical workspace root,
@@ -1046,6 +1196,28 @@ fn verify_live_workspace_wiring(
     // `[workspace].members` or `[workspace].default-members` (or unparsed ancestor patterns /
     // symlink aliases).
     if !wiring.ancestor_workspaces.is_empty() {
+        if first_row_for_ws {
+            let ws_level_issues = validate_enclosing_ancestor_workspace_captures_scoped(
+                ws_root,
+                wiring,
+                &BTreeSet::new(),
+                &locked.id,
+                true,
+            );
+            if !ws_level_issues.is_empty() {
+                shared_ws_ancestor_root_issue_counts.insert(ws_phys.clone(), ws_level_issues.len());
+                for (_, message) in ws_level_issues {
+                    wiring_issues.push(message);
+                }
+            }
+        } else if let Some(&ws_level_count) = shared_ws_ancestor_root_issue_counts.get(ws_phys)
+            && ws_level_count > 0
+        {
+            wiring_issues.push(format!(
+                "enclosing ancestor workspace conflict in shared workspace '{ws_root}' ({ws_level_count} diagnostic(s) reported above)"
+            ));
+        }
+
         let mut managed_member_paths: Vec<String> = expected_members
             .iter()
             .map(|(m, _)| m.clone())
@@ -1057,11 +1229,12 @@ fn verify_live_workspace_wiring(
         let managed_file_paths: Vec<&str> = owned_files.iter().map(String::as_str).collect();
         let (managed_dirs_in_ws, _) =
             extract_planned_dirs_and_files(ws_root, &managed_file_paths, &managed_member_paths);
-        for (_, message) in validate_enclosing_ancestor_workspace_captures(
+        for (_, message) in validate_enclosing_ancestor_workspace_captures_scoped(
             ws_root,
             wiring,
             &managed_dirs_in_ws,
             &locked.id,
+            false,
         ) {
             wiring_issues.push(message);
         }
@@ -1317,9 +1490,9 @@ fn verify_live_workspace_wiring(
                     ));
                 }
                 Some(obs) => {
-                    let expect_default_false = manifest_opt
-                        .and_then(|m| m.reference.as_ref().map(|r| !r.default_features))
-                        .unwrap_or(locked.reference_default_features == Some(false));
+                    let expected_default_features = manifest_opt
+                        .and_then(|m| m.reference.as_ref().map(|r| r.default_features))
+                        .unwrap_or_else(|| locked.reference_default_features.unwrap_or(true));
                     let expected_ver_owned: Option<String>;
                     let expected_pin = match locked.reference_source_kind.as_deref() {
                         Some("version") => {
@@ -1357,7 +1530,8 @@ fn verify_live_workspace_wiring(
                         &locked.id,
                         expected_pin,
                         None,
-                        expect_default_false,
+                        expected_default_features,
+                        None,
                         obs,
                     ));
                 }
@@ -1582,20 +1756,24 @@ pub(crate) fn verify_workspace_dependency_cycles(
             if !matches!(edge.kind, CrateDepKind::Normal | CrateDepKind::Build) {
                 continue;
             }
-            let target_dir = if let Some(rel) = edge.path.as_deref() {
+            // Cargo ignores member-level `path` when `workspace = true` is set, resolving
+            // strictly from the enclosing `[workspace.dependencies.<key>]`.
+            let target_dir = if edge.workspace {
+                if is_ws_member {
+                    wiring
+                        .workspace_dep_keys
+                        .get(&edge.key)
+                        .and_then(|obs| obs.path.as_deref())
+                        .and_then(|rel| normalize_joined_rel_path(ws_root, rel))
+                        .filter(|dir| name_by_dir.contains_key(dir))
+                } else {
+                    inherited_targets
+                        .and_then(|map| map.get(&edge.key))
+                        .cloned()
+                        .filter(|dir| name_by_dir.contains_key(dir))
+                }
+            } else if let Some(rel) = edge.path.as_deref() {
                 normalize_joined_rel_path(&src_dir, rel).filter(|dir| name_by_dir.contains_key(dir))
-            } else if edge.workspace && is_ws_member {
-                wiring
-                    .workspace_dep_keys
-                    .get(&edge.key)
-                    .and_then(|obs| obs.path.as_deref())
-                    .and_then(|rel| normalize_joined_rel_path(ws_root, rel))
-                    .filter(|dir| name_by_dir.contains_key(dir))
-            } else if edge.workspace && !is_ws_member {
-                inherited_targets
-                    .and_then(|map| map.get(&edge.key))
-                    .cloned()
-                    .filter(|dir| name_by_dir.contains_key(dir))
             } else {
                 None
             };

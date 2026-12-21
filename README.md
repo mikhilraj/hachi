@@ -444,7 +444,7 @@ Both `check` and `todo` run all 19 configuration checks and allow ten minutes by
 ### Building blocks catalog & cache setup
 
 - **Search capability tags vs. Cargo optional features:** `hachi blocks search --feature <TAG>` (and MCP `hachi_blocks_search.features`) filters catalog metadata tags declared under `entries[].features` (for example `wall-clock`, `fixed-test-clock`, `kernel-reuse`, `http`, `uds`). `hachi blocks install --feature <NAME>` (and MCP `hachi_blocks_install.features`) enables actual Cargo features declared in `[reference].optional_features` or `[reference.target_gated_features]` in `reference` mode only (passing Cargo `--feature` in `copy` mode is rejected).
-- **Local distribution cache:** Installing or verifying `copy`-mode or non-kernel port files reads verified clean-export bundles from `--cache-dir <DIR>` (or MCP `cache_dirs`), `HACHI_BLOCKS_CACHE_DIR`, or `${XDG_CACHE_HOME:-~/.cache}/hachi/catalogs/<block-id>/<rev>/` and checks every file against the manifest's SHA-256 tree digest before emitting a plan.
+- **Local distribution cache:** Installing or verifying `copy`-mode or non-kernel port files reads verified clean-export bundles from `--cache-dir <DIR>` (or MCP `cache_dirs`), `HACHI_BLOCKS_CACHE_DIR`, or `${XDG_CACHE_HOME:-~/.cache}/hachi/catalogs/` using `<block-id>-<rev>-<first16>/` (or `<block-id>-<rev>/`, `<block-id>/`, or a direct export directory passed via `--cache-dir <export-dir>`) and checks every file against the manifest's SHA-256 tree digest before emitting a plan.
 
 ### Contract ownership
 

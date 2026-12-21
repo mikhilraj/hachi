@@ -34,7 +34,7 @@ use blocks_domain::plan::{
     BlockInstallPlan, InstallConflict, PlanAction, PlannedOp, ResolvedPackagePin,
     canonical_tree_manifest, unified_diff,
 };
-use blocks_domain::semver::{compare_versions, msrv_compatible};
+use blocks_domain::semver::{Version, compare_versions, msrv_compatible};
 use shared_kernel_domain::error::{HachiError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -237,12 +237,14 @@ pub fn plan_install(
         }
     }
 
-    // Validate path hygiene of all existing lock entries AND bind EVERY retained existing lock
-    // row affecting the same physical `workspace_root` to its exact catalog manifest identity
-    // (version + manifest_sha256 + provenance digests) BEFORE planning or writing, while also
-    // refusing silent stock-catalog fallbacks when `--extra-catalog` is omitted.
+    // Validate path hygiene, unbound manifest digests, AND single-winner catalog identity
+    // coherence across ALL existing lock rows in ALL workspace roots (not just the touched root!)
+    // BEFORE planning or writing. This ensures two workspace roots can never end up bound to
+    // conflicting versions or policies of the same block ID under the active single-winner
+    // catalog resolver, and prevents silent policy fallback on missing `manifest_sha256` or
+    // omitted `--extra-catalog`.
     let ws_physical_key = workspace.resolve_physical_path_key(&ws_root)?;
-    let mut affected_lock_manifests: BTreeMap<String, BlockManifest> = BTreeMap::new();
+    let mut lock_manifests: BTreeMap<String, BlockManifest> = BTreeMap::new();
     let mut ownership_by_key: BTreeMap<String, LockOwnership> = BTreeMap::new();
     for (k, locked) in &existing_lock.blocks {
         let hygiene_issues = validate_locked_paths_hygiene(k, locked);
@@ -250,79 +252,86 @@ pub fn plan_install(
             conflicts.extend(hygiene_issues);
             continue;
         }
-        let row_ws_root = normalize_workspace_root(&locked.workspace_root);
-        let row_ws_phys = workspace.resolve_physical_path_key(&row_ws_root)?;
-        if row_ws_phys.same_target(&ws_physical_key) {
-            let resolved_manifest = if let Some(m) = loaded.get(&locked.id) {
-                Some(m)
-            } else {
-                if !affected_lock_manifests.contains_key(&locked.id) {
-                    match catalog.load_manifest(&locked.id) {
-                        Ok(manifest) => {
-                            affected_lock_manifests.insert(locked.id.clone(), manifest);
-                        }
-                        Err(err) => {
-                            conflicts.push(InstallConflict {
-                                path: LOCK_REL_PATH.into(),
-                                code: "missing_lock_block_manifest".into(),
-                                message: format!(
-                                    "existing locked block '{}' in workspace '{}' cannot be loaded from active catalogs ({err}); supply the required --extra-catalog before modifying this workspace",
-                                    locked.id, locked.workspace_root
-                                ),
-                            });
-                        }
+        if locked.manifest_sha256.is_empty() || !is_valid_sha256_hex(&locked.manifest_sha256) {
+            conflicts.push(InstallConflict {
+                path: LOCK_REL_PATH.into(),
+                code: "unbound_manifest_digest".into(),
+                message: format!(
+                    "existing locked block '{k}' in workspace '{}' is missing a valid manifest_sha256 digest ('{}'); reinstall or rebind '{k}' explicitly before modifying the workspace",
+                    locked.workspace_root, locked.manifest_sha256
+                ),
+            });
+            continue;
+        }
+        let resolved_manifest = if let Some(m) = loaded.get(&locked.id) {
+            Some(m)
+        } else {
+            if !lock_manifests.contains_key(&locked.id) {
+                match catalog.load_manifest(&locked.id) {
+                    Ok(manifest) => {
+                        lock_manifests.insert(locked.id.clone(), manifest);
+                    }
+                    Err(err) => {
+                        conflicts.push(InstallConflict {
+                            path: LOCK_REL_PATH.into(),
+                            code: "missing_lock_block_manifest".into(),
+                            message: format!(
+                                "existing locked block '{}' in workspace '{}' cannot be loaded from active catalogs ({err}); supply the required --extra-catalog before modifying this workspace",
+                                locked.id, locked.workspace_root
+                            ),
+                        });
                     }
                 }
-                affected_lock_manifests.get(&locked.id)
-            };
+            }
+            lock_manifests.get(&locked.id)
+        };
 
-            if let Some(resolved) = resolved_manifest {
-                if !closure_keys.contains(k) {
-                    // Retained (non-target) existing lock row: require exact manifest identity
-                    // binding (version, manifest_sha256 when recorded, and pinned provenance
-                    // digests) so switching overlays or omitting `--extra-catalog` fails closed.
-                    if let Some(reason) = retained_manifest_identity_mismatch(locked, resolved) {
-                        conflicts.push(InstallConflict {
-                            path: LOCK_REL_PATH.into(),
-                            code: "catalog_manifest_mismatch".into(),
-                            message: format!(
-                                "retained locked block '{k}' in workspace '{}' does not match active catalog manifest for '{}': {reason}; supply the exact --extra-catalog used to install '{k}'",
-                                locked.workspace_root, locked.id
-                            ),
-                        });
-                    }
-                } else {
-                    // Targeted or transitive closure row that is already locked:
-                    // - Refuse silent fallback from an external/project-local overlay to stock
-                    //   stack catalog when `--extra-catalog` is omitted.
-                    // - Refuse silent downgrades or same-version policy drift on non-requested
-                    //   transitive dependencies.
-                    let ver_cmp = compare_versions(&resolved.version, &locked.version);
-                    let manifest_hash_changed = !locked.manifest_sha256.is_empty()
-                        && resolved.manifest_sha256 != locked.manifest_sha256;
-                    let silent_stack_fallback = locked.source_kind != CatalogSourceKind::Stack
-                        && resolved.provenance.source_kind == CatalogSourceKind::Stack
-                        && (ver_cmp == std::cmp::Ordering::Less
-                            || resolved.version != locked.version
-                            || manifest_hash_changed);
-                    let transitive_drift = locked.id != request.block_id
-                        && (ver_cmp == std::cmp::Ordering::Less
-                            || (ver_cmp == std::cmp::Ordering::Equal && manifest_hash_changed));
-                    if silent_stack_fallback || transitive_drift {
-                        conflicts.push(InstallConflict {
-                            path: LOCK_REL_PATH.into(),
-                            code: "catalog_manifest_mismatch".into(),
-                            message: format!(
-                                "locked block '{k}' ({}@{} from '{}') does not match active catalog resolution ({}@{} from '{}'); refusing silent catalog fallback or policy drift (supply the matching --extra-catalog)",
-                                locked.id,
-                                locked.version,
-                                locked.source_kind.as_str(),
-                                resolved.id,
-                                resolved.version,
-                                resolved.provenance.source_kind.as_str()
-                            ),
-                        });
-                    }
+        if let Some(resolved) = resolved_manifest {
+            if !closure_keys.contains(k) {
+                // Retained (non-target) existing lock row in ANY workspace root: require exact
+                // single-winner catalog manifest identity binding (version, manifest_sha256, and
+                // pinned provenance digests) so cross-root overlay version/policy divergence or
+                // omitting `--extra-catalog` fails closed before writes.
+                if let Some(reason) = retained_manifest_identity_mismatch(locked, resolved) {
+                    conflicts.push(InstallConflict {
+                        path: LOCK_REL_PATH.into(),
+                        code: "catalog_manifest_mismatch".into(),
+                        message: format!(
+                            "retained locked block '{k}' in workspace '{}' does not match active catalog manifest for '{}': {reason}; supply the exact --extra-catalog matching all locked blocks",
+                            locked.workspace_root, locked.id
+                        ),
+                    });
+                }
+            } else {
+                // Targeted or transitive closure row that is already locked:
+                // - Refuse silent fallback from an external/project-local overlay to stock
+                //   stack catalog when `--extra-catalog` is omitted.
+                // - Refuse silent downgrades or same-version policy drift on non-requested
+                //   transitive dependencies.
+                let ver_cmp = compare_versions(&resolved.version, &locked.version);
+                let manifest_hash_changed = resolved.manifest_sha256 != locked.manifest_sha256;
+                let silent_stack_fallback = locked.source_kind != CatalogSourceKind::Stack
+                    && resolved.provenance.source_kind == CatalogSourceKind::Stack
+                    && (ver_cmp == std::cmp::Ordering::Less
+                        || resolved.version != locked.version
+                        || manifest_hash_changed);
+                let transitive_drift = locked.id != request.block_id
+                    && (ver_cmp == std::cmp::Ordering::Less
+                        || (ver_cmp == std::cmp::Ordering::Equal && manifest_hash_changed));
+                if silent_stack_fallback || transitive_drift {
+                    conflicts.push(InstallConflict {
+                        path: LOCK_REL_PATH.into(),
+                        code: "catalog_manifest_mismatch".into(),
+                        message: format!(
+                            "locked block '{k}' ({}@{} from '{}') does not match active catalog resolution ({}@{} from '{}'); refusing silent catalog fallback or policy drift (supply the matching --extra-catalog)",
+                            locked.id,
+                            locked.version,
+                            locked.source_kind.as_str(),
+                            resolved.id,
+                            resolved.version,
+                            resolved.provenance.source_kind.as_str()
+                        ),
+                    });
                 }
             }
         }
@@ -1002,13 +1011,19 @@ pub fn plan_install(
                                 })
                             }
                         });
+                    let prev_locked_df = existing_lock
+                        .blocks
+                        .get(&lock_key)
+                        .filter(|p| p.mode == InstallMode::Reference)
+                        .and_then(|p| p.reference_default_features);
                     for message in validate_reference_workspace_dep(
                         &ws_root,
                         &spec.package_name,
                         &block.id,
                         expected_pin,
                         prev_locked_pin,
-                        !spec.default_features,
+                        spec.default_features,
+                        prev_locked_df,
                         existing_ws_dep,
                     ) {
                         conflicts.push(InstallConflict {
@@ -1477,6 +1492,101 @@ pub fn plan_install(
             }
         }
 
+        // Reject conflicting final `[workspace.dependencies]` keys BEFORE overlaying into
+        // `proposed_wiring` (e.g. a `[reference].package_name` colliding with a planned or
+        // existing local managed crate name such as `shared-clock-infrastructure` or
+        // `shared-clock-domain`, or two conflicting entries for the same dependency key).
+        let mut planned_local_dep_names: BTreeMap<String, String> = BTreeMap::new();
+        for (row_key, row_locked) in &updated_lock.blocks {
+            let row_ws_root = normalize_workspace_root(&row_locked.workspace_root);
+            let row_ws_phys = workspace.resolve_physical_path_key(&row_ws_root)?;
+            if !row_ws_phys.same_target(&ws_physical_key) {
+                continue;
+            }
+            if !row_locked.owner_package.is_empty() {
+                planned_local_dep_names.insert(
+                    row_locked.owner_package.replace('_', "-"),
+                    format!("managed crate '{}' ({row_key})", row_locked.owner_package),
+                );
+            }
+            if row_locked.used_kernel_port {
+                planned_local_dep_names.insert(
+                    "shared-kernel-domain".to_string(),
+                    format!("reused 'shared-kernel-domain' ({row_key})"),
+                );
+            } else {
+                let dom_pkg = BlockManifest::rust_package_name(&row_locked.slot, "domain");
+                if row_locked
+                    .installed_members
+                    .iter()
+                    .any(|m| m.ends_with("/domain"))
+                {
+                    planned_local_dep_names.insert(
+                        dom_pkg.replace('_', "-"),
+                        format!("managed crate '{dom_pkg}' ({row_key})"),
+                    );
+                }
+            }
+        }
+        let mut seen_ws_dep_specs: BTreeMap<String, &WorkspaceDepSpec> = BTreeMap::new();
+        let mut collided_dep_keys: BTreeSet<String> = BTreeSet::new();
+        for spec in &new_ws_deps {
+            let (dep_name, is_external) = match spec {
+                WorkspaceDepSpec::LocalPath { name, .. } => (name.as_str(), false),
+                WorkspaceDepSpec::ExternalPinned { name, .. } => (name.as_str(), true),
+            };
+            let norm_name = dep_name.replace('_', "-");
+            if is_external
+                && let Some(local_owner_desc) = planned_local_dep_names.get(&norm_name)
+                && collided_dep_keys.insert(norm_name.clone())
+            {
+                push_unique(
+                    ws_cargo_path.clone(),
+                    "workspace_dep_key_collision",
+                    format!(
+                        "{ws_cargo_path} [workspace.dependencies] key '{dep_name}' from [reference].package_name collides with {local_owner_desc}"
+                    ),
+                );
+            }
+            if let Some(&prev_spec) = seen_ws_dep_specs.get(dep_name) {
+                if prev_spec != spec && collided_dep_keys.insert(norm_name) {
+                    push_unique(
+                        ws_cargo_path.clone(),
+                        "workspace_dep_key_collision",
+                        format!(
+                            "{ws_cargo_path} [workspace.dependencies] key '{dep_name}' has conflicting planned definitions ({prev_spec:?} vs {spec:?})"
+                        ),
+                    );
+                }
+            } else {
+                seen_ws_dep_specs.insert(dep_name.to_string(), spec);
+            }
+        }
+        for (row_key, row_locked) in &updated_lock.blocks {
+            if row_locked.mode != InstallMode::Reference {
+                continue;
+            }
+            let row_ws_root = normalize_workspace_root(&row_locked.workspace_root);
+            let row_ws_phys = workspace.resolve_physical_path_key(&row_ws_root)?;
+            if !row_ws_phys.same_target(&ws_physical_key) {
+                continue;
+            }
+            if let Some(ref_pkg) = row_locked.reference_package.as_deref() {
+                let norm_ref = ref_pkg.replace('_', "-");
+                if let Some(local_owner_desc) = planned_local_dep_names.get(&norm_ref)
+                    && collided_dep_keys.insert(norm_ref)
+                {
+                    push_unique(
+                        ws_cargo_path.clone(),
+                        "workspace_dep_key_collision",
+                        format!(
+                            "{ws_cargo_path} [workspace.dependencies] reference key '{ref_pkg}' ({row_key}) collides with {local_owner_desc}"
+                        ),
+                    );
+                }
+            }
+        }
+
         let proposed_wiring = build_proposed_wiring(
             base_wiring,
             &replaced_members,
@@ -1609,7 +1719,7 @@ pub fn plan_install(
                 }
                 let row_manifest_opt = loaded
                     .get(&row_locked.id)
-                    .or_else(|| affected_lock_manifests.get(&row_locked.id));
+                    .or_else(|| lock_manifests.get(&row_locked.id));
                 let required_msrv = row_manifest_opt
                     .map(|m| m.msrv.as_str())
                     .unwrap_or(row_locked.msrv.as_str());
@@ -1644,8 +1754,8 @@ pub fn plan_install(
                     InstallMode::Reference => {
                         if let Some(ref_pkg) = row_ref_pkg.as_deref() {
                             if let Some(obs) = proposed_wiring.workspace_dep_keys.get(ref_pkg) {
-                                let expect_default_false =
-                                    row_locked.reference_default_features == Some(false);
+                                let expected_default_features =
+                                    row_locked.reference_default_features.unwrap_or(true);
                                 let expected_ver_owned: Option<String>;
                                 let expected_pin = match row_locked.reference_source_kind.as_deref()
                                 {
@@ -1675,7 +1785,8 @@ pub fn plan_install(
                                     &row_locked.id,
                                     expected_pin,
                                     None,
-                                    expect_default_false,
+                                    expected_default_features,
+                                    None,
                                     obs,
                                 ) {
                                     push_unique(
@@ -1918,6 +2029,20 @@ fn validate_block_compatibility(
             block.id
         )));
     }
+    Version::parse_semver(&block.version).map_err(|e| {
+        HachiError::InvalidManifest(format!(
+            "block '{}' declares invalid SemVer version '{}': {e}",
+            block.id, block.version
+        ))
+    })?;
+    if let Some(spec) = &block.reference {
+        Version::parse_semver(&spec.package_version).map_err(|e| {
+            HachiError::InvalidManifest(format!(
+                "block '{}' declares invalid [reference].package_version '{}': {e}",
+                block.id, spec.package_version
+            ))
+        })?;
+    }
     if !block.targets.iter().any(|t| t == &request.target) {
         return Err(HachiError::InvalidArgument(format!(
             "block '{}' does not support target '{}' (supported: {})",
@@ -2078,6 +2203,10 @@ fn push_file_op(
     });
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn retained_manifest_identity_mismatch(
     locked: &LockedBlock,
     resolved: &BlockManifest,
@@ -2088,7 +2217,7 @@ fn retained_manifest_identity_mismatch(
             locked.version, resolved.version
         ));
     }
-    if !locked.manifest_sha256.is_empty() && resolved.manifest_sha256 != locked.manifest_sha256 {
+    if resolved.manifest_sha256 != locked.manifest_sha256 {
         return Some(format!(
             "locked manifest_sha256 '{}' != active catalog manifest_sha256 '{}'",
             locked.manifest_sha256, resolved.manifest_sha256
@@ -2154,6 +2283,9 @@ fn projected_generated_crate_package(
         inherited_package_fields: inherited,
         invalid_workspace_fields: Vec::new(),
         lints_workspace: false,
+        deprecated_2024_dep_tables: Vec::new(),
+        missing_cargo_target: false,
+        missing_explicit_targets: Vec::new(),
     }
 }
 

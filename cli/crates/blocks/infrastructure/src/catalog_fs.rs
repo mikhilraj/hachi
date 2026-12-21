@@ -7,7 +7,7 @@ use blocks_domain::model::{
     ReferenceSpec, UpdatePolicy, check_path_component_hygiene, normalize_notice_path,
 };
 use blocks_domain::plan::canonical_tree_manifest;
-use blocks_domain::semver::compare_versions;
+use blocks_domain::semver::{Version, compare_versions};
 use shared_digest_infrastructure::sha256_hex;
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::Dir;
@@ -725,6 +725,12 @@ impl RawIndexEntry {
         source_kind: CatalogSourceKind,
         source_root: Option<String>,
     ) -> Result<CatalogIndexEntry> {
+        Version::parse_semver(&self.version).map_err(|e| {
+            HachiError::InvalidManifest(format!(
+                "invalid SemVer version '{}' for '{}': {e}",
+                self.version, self.id
+            ))
+        })?;
         let role = BlockRole::parse(&self.role).ok_or_else(|| {
             HachiError::InvalidManifest(format!("invalid role '{}' for '{}'", self.role, self.id))
         })?;
@@ -919,6 +925,13 @@ impl RawBlockManifest {
                 self.schema_version
             )));
         }
+        Version::parse_semver(&self.version).map_err(|e| {
+            HachiError::InvalidManifest(format!(
+                "{}: invalid SemVer version '{}': {e}",
+                path.display(),
+                self.version
+            ))
+        })?;
         let role = BlockRole::parse(&self.role).ok_or_else(|| {
             HachiError::InvalidManifest(format!("{}: invalid role '{}'", path.display(), self.role))
         })?;
@@ -1014,18 +1027,27 @@ impl RawBlockManifest {
 
         let reference = match self.reference {
             None => None,
-            Some(r) => Some(ReferenceSpec {
-                package_name: r.package_name,
-                package_version: r.package_version,
-                default_features: r.default_features,
-                optional_features: r.optional_features,
-                target_gated_features: r.target_gated_features,
-                facade_files: map_copy("reference.facade_files", r.facade_files)?,
-                kernel_facade_files: map_copy(
-                    "reference.kernel_facade_files",
-                    r.kernel_facade_files,
-                )?,
-            }),
+            Some(r) => {
+                Version::parse_semver(&r.package_version).map_err(|e| {
+                    HachiError::InvalidManifest(format!(
+                        "{}: invalid [reference].package_version '{}': {e}",
+                        path.display(),
+                        r.package_version
+                    ))
+                })?;
+                Some(ReferenceSpec {
+                    package_name: r.package_name,
+                    package_version: r.package_version,
+                    default_features: r.default_features,
+                    optional_features: r.optional_features,
+                    target_gated_features: r.target_gated_features,
+                    facade_files: map_copy("reference.facade_files", r.facade_files)?,
+                    kernel_facade_files: map_copy(
+                        "reference.kernel_facade_files",
+                        r.kernel_facade_files,
+                    )?,
+                })
+            }
         };
 
         let mut port_copy_files = Vec::with_capacity(self.port_copy_files.len());
