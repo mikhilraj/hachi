@@ -229,6 +229,24 @@ pub struct ReferenceSpec {
     pub kernel_facade_files: Vec<CopyMapping>,
 }
 
+impl ReferenceSpec {
+    /// Returns `true` when `feature` is declared in either `[reference].optional_features` or
+    /// `[reference.target_gated_features]`.
+    pub fn declares_feature(&self, feature: &str) -> bool {
+        self.optional_features.iter().any(|f| f == feature)
+            || self.target_gated_features.contains_key(feature)
+    }
+
+    /// Returns the sorted, deduplicated union of all Cargo features declared in
+    /// `[reference].optional_features` and `[reference.target_gated_features]`.
+    pub fn declared_features(&self) -> Vec<&str> {
+        let mut features: BTreeSet<&str> =
+            self.optional_features.iter().map(String::as_str).collect();
+        features.extend(self.target_gated_features.keys().map(String::as_str));
+        features.into_iter().collect()
+    }
+}
+
 /// Expected SHA-256 digest of one file in a verified tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileDigest {
@@ -756,5 +774,24 @@ mod tests {
                 "expected malformed notice_path {bad:?} to fail"
             );
         }
+    }
+
+    #[test]
+    fn reference_spec_feature_union_includes_target_gated_only_features() {
+        let mut gated = BTreeMap::new();
+        gated.insert("uds".to_string(), "cfg(unix)".to_string());
+        let spec = ReferenceSpec {
+            package_name: "hachi-network".to_string(),
+            package_version: "0.1.0".to_string(),
+            default_features: false,
+            optional_features: vec!["http".to_string()],
+            target_gated_features: gated,
+            facade_files: Vec::new(),
+            kernel_facade_files: Vec::new(),
+        };
+        assert!(spec.declares_feature("http"));
+        assert!(spec.declares_feature("uds"));
+        assert!(!spec.declares_feature("unknown"));
+        assert_eq!(spec.declared_features(), vec!["http", "uds"]);
     }
 }

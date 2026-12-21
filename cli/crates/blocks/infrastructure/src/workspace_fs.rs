@@ -2421,6 +2421,7 @@ fn has_observed_package_fields(pkg: &CratePackageObserved) -> bool {
         || pkg.edition.is_some()
         || pkg.invalid_edition
         || pkg.rust_version.is_some()
+        || pkg.invalid_rust_version
         || pkg.workspace.is_some()
         || pkg.version_workspace
         || pkg.edition_workspace
@@ -2429,7 +2430,10 @@ fn has_observed_package_fields(pkg: &CratePackageObserved) -> bool {
         || !pkg.inherited_package_fields.is_empty()
         || !pkg.invalid_workspace_fields.is_empty()
         || pkg.lints_workspace
+        || pkg.uses_deprecated_project_section
         || !pkg.deprecated_2024_dep_tables.is_empty()
+        || !pkg.deprecated_2024_target_fields.is_empty()
+        || !pkg.invalid_target_declarations.is_empty()
         || pkg.missing_cargo_target
         || !pkg.missing_explicit_targets.is_empty()
 }
@@ -2440,16 +2444,19 @@ fn parse_workspace_package_fields(pkg: &toml::Table) -> WorkspacePackageFields {
         Some(toml::Value::String(s)) => (true, Some(s.clone()), false),
         Some(_) => (true, None, true),
     };
+    let (has_rust_version, rust_version, invalid_rust_version) = match pkg.get("rust-version") {
+        None => (false, None, false),
+        Some(toml::Value::String(s)) => (true, Some(s.clone()), false),
+        Some(_) => (true, None, true),
+    };
     WorkspacePackageFields {
         has_version: pkg.contains_key("version"),
         has_edition,
         edition,
         invalid_edition,
-        has_rust_version: pkg.contains_key("rust-version"),
-        rust_version: pkg
-            .get("rust-version")
-            .and_then(toml::Value::as_str)
-            .map(str::to_string),
+        has_rust_version,
+        rust_version,
+        invalid_rust_version,
         has_license: pkg.contains_key("license"),
         defined_fields: pkg.keys().cloned().collect(),
     }
@@ -3933,6 +3940,15 @@ fn parse_crate_package_and_edges_checked(
             };
             let version_workspace = inherited_package_fields.contains("version");
             let rust_version_workspace = inherited_package_fields.contains("rust-version");
+            let (rust_version, invalid_rust_version) = if rust_version_workspace {
+                (None, false)
+            } else {
+                match pkg.get("rust-version") {
+                    None => (None, false),
+                    Some(toml::Value::String(s)) => (Some(s.clone()), false),
+                    Some(_) => (None, true),
+                }
+            };
             let license_workspace = inherited_package_fields.contains("license");
             (
                 true,
@@ -3943,10 +3959,8 @@ fn parse_crate_package_and_edges_checked(
                         .map(str::to_string),
                     edition,
                     invalid_edition,
-                    rust_version: pkg
-                        .get("rust-version")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_string),
+                    rust_version,
+                    invalid_rust_version,
                     workspace,
                     version_workspace,
                     edition_workspace,
@@ -3955,13 +3969,20 @@ fn parse_crate_package_and_edges_checked(
                     inherited_package_fields,
                     invalid_workspace_fields,
                     lints_workspace: false,
+                    uses_deprecated_project_section: table.contains_key("project"),
                     deprecated_2024_dep_tables: Vec::new(),
+                    deprecated_2024_target_fields: Vec::new(),
+                    invalid_target_declarations: Vec::new(),
                     missing_cargo_target: false,
                     missing_explicit_targets: Vec::new(),
                 },
             )
         }
     };
+
+    if has_package {
+        inspect_crate_targets_and_2024_fields(table, &mut pkg_obs);
+    }
 
     if has_package && let Some(lints_val) = table.get("lints") {
         match lints_val.as_table() {
@@ -3997,6 +4018,145 @@ fn parse_crate_package_and_edges_checked(
     }
     pkg_obs.deprecated_2024_dep_tables = deprecated_2024_dep_tables;
     (has_package, pkg_obs, edges, errors)
+}
+
+fn is_string_array(val: &toml::Value) -> bool {
+    val.as_array()
+        .is_some_and(|arr| arr.iter().all(toml::Value::is_str))
+}
+
+fn inspect_crate_targets_and_2024_fields(table: &toml::Table, pkg_obs: &mut CratePackageObserved) {
+    if let Some(lib_val) = table.get("lib") {
+        match lib_val.as_table() {
+            None => pkg_obs
+                .invalid_target_declarations
+                .push("top-level `lib` must be a TOML table ([lib])".to_string()),
+            Some(lib_tbl) => {
+                if let Some(name_val) = lib_tbl.get("name") {
+                    match name_val.as_str() {
+                        Some(s) if !s.is_empty() => {}
+                        Some(_) => pkg_obs
+                            .invalid_target_declarations
+                            .push("[lib].name must not be empty".to_string()),
+                        None => pkg_obs
+                            .invalid_target_declarations
+                            .push("[lib].name must be a TOML string".to_string()),
+                    }
+                }
+                if let Some(ct) = lib_tbl.get("crate-type")
+                    && !is_string_array(ct)
+                {
+                    pkg_obs
+                        .invalid_target_declarations
+                        .push("[lib].crate-type must be an array of strings".to_string());
+                }
+                if let Some(ct) = lib_tbl.get("crate_type") {
+                    if !is_string_array(ct) {
+                        pkg_obs
+                            .invalid_target_declarations
+                            .push("[lib].crate_type must be an array of strings".to_string());
+                    }
+                    pkg_obs
+                        .deprecated_2024_target_fields
+                        .push("[lib].crate_type (use `crate-type`)".to_string());
+                }
+                if let Some(pm) = lib_tbl.get("proc-macro")
+                    && !pm.is_bool()
+                {
+                    pkg_obs
+                        .invalid_target_declarations
+                        .push("[lib].proc-macro must be a boolean".to_string());
+                }
+                if let Some(pm) = lib_tbl.get("proc_macro") {
+                    if !pm.is_bool() {
+                        pkg_obs
+                            .invalid_target_declarations
+                            .push("[lib].proc_macro must be a boolean".to_string());
+                    }
+                    pkg_obs
+                        .deprecated_2024_target_fields
+                        .push("[lib].proc_macro (use `proc-macro`)".to_string());
+                }
+            }
+        }
+    }
+
+    // Cargo requires a non-empty string `name` on every `[[bin]]`, `[[example]]`, `[[test]]`,
+    // and `[[bench]]` target. Under Edition 2024, Cargo rejects underscored `crate_type` on
+    // `[[example]]`, `[[test]]`, and `[[bench]]` (while ignoring `crate_type` on `[[bin]]`),
+    // and rejects underscored `proc_macro` across all four target array sections.
+    for (section, check_crate_type) in [
+        ("bin", false),
+        ("example", true),
+        ("test", true),
+        ("bench", true),
+    ] {
+        let Some(sec_val) = table.get(section) else {
+            continue;
+        };
+        let Some(items) = sec_val.as_array() else {
+            pkg_obs.invalid_target_declarations.push(format!(
+                "`{section}` must be an array of tables (`[[{section}]]`)"
+            ));
+            continue;
+        };
+        for (idx, item) in items.iter().enumerate() {
+            let Some(target_tbl) = item.as_table() else {
+                pkg_obs.invalid_target_declarations.push(format!(
+                    "[[{section}]] target entry #{idx} must be a TOML table"
+                ));
+                continue;
+            };
+            match target_tbl.get("name") {
+                None => pkg_obs.invalid_target_declarations.push(format!(
+                    "[[{section}]] target entry #{idx} is missing required `name` field"
+                )),
+                Some(toml::Value::String(s)) if !s.is_empty() => {}
+                Some(toml::Value::String(_)) => pkg_obs.invalid_target_declarations.push(format!(
+                    "[[{section}]] target entry #{idx} `name` must not be empty"
+                )),
+                Some(_) => pkg_obs.invalid_target_declarations.push(format!(
+                    "[[{section}]] target entry #{idx} `name` must be a TOML string"
+                )),
+            }
+            if check_crate_type {
+                if let Some(ct) = target_tbl.get("crate-type")
+                    && !is_string_array(ct)
+                {
+                    pkg_obs.invalid_target_declarations.push(format!(
+                        "[[{section}]].crate-type must be an array of strings"
+                    ));
+                }
+                if let Some(ct) = target_tbl.get("crate_type") {
+                    if !is_string_array(ct) {
+                        pkg_obs.invalid_target_declarations.push(format!(
+                            "[[{section}]].crate_type must be an array of strings"
+                        ));
+                    }
+                    pkg_obs
+                        .deprecated_2024_target_fields
+                        .push(format!("[[{section}]].crate_type (use `crate-type`)"));
+                }
+            }
+            if let Some(pm) = target_tbl.get("proc-macro")
+                && !pm.is_bool()
+            {
+                pkg_obs
+                    .invalid_target_declarations
+                    .push(format!("[[{section}]].proc-macro must be a boolean"));
+            }
+            if let Some(pm) = target_tbl.get("proc_macro") {
+                if !pm.is_bool() {
+                    pkg_obs
+                        .invalid_target_declarations
+                        .push(format!("[[{section}]].proc_macro must be a boolean"));
+                }
+                pkg_obs
+                    .deprecated_2024_target_fields
+                    .push(format!("[[{section}]].proc_macro (use `proc-macro`)"));
+            }
+        }
+    }
 }
 
 fn collect_dep_sections(
@@ -5427,5 +5587,101 @@ owns_external = [
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn crate_manifest_parser_detects_numeric_edition_msrv_missing_target_name_and_edition_2024_fields()
+     {
+        // 1. Numeric `[workspace.package]` edition & rust-version must never be silently discarded.
+        let ws_tbl: toml::Table = "edition = 2024\nrust-version = 1.89\n".parse().unwrap();
+        let ws_fields = parse_workspace_package_fields(&ws_tbl);
+        assert!(ws_fields.has_edition && ws_fields.invalid_edition && ws_fields.edition.is_none());
+        assert!(
+            ws_fields.has_rust_version
+                && ws_fields.invalid_rust_version
+                && ws_fields.rust_version.is_none()
+        );
+
+        // 2. Numeric `[package]` edition & rust-version, missing `[[bin]]` name, and Edition 2024
+        //    deprecated `[lib]` keys (`crate_type`, `proc_macro`).
+        let bad_pkg: toml::Table = r#"
+[package]
+name = "sample"
+version = "0.1.0"
+edition = 2024
+rust-version = 1.89
+
+[lib]
+crate_type = ["rlib"]
+proc_macro = false
+
+[[bin]]
+path = "src/main.rs"
+
+[[example]]
+name = 42
+path = "examples/ex.rs"
+"#
+        .parse()
+        .unwrap();
+        let (has_pkg, obs, _, errs) =
+            parse_crate_package_and_edges_checked(&bad_pkg, "sample/Cargo.toml");
+        assert!(has_pkg && errs.is_empty(), "{errs:?}");
+        assert!(obs.invalid_edition);
+        assert!(obs.invalid_rust_version);
+        assert!(
+            obs.deprecated_2024_target_fields
+                .iter()
+                .any(|f| f.contains("[lib].crate_type")),
+            "{:?}",
+            obs.deprecated_2024_target_fields
+        );
+        assert!(
+            obs.deprecated_2024_target_fields
+                .iter()
+                .any(|f| f.contains("[lib].proc_macro")),
+            "{:?}",
+            obs.deprecated_2024_target_fields
+        );
+        assert!(
+            obs.invalid_target_declarations
+                .iter()
+                .any(|d| d.contains("[[bin]]") && d.contains("missing required `name`")),
+            "{:?}",
+            obs.invalid_target_declarations
+        );
+        assert!(
+            obs.invalid_target_declarations
+                .iter()
+                .any(|d| d.contains("[[example]]") && d.contains("must be a TOML string")),
+            "{:?}",
+            obs.invalid_target_declarations
+        );
+
+        // 3. Clean hyphenated controls pass with zero invalid or deprecated target diagnostics.
+        let clean_pkg: toml::Table = r#"
+[package]
+name = "sample"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[lib]
+crate-type = ["rlib"]
+proc-macro = false
+
+[[bin]]
+name = "sample"
+path = "src/main.rs"
+"#
+        .parse()
+        .unwrap();
+        let (has_clean, clean_obs, _, clean_errs) =
+            parse_crate_package_and_edges_checked(&clean_pkg, "sample/Cargo.toml");
+        assert!(has_clean && clean_errs.is_empty());
+        assert!(!clean_obs.invalid_edition);
+        assert!(!clean_obs.invalid_rust_version);
+        assert!(clean_obs.deprecated_2024_target_fields.is_empty());
+        assert!(clean_obs.invalid_target_declarations.is_empty());
     }
 }

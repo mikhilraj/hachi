@@ -10,15 +10,16 @@ use crate::ports::{
 };
 use crate::validation::{
     ExpectedReferencePin, LockOwnership, OwnedPathEntry, canonical_infra_dep_edges,
-    extract_planned_dirs_and_files, resolve_expected_notice_sha256,
+    extract_planned_dirs_and_files, is_valid_sha256_hex, resolve_expected_notice_sha256,
     validate_all_workspace_inheritance, validate_all_workspace_package_collisions,
     validate_cargo_git_url, validate_copy_mode_no_stale_external_pin,
     validate_effective_workspace_msrv, validate_effective_workspace_msrv_excluding,
     validate_enclosing_ancestor_workspace_captures, validate_generated_crate_file_mappings,
     validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
-    validate_local_workspace_dep, validate_managed_package_name_collisions,
-    validate_managed_path_overlaps_for_install, validate_missing_workspace_dependencies,
-    validate_owner_registry_conflicts, validate_planned_workspace_glob_conflicts,
+    validate_local_workspace_dep, validate_lock_row_identity_against_manifest,
+    validate_managed_package_name_collisions, validate_managed_path_overlaps_for_install,
+    validate_missing_workspace_dependencies, validate_owner_registry_conflicts,
+    validate_planned_workspace_glob_conflicts, validate_projected_lock_coherence,
     validate_reference_crate_edges, validate_reference_workspace_dep,
     validate_unmatched_workspace_member_globs, validate_workspace_default_members,
     validate_workspace_package_edition,
@@ -34,7 +35,7 @@ use blocks_domain::plan::{
     BlockInstallPlan, InstallConflict, PlanAction, PlannedOp, ResolvedPackagePin,
     canonical_tree_manifest, unified_diff,
 };
-use blocks_domain::semver::{Version, compare_versions, msrv_compatible};
+use blocks_domain::semver::{Version, msrv_compatible};
 use shared_kernel_domain::error::{HachiError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -160,6 +161,13 @@ pub fn plan_install(
     digest: &impl DigestPort,
     request: &InstallRequest,
 ) -> Result<BlockInstallPlan> {
+    if request.reference_source == Some(ReferenceSourceMode::VersionPin)
+        && request.reference_git_override.is_some()
+    {
+        return Err(HachiError::InvalidArgument(
+            "cannot combine --reference-source version with --reference-git-url".into(),
+        ));
+    }
     if let Some(override_url) = request.reference_git_override.as_deref()
         && let Err(reason) = validate_cargo_git_url(override_url)
     {
@@ -244,23 +252,13 @@ pub fn plan_install(
     // catalog resolver, and prevents silent policy fallback on missing `manifest_sha256` or
     // omitted `--extra-catalog`.
     let ws_physical_key = workspace.resolve_physical_path_key(&ws_root)?;
+    let target_lock_key = BlocksLock::key(&request.target, &request.block_id);
     let mut lock_manifests: BTreeMap<String, BlockManifest> = BTreeMap::new();
     let mut ownership_by_key: BTreeMap<String, LockOwnership> = BTreeMap::new();
     for (k, locked) in &existing_lock.blocks {
         let hygiene_issues = validate_locked_paths_hygiene(k, locked);
         if !hygiene_issues.is_empty() {
             conflicts.extend(hygiene_issues);
-            continue;
-        }
-        if locked.manifest_sha256.is_empty() || !is_valid_sha256_hex(&locked.manifest_sha256) {
-            conflicts.push(InstallConflict {
-                path: LOCK_REL_PATH.into(),
-                code: "unbound_manifest_digest".into(),
-                message: format!(
-                    "existing locked block '{k}' in workspace '{}' is missing a valid manifest_sha256 digest ('{}'); reinstall or rebind '{k}' explicitly before modifying the workspace",
-                    locked.workspace_root, locked.manifest_sha256
-                ),
-            });
             continue;
         }
         let resolved_manifest = if let Some(m) = loaded.get(&locked.id) {
@@ -272,6 +270,18 @@ pub fn plan_install(
                         lock_manifests.insert(locked.id.clone(), manifest);
                     }
                     Err(err) => {
+                        if locked.manifest_sha256.is_empty()
+                            || !is_valid_sha256_hex(&locked.manifest_sha256)
+                        {
+                            conflicts.push(InstallConflict {
+                                path: LOCK_REL_PATH.into(),
+                                code: "unbound_manifest_digest".into(),
+                                message: format!(
+                                    "unbound_manifest_digest: existing locked block '{k}' in workspace '{}' is missing a valid manifest_sha256 digest ('{}'); reinstall or rebind '{k}' explicitly before modifying the workspace",
+                                    locked.workspace_root, locked.manifest_sha256
+                                ),
+                            });
+                        }
                         conflicts.push(InstallConflict {
                             path: LOCK_REL_PATH.into(),
                             code: "missing_lock_block_manifest".into(),
@@ -288,42 +298,37 @@ pub fn plan_install(
 
         if let Some(resolved) = resolved_manifest {
             if !closure_keys.contains(k) {
-                // Retained (non-target) existing lock row in ANY workspace root: require exact
-                // single-winner catalog manifest identity binding (version, manifest_sha256, and
-                // pinned provenance digests) so cross-root overlay version/policy divergence or
-                // omitting `--extra-catalog` fails closed before writes.
-                if let Some(reason) = retained_manifest_identity_mismatch(locked, resolved) {
+                // Retained (non-closure) existing lock row in ANY workspace root: run the exact
+                // shared identity validator (strict SemVer on `version` & `reference_version`,
+                // `unbound_manifest_digest`, `reference_version == package_version`, provenance,
+                // mode, owner, members, features) so cross-root drift fails closed before writes.
+                for (code, reason) in
+                    validate_lock_row_identity_against_manifest(k, locked, resolved)
+                {
                     conflicts.push(InstallConflict {
                         path: LOCK_REL_PATH.into(),
-                        code: "catalog_manifest_mismatch".into(),
+                        code: code.into(),
                         message: format!(
-                            "retained locked block '{k}' in workspace '{}' does not match active catalog manifest for '{}': {reason}; supply the exact --extra-catalog matching all locked blocks",
+                            "retained locked block '{k}' in workspace '{}' does not match active catalog manifest for '{}': {reason}",
                             locked.workspace_root, locked.id
                         ),
                     });
                 }
-            } else {
-                // Targeted or transitive closure row that is already locked:
-                // - Refuse silent fallback from an external/project-local overlay to stock
-                //   stack catalog when `--extra-catalog` is omitted.
-                // - Refuse silent downgrades or same-version policy drift on non-requested
-                //   transitive dependencies.
-                let ver_cmp = compare_versions(&resolved.version, &locked.version);
+            } else if k == &target_lock_key {
+                // Explicitly targeted lock row: allow reinstalling/repairing broken SemVer,
+                // `reference_version`, or `manifest_sha256`, while STILL refusing silent fallback
+                // from an external/project-local overlay to stock stack catalog when
+                // `--extra-catalog` is omitted.
                 let manifest_hash_changed = resolved.manifest_sha256 != locked.manifest_sha256;
                 let silent_stack_fallback = locked.source_kind != CatalogSourceKind::Stack
                     && resolved.provenance.source_kind == CatalogSourceKind::Stack
-                    && (ver_cmp == std::cmp::Ordering::Less
-                        || resolved.version != locked.version
-                        || manifest_hash_changed);
-                let transitive_drift = locked.id != request.block_id
-                    && (ver_cmp == std::cmp::Ordering::Less
-                        || (ver_cmp == std::cmp::Ordering::Equal && manifest_hash_changed));
-                if silent_stack_fallback || transitive_drift {
+                    && (resolved.version != locked.version || manifest_hash_changed);
+                if silent_stack_fallback {
                     conflicts.push(InstallConflict {
                         path: LOCK_REL_PATH.into(),
                         code: "catalog_manifest_mismatch".into(),
                         message: format!(
-                            "locked block '{k}' ({}@{} from '{}') does not match active catalog resolution ({}@{} from '{}'); refusing silent catalog fallback or policy drift (supply the matching --extra-catalog)",
+                            "locked block '{k}' ({}@{} from '{}') does not match active catalog resolution ({}@{} from '{}'); refusing silent catalog fallback (supply the matching --extra-catalog)",
                             locked.id,
                             locked.version,
                             locked.source_kind.as_str(),
@@ -332,6 +337,93 @@ pub fn plan_install(
                             resolved.provenance.source_kind.as_str()
                         ),
                     });
+                }
+            } else {
+                // Already-locked transitive dependency in closure:
+                // - Reject missing/invalid `manifest_sha256`.
+                // - Strictly parse `locked.version` (and `locked.reference_version` if present)
+                //   with `Version::parse_semver` (NEVER falling back to lexical comparison).
+                // - Refuse silent stack fallback, downgrades, or same-version policy/pin drift.
+                if locked.manifest_sha256.is_empty()
+                    || !is_valid_sha256_hex(&locked.manifest_sha256)
+                {
+                    conflicts.push(InstallConflict {
+                        path: LOCK_REL_PATH.into(),
+                        code: "unbound_manifest_digest".into(),
+                        message: format!(
+                            "unbound_manifest_digest: existing locked block '{k}' in workspace '{}' is missing a valid manifest_sha256 digest ('{}'); reinstall or rebind '{k}' explicitly before modifying the workspace",
+                            locked.workspace_root, locked.manifest_sha256
+                        ),
+                    });
+                } else {
+                    let manifest_hash_changed = resolved.manifest_sha256 != locked.manifest_sha256;
+                    let silent_stack_fallback = locked.source_kind != CatalogSourceKind::Stack
+                        && resolved.provenance.source_kind == CatalogSourceKind::Stack
+                        && (resolved.version != locked.version || manifest_hash_changed);
+                    if silent_stack_fallback {
+                        conflicts.push(InstallConflict {
+                            path: LOCK_REL_PATH.into(),
+                            code: "catalog_manifest_mismatch".into(),
+                            message: format!(
+                                "locked block '{k}' ({}@{} from '{}') does not match active catalog resolution ({}@{} from '{}'); refusing silent catalog fallback (supply the matching --extra-catalog)",
+                                locked.id,
+                                locked.version,
+                                locked.source_kind.as_str(),
+                                resolved.id,
+                                resolved.version,
+                                resolved.provenance.source_kind.as_str()
+                            ),
+                        });
+                    } else if let Err(err) = Version::parse_semver(&locked.version) {
+                        conflicts.push(InstallConflict {
+                            path: LOCK_REL_PATH.into(),
+                            code: "invalid_lock_semver".into(),
+                            message: format!(
+                                "locked transitive dependency '{k}' has invalid SemVer version '{}': {err}; reinstall '{k}' explicitly to repair",
+                                locked.version
+                            ),
+                        });
+                    } else if let Some(lv) = locked.reference_version.as_deref()
+                        && let Err(err) = Version::parse_semver(lv)
+                    {
+                        conflicts.push(InstallConflict {
+                            path: LOCK_REL_PATH.into(),
+                            code: "invalid_lock_semver".into(),
+                            message: format!(
+                                "locked transitive dependency '{k}' has invalid SemVer reference_version '{lv}': {err}; reinstall '{k}' explicitly to repair"
+                            ),
+                        });
+                    } else if let (Ok(resolved_ver), Ok(locked_ver)) = (
+                        Version::parse_semver(&resolved.version),
+                        Version::parse_semver(&locked.version),
+                    ) {
+                        let ver_cmp = resolved_ver.cmp(&locked_ver);
+                        let ref_ver_drift = ver_cmp == std::cmp::Ordering::Equal
+                            && locked.mode == InstallMode::Reference
+                            && resolved
+                                .reference
+                                .as_ref()
+                                .map(|r| r.package_version.as_str())
+                                != locked.reference_version.as_deref();
+                        if ver_cmp == std::cmp::Ordering::Less
+                            || (ver_cmp == std::cmp::Ordering::Equal
+                                && (manifest_hash_changed || ref_ver_drift))
+                        {
+                            conflicts.push(InstallConflict {
+                                path: LOCK_REL_PATH.into(),
+                                code: "catalog_manifest_mismatch".into(),
+                                message: format!(
+                                    "locked block '{k}' ({}@{} from '{}') does not match active catalog resolution ({}@{} from '{}'); refusing silent downgrade or policy drift (supply the matching --extra-catalog)",
+                                    locked.id,
+                                    locked.version,
+                                    locked.source_kind.as_str(),
+                                    resolved.id,
+                                    resolved.version,
+                                    resolved.provenance.source_kind.as_str()
+                                ),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -420,14 +512,6 @@ pub fn plan_install(
             &replaced_members,
         )?;
 
-        let mode = block
-            .resolve_mode(if block.id == request.block_id {
-                request.mode
-            } else {
-                request.mode.filter(|m| block.supported_modes.contains(m))
-            })
-            .map_err(HachiError::InvalidArgument)?;
-
         if block.language != "rust" {
             return Err(HachiError::InvalidArgument(format!(
                 "Rust pilot installer supports language 'rust' only (got '{}' for '{}')",
@@ -435,9 +519,34 @@ pub fn plan_install(
             )));
         }
 
+        let is_requested_block = block.id == request.block_id;
         let slot = block.slot_for_target(&request.target);
         let owner_key = format!("{slot}-{}", block.layer);
         let lock_key = BlocksLock::key(&request.target, &block.id);
+
+        // Distinguish explicitly requested root blocks from transitive dependencies:
+        // - Explicitly requested block honors exact `request.mode` (preserving explicit
+        //   `mode_mismatch` rejection when switching an already-installed block's mode).
+        // - Transitive dependency ALREADY installed for `(target, physical workspace_root)` in a
+        //   supported mode preserves its existing mode (and locked source/pin/features) instead
+        //   of being forced into the parent block's mode.
+        // - Transitive dependency NOT yet installed uses `request.mode` only when supported by
+        //   its manifest (otherwise its own `default_mode`).
+        let requested_mode_for_block = if is_requested_block {
+            request.mode
+        } else if let Some(prev) = existing_lock.blocks.get(&lock_key)
+            && workspace
+                .resolve_physical_path_key(&normalize_workspace_root(&prev.workspace_root))?
+                .same_target(&ws_physical_key)
+            && block.supported_modes.contains(&prev.mode)
+        {
+            Some(prev.mode)
+        } else {
+            request.mode.filter(|m| block.supported_modes.contains(m))
+        };
+        let mode = block
+            .resolve_mode(requested_mode_for_block)
+            .map_err(HachiError::InvalidArgument)?;
 
         // Fail closed on in-place `workspace_root` reassignment OR mode changes
         // (`reference <-> copy`) so previously locked workspaces, stale external deps,
@@ -812,7 +921,7 @@ pub fn plan_install(
 
         // Scope caller-requested `--feature` flags strictly to the explicitly requested block
         // (never blindly forwarding them onto transitive closure dependencies).
-        let block_requested_features: &[String] = if block.id == request.block_id {
+        let block_requested_features: &[String] = if is_requested_block {
             &request.requested_features
         } else {
             &[]
@@ -827,28 +936,29 @@ pub fn plan_install(
                     ))
                 })?;
 
-                // Validate requested features against declared optional_features.
+                // Validate requested features against the union of `[reference].optional_features`
+                // and `[reference.target_gated_features]` (shared helper with `verify`).
                 for feat in block_requested_features {
-                    if !spec.optional_features.contains(feat) {
+                    if !spec.declares_feature(feat) {
                         return Err(HachiError::InvalidArgument(format!(
                             "block '{}' does not declare optional feature '{feat}' (available: [{}])",
                             block.id,
-                            spec.optional_features.join(", ")
+                            spec.declared_features().join(", ")
                         )));
                     }
                 }
 
                 // Union with previously locked features AND revalidate every retained feature against
-                // the new manifest version's `optional_features` on upgrades.
+                // the new manifest version's declared features on upgrades.
                 let mut combined_features: BTreeSet<String> = BTreeSet::new();
                 if let Some(prev) = existing_lock.blocks.get(&lock_key) {
                     for prior_feat in &prev.reference_features {
-                        if !spec.optional_features.contains(prior_feat) {
+                        if !spec.declares_feature(prior_feat) {
                             return Err(HachiError::InvalidArgument(format!(
                                 "previously locked feature '{prior_feat}' on block '{}' is no longer declared in version {} (available: [{}])",
                                 block.id,
                                 block.version,
-                                spec.optional_features.join(", ")
+                                spec.declared_features().join(", ")
                             )));
                         }
                         combined_features.insert(prior_feat.clone());
@@ -873,15 +983,20 @@ pub fn plan_install(
                 resolved_feature_set = combined_features;
 
                 // Pin common version/git with default-features = false in [workspace.dependencies].
-                // On reapply without an explicit source override flag, preserve the existing
-                // locked source kind and Git mirror URL instead of silently resetting to the
-                // catalog default URL.
-                let explicit_git_override = if block.id == request.block_id {
+                // Scope parent-only `--reference-source` and `--reference-git-url` overrides
+                // strictly to the explicitly requested block; transitive dependencies preserve
+                // their existing locked source/URL or fall back to their own catalog provenance.
+                let explicit_reference_source = if is_requested_block {
+                    request.reference_source
+                } else {
+                    None
+                };
+                let explicit_git_override = if is_requested_block {
                     request.reference_git_override.as_deref()
                 } else {
                     None
                 };
-                if request.reference_source == Some(ReferenceSourceMode::VersionPin)
+                if explicit_reference_source == Some(ReferenceSourceMode::VersionPin)
                     && explicit_git_override.is_some()
                 {
                     return Err(HachiError::InvalidArgument(
@@ -894,7 +1009,7 @@ pub fn plan_install(
                     .filter(|p| p.mode == InstallMode::Reference);
                 let effective_source = if explicit_git_override.is_some() {
                     ReferenceSourceMode::GitRev
-                } else if let Some(explicit) = request.reference_source {
+                } else if let Some(explicit) = explicit_reference_source {
                     explicit
                 } else if prev_ref.and_then(|p| p.reference_source_kind.as_deref())
                     == Some("version")
@@ -1891,6 +2006,26 @@ pub fn plan_install(
                 }
             }
         }
+
+        // Shared projected-lock coherence check across EVERY root in the projected final lock map
+        // (strict SemVer, reference_version parity, manifest identity, and transitive
+        // `requires_blocks` presence on the same target + physical `workspace_root`).
+        let mut projected_manifest_cache: BTreeMap<
+            String,
+            std::result::Result<BlockManifest, String>,
+        > = loaded
+            .iter()
+            .chain(lock_manifests.iter())
+            .map(|(id, m)| (id.clone(), Ok(m.clone())))
+            .collect();
+        for issue in validate_projected_lock_coherence(
+            catalog,
+            workspace,
+            &updated_lock,
+            &mut projected_manifest_cache,
+        )? {
+            push_unique(LOCK_REL_PATH.into(), issue.code, issue.message);
+        }
     }
 
     let resolved_ids: Vec<String> = resolved_packages
@@ -2203,47 +2338,6 @@ fn push_file_op(
     });
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn retained_manifest_identity_mismatch(
-    locked: &LockedBlock,
-    resolved: &BlockManifest,
-) -> Option<String> {
-    if resolved.version != locked.version {
-        return Some(format!(
-            "locked version '{}' != active catalog version '{}'",
-            locked.version, resolved.version
-        ));
-    }
-    if resolved.manifest_sha256 != locked.manifest_sha256 {
-        return Some(format!(
-            "locked manifest_sha256 '{}' != active catalog manifest_sha256 '{}'",
-            locked.manifest_sha256, resolved.manifest_sha256
-        ));
-    }
-    if resolved.provenance.rev != locked.rev {
-        return Some(format!(
-            "locked rev '{}' != active catalog rev '{}'",
-            locked.rev, resolved.provenance.rev
-        ));
-    }
-    if resolved.provenance.distribution_tree_sha256 != locked.distribution_tree_sha256 {
-        return Some(format!(
-            "locked distribution_tree_sha256 '{}' != active catalog '{}'",
-            locked.distribution_tree_sha256, resolved.provenance.distribution_tree_sha256
-        ));
-    }
-    if resolved.provenance.templates_tree_sha256 != locked.templates_tree_sha256 {
-        return Some(format!(
-            "locked templates_tree_sha256 '{}' != active catalog '{}'",
-            locked.templates_tree_sha256, resolved.provenance.templates_tree_sha256
-        ));
-    }
-    None
-}
-
 fn projected_generated_crate_package(
     pkg_name: &str,
     ws_package: &WorkspacePackageFields,
@@ -2275,6 +2369,7 @@ fn projected_generated_crate_package(
         } else {
             Some(fallback_msrv.to_string())
         },
+        invalid_rust_version: false,
         workspace: None,
         version_workspace: ws_package.has_version,
         edition_workspace: ws_package.has_edition,
@@ -2283,7 +2378,10 @@ fn projected_generated_crate_package(
         inherited_package_fields: inherited,
         invalid_workspace_fields: Vec::new(),
         lints_workspace: false,
+        uses_deprecated_project_section: false,
         deprecated_2024_dep_tables: Vec::new(),
+        deprecated_2024_target_fields: Vec::new(),
+        invalid_target_declarations: Vec::new(),
         missing_cargo_target: false,
         missing_explicit_targets: Vec::new(),
     }

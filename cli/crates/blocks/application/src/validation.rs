@@ -5,17 +5,19 @@
 use crate::glob::{CargoGlob, is_excluded_path_with_literals};
 use crate::kernel::{CANONICAL_KERNEL_DIR, CANONICAL_KERNEL_PKG, normalize_joined_rel_path};
 use crate::ports::{
-    CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved, PhysicalPathKey,
-    WorkspaceDepObserved, WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
+    CatalogStore, CrateDepEdgeSpec, CrateDepKind, CrateDepObserved, CratePackageObserved,
+    PhysicalPathKey, WorkspaceDepObserved, WorkspacePackageFields, WorkspaceStore,
+    WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
-    BlockManifest, CopyMapping, InstallMode, LocalOwner, ReferenceSpec, join_workspace_rel_path,
-    managed_crate_paths_overlap_normalized, normalize_notice_path, normalize_repo_rel_path,
+    BlockManifest, BlocksLock, CopyMapping, InstallMode, LocalOwner, LockedBlock, ReferenceSpec,
+    check_path_component_hygiene, join_workspace_rel_path, managed_crate_paths_overlap_normalized,
+    normalize_notice_path, normalize_repo_rel_path, normalize_workspace_root,
 };
-use blocks_domain::semver::msrv_compatible;
+use blocks_domain::semver::{Version, msrv_compatible};
 use shared_kernel_domain::error::Result;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv6Addr;
 
 /// Computes the canonical sorted dependency edges for a catalog-managed owning crate
@@ -74,6 +76,11 @@ fn member_cargo_manifest_path(ws_root: &str, member: &str) -> String {
         normalize_joined_rel_path(ws_root, &format!("{member}/Cargo.toml"))
             .unwrap_or_else(|| join_workspace_rel_path(ws_root, &format!("{member}/Cargo.toml")))
     }
+}
+
+/// Returns `true` for all valid Cargo Rust editions (`2015`, `2018`, `2021`, `2024`).
+pub(crate) fn is_valid_cargo_edition(edition: &str) -> bool {
+    matches!(edition, "2015" | "2018" | "2021" | "2024")
 }
 
 /// Returns `true` for Rust editions supported by generated catalog crates (`2018`, `2021`, `2024`).
@@ -1676,6 +1683,39 @@ const BOUNDED_DIAG_NOTICE_RESERVE: usize = 112;
 const BOUNDED_DIAG_BODY_BUDGET: usize = MAX_BOUNDED_DIAG_BYTES - BOUNDED_DIAG_NOTICE_RESERVE;
 const MAX_BOUNDED_DIAG_TOKEN_BYTES: usize = 128;
 
+fn validate_workspace_package_metadata(
+    ws_cargo: &str,
+    ws_package: &WorkspacePackageFields,
+    push_issue: &mut impl FnMut(String, String),
+) {
+    let ws_cargo_tok = truncate_overlap_token(ws_cargo, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+    if ws_package.invalid_edition {
+        push_issue(
+            ws_cargo.to_string(),
+            format!(
+                "{ws_cargo_tok} [workspace.package].edition must be a Rust edition string ('2015', '2018', '2021', or '2024')"
+            ),
+        );
+    }
+    if ws_package.invalid_rust_version {
+        push_issue(
+            ws_cargo.to_string(),
+            format!(
+                "{ws_cargo_tok} [workspace.package].rust-version must be a valid Cargo MSRV string (e.g. '1.89')"
+            ),
+        );
+    } else if let Some(ws_rv) = ws_package.rust_version.as_deref()
+        && let Err(err) = Version::parse_msrv(ws_rv)
+    {
+        push_issue(
+            ws_cargo.to_string(),
+            format!(
+                "{ws_cargo_tok} [workspace.package].rust-version '{ws_rv}' is not a valid Cargo MSRV: {err}"
+            ),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_single_crate_cargo_rules(
     manifest_path: &str,
@@ -1709,6 +1749,28 @@ fn validate_single_crate_cargo_rules(
         }
     }
 
+    if pkg.invalid_edition && !pkg.invalid_workspace_fields.iter().any(|f| f == "edition") {
+        push_issue(
+            manifest_path.to_string(),
+            format!(
+                "{manifest_tok} [package].edition must be a Rust edition string ('2015', '2018', '2021', or '2024') or `{{ workspace = true }}`"
+            ),
+        );
+    }
+    if pkg.invalid_rust_version
+        && !pkg
+            .invalid_workspace_fields
+            .iter()
+            .any(|f| f == "rust-version")
+    {
+        push_issue(
+            manifest_path.to_string(),
+            format!(
+                "{manifest_tok} [package].rust-version must be a valid Cargo MSRV string (e.g. '1.89') or `{{ workspace = true }}`"
+            ),
+        );
+    }
+
     if check_enclosing_ws_inheritance {
         for field in pkg.all_inherited_package_fields() {
             if !ws_package.has_field(field) {
@@ -1730,13 +1792,23 @@ fn validate_single_crate_cargo_rules(
         }
     }
 
+    for invalid_target in &pkg.invalid_target_declarations {
+        let tgt_tok = truncate_overlap_token(invalid_target, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+        push_issue(
+            manifest_path.to_string(),
+            format!("{manifest_tok}: {tgt_tok}"),
+        );
+    }
     for missing_target in &pkg.missing_explicit_targets {
         push_issue(
             manifest_path.to_string(),
             format!("{manifest_tok}: {missing_target}"),
         );
     }
-    if pkg.missing_cargo_target && pkg.missing_explicit_targets.is_empty() {
+    if pkg.missing_cargo_target
+        && pkg.missing_explicit_targets.is_empty()
+        && pkg.invalid_target_declarations.is_empty()
+    {
         push_issue(
             manifest_path.to_string(),
             format!(
@@ -1748,13 +1820,42 @@ fn validate_single_crate_cargo_rules(
     let eff_edition = effective_crate_edition(pkg, ws_package);
     let eff_rust_version = effective_crate_rust_version(pkg, ws_package);
 
+    if let Some(ed) = eff_edition
+        && !is_valid_cargo_edition(ed)
+    {
+        let ed_tok = truncate_overlap_token(ed, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+        push_issue(
+            manifest_path.to_string(),
+            format!(
+                "{manifest_tok}: unsupported Rust edition '{ed_tok}' (Cargo supports only '2015', '2018', '2021', or '2024')"
+            ),
+        );
+    }
+
     if eff_edition == Some("2024") {
+        if pkg.uses_deprecated_project_section {
+            push_issue(
+                manifest_path.to_string(),
+                format!(
+                    "{manifest_tok}: `[project]` is rejected by Cargo in Edition 2024 (use `[package]`)"
+                ),
+            );
+        }
         for dep_tbl in &pkg.deprecated_2024_dep_tables {
             let tbl_tok = truncate_overlap_token(dep_tbl, MAX_BOUNDED_DIAG_TOKEN_BYTES);
             push_issue(
                 manifest_path.to_string(),
                 format!(
                     "{manifest_tok}: deprecated underscored table '[{tbl_tok}]' is rejected by Cargo in Edition 2024 (use hyphenated dependency table names)"
+                ),
+            );
+        }
+        for target_field in &pkg.deprecated_2024_target_fields {
+            let field_tok = truncate_overlap_token(target_field, MAX_BOUNDED_DIAG_TOKEN_BYTES);
+            push_issue(
+                manifest_path.to_string(),
+                format!(
+                    "{manifest_tok}: deprecated underscored target key '{field_tok}' is rejected by Cargo in Edition 2024"
                 ),
             );
         }
@@ -1793,38 +1894,36 @@ fn validate_single_crate_cargo_rules(
         }
     }
 
-    if let (Some(ed), Some(rv)) = (eff_edition, eff_rust_version)
-        && let Some(min_rv) = edition_min_rust_version(ed)
-    {
-        match msrv_compatible(min_rv, rv) {
-            Ok(true) => {}
-            Ok(false) => {
-                push_issue(
-                    manifest_path.to_string(),
-                    format!(
-                        "{manifest_tok}: rust-version '{rv}' is incompatible with minimum Rust version '{min_rv}' required by edition '{ed}'"
-                    ),
-                );
-            }
-            Err(err) => {
-                push_issue(
-                    manifest_path.to_string(),
-                    format!(
-                        "{manifest_tok}: invalid rust-version '{rv}' for edition '{ed}': {err}"
-                    ),
-                );
-            }
+    if let Some(rv) = eff_rust_version {
+        if let Err(err) = Version::parse_msrv(rv) {
+            push_issue(
+                manifest_path.to_string(),
+                format!("{manifest_tok}: invalid rust-version '{rv}': {err}"),
+            );
+        } else if let Some(ed) = eff_edition
+            && let Some(min_rv) = edition_min_rust_version(ed)
+            && !msrv_compatible(min_rv, rv).unwrap_or(false)
+        {
+            push_issue(
+                manifest_path.to_string(),
+                format!(
+                    "{manifest_tok}: rust-version '{rv}' is incompatible with minimum Rust version '{min_rv}' required by edition '{ed}'"
+                ),
+            );
         }
     }
 }
 
-/// Validates EVERY effective workspace member AND EVERY referenced external local path crate
-/// (against its own enclosing workspace when present) for:
+/// Validates `[workspace.package]` metadata, EVERY effective workspace member, AND EVERY
+/// referenced external local path crate (against its own enclosing workspace when present) for:
+/// - `[workspace.package]` and `[package]` `edition` / `rust-version` type and value validity
 /// - `[package].<field>.workspace = true` inheritance across all 16 Cargo inheritable fields
 /// - `[lints] workspace = true` (requiring `[workspace.lints]` and rejecting extra lint keys/tables)
-/// - Edition 2024 deprecated underscored dependency tables (`dev_dependencies`, `build_dependencies`)
-///   and `default_features` / disabling inherited workspace `default-features`
-/// - Missing Cargo targets (no explicit or auto-discovered `lib`/`bin`/`example`/`test`/`bench`)
+/// - Target declarations (`[lib]`, `[[bin]]`, `[[example]]`, `[[test]]`, `[[bench]]`, required
+///   non-empty `name`, and missing Cargo targets)
+/// - Edition 2024 deprecated manifest keys (`[project]`, `dev_dependencies`, `build_dependencies`,
+///   `crate_type`, `proc_macro`, `default_features`, and disabling inherited workspace
+///   `default-features`)
 /// - Cargo Edition / `rust-version` MSRV floors (`2024 => 1.85.0`, `2021 => 1.56.0`, `2018 => 1.31.0`)
 ///
 /// Diagnostics are deduplicated and strictly count- and byte-bounded (`<= 4 KiB`).
@@ -1853,6 +1952,8 @@ pub(crate) fn validate_all_workspace_inheritance(
         emitted_bytes = emitted_bytes.saturating_add(msg.len());
         issues.push((path, msg));
     };
+
+    validate_workspace_package_metadata(&ws_cargo, &wiring.workspace_package, &mut push_bounded);
 
     for (member, pkg) in &wiring.crate_packages {
         let member_manifest = member_cargo_manifest_path(ws_root, member);
@@ -1890,6 +1991,9 @@ pub(crate) fn validate_all_workspace_inheritance(
             .enclosing_workspace_package
             .as_ref()
             .unwrap_or(&empty_ws_pkg);
+        if let Some(enclosing_pkg) = local.enclosing_workspace_package.as_ref() {
+            validate_workspace_package_metadata(&ext_ws_cargo, enclosing_pkg, &mut push_bounded);
+        }
         // When `enclosing_workspace_error.is_some()`, workspace discovery failure is already
         // reported in `malformed_manifests`; still validate standalone crate rules (lints
         // overrides, targets, explicit Edition 2024 tables, and explicit edition/MSRV floors).
@@ -3200,6 +3304,620 @@ pub(crate) fn validate_lock_managed_path_overlaps(
     }
 }
 
+/// Returns `true` when `s` is a lowercase 64-character SHA-256 hex digest.
+pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Derives the expected workspace member paths managed by one locked block from its catalog manifest.
+pub(crate) fn derive_expected_members(
+    locked: &LockedBlock,
+    manifest: &BlockManifest,
+) -> BTreeSet<String> {
+    let slot = manifest.slot_for_target(&locked.target);
+    let mut members = BTreeSet::new();
+    if !locked.used_kernel_port && !manifest.port_copy_files.is_empty() {
+        members.insert(format!("crates/shared/{slot}/domain"));
+    }
+    members.insert(format!("crates/shared/{slot}/{}", manifest.layer));
+    members
+}
+
+/// Independently validates every identity, strict SemVer 2.0.0 version, manifest digest,
+/// provenance, reference pin, feature, member, and owner field of `locked` against the
+/// authoritative catalog `manifest`.
+///
+/// Shared identically by `install.rs` (retained/projected rows before writes) and `verify.rs`.
+pub(crate) fn validate_lock_row_identity_against_manifest(
+    lock_key: &str,
+    locked: &LockedBlock,
+    manifest: &BlockManifest,
+) -> Vec<(&'static str, String)> {
+    let mut errs: Vec<(&'static str, String)> = Vec::new();
+    if locked.id != manifest.id {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!("lock id '{}' != catalog id '{}'", locked.id, manifest.id),
+        ));
+    }
+    if let Err(err) = Version::parse_semver(&locked.version) {
+        errs.push((
+            "invalid_lock_semver",
+            format!(
+                "lock version '{}' for '{}' is not a valid SemVer 2.0.0 version: {err}",
+                locked.version, manifest.id
+            ),
+        ));
+    }
+    if let Err(err) = Version::parse_semver(&manifest.version) {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "catalog version '{}' for '{}' is not a valid SemVer 2.0.0 version: {err}",
+                manifest.version, manifest.id
+            ),
+        ));
+    }
+    if locked.version != manifest.version {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock version '{}' != catalog version '{}' for '{}'",
+                locked.version, manifest.version, manifest.id
+            ),
+        ));
+    }
+    if locked.manifest_sha256.is_empty() || !is_valid_sha256_hex(&locked.manifest_sha256) {
+        errs.push((
+            "unbound_manifest_digest",
+            format!(
+                "unbound_manifest_digest: existing locked block '{lock_key}' in workspace '{}' is missing a valid manifest_sha256 digest ('{}'); reinstall or rebind '{lock_key}' explicitly against the active catalog",
+                locked.workspace_root, locked.manifest_sha256
+            ),
+        ));
+    } else if locked.manifest_sha256 != manifest.manifest_sha256 {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock manifest_sha256 '{}' != catalog manifest_sha256 '{}' for '{}' (catalog manifest changed or mismatched overlay)",
+                locked.manifest_sha256, manifest.manifest_sha256, manifest.id
+            ),
+        ));
+    }
+    if locked.capability != manifest.capability {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock capability '{}' != catalog capability '{}' for '{}'",
+                locked.capability, manifest.capability, manifest.id
+            ),
+        ));
+    }
+    if locked.license != manifest.license {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock license '{}' != catalog license '{}' for '{}'",
+                locked.license, manifest.license, manifest.id
+            ),
+        ));
+    }
+    if locked.msrv != manifest.msrv {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock msrv '{}' != catalog msrv '{}' for '{}'",
+                locked.msrv, manifest.msrv, manifest.id
+            ),
+        ));
+    }
+    if locked.repo != manifest.provenance.repo {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock repo '{}' != catalog repo '{}' for '{}'",
+                locked.repo, manifest.provenance.repo, manifest.id
+            ),
+        ));
+    }
+    if locked.tag != manifest.provenance.tag {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock tag '{}' != catalog tag '{}' for '{}'",
+                locked.tag, manifest.provenance.tag, manifest.id
+            ),
+        ));
+    }
+    if locked.rev != manifest.provenance.rev {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock rev '{}' != catalog rev '{}' for '{}'",
+                locked.rev, manifest.provenance.rev, manifest.id
+            ),
+        ));
+    }
+    if locked.distribution_tree_sha256 != manifest.provenance.distribution_tree_sha256 {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock distribution_tree_sha256 '{}' != catalog '{}'",
+                locked.distribution_tree_sha256, manifest.provenance.distribution_tree_sha256
+            ),
+        ));
+    }
+    if locked.templates_tree_sha256 != manifest.provenance.templates_tree_sha256 {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock templates_tree_sha256 '{}' != catalog '{}'",
+                locked.templates_tree_sha256, manifest.provenance.templates_tree_sha256
+            ),
+        ));
+    }
+    if locked.update_policy != manifest.provenance.update_policy {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock update_policy '{}' != catalog '{}'",
+                locked.update_policy.as_str(),
+                manifest.provenance.update_policy.as_str()
+            ),
+        ));
+    }
+
+    match resolve_expected_notice_sha256(manifest) {
+        Ok(expected_notice_sha) => {
+            if locked.notice_sha256 != expected_notice_sha {
+                errs.push((
+                    "catalog_manifest_mismatch",
+                    format!(
+                        "lock notice_sha256 '{:?}' != catalog NOTICE digest '{:?}' for '{}'",
+                        locked.notice_sha256, expected_notice_sha, manifest.id
+                    ),
+                ));
+            }
+        }
+        Err(reason) => errs.push(("catalog_manifest_mismatch", reason)),
+    }
+
+    if !manifest.targets.iter().any(|t| t == &locked.target) {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock target '{}' is not supported by catalog block '{}'",
+                locked.target, manifest.id
+            ),
+        ));
+    }
+    let expected_slot = manifest.slot_for_target(&locked.target);
+    if locked.slot != expected_slot {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock slot '{}' != expected slot '{}' for target '{}'",
+                locked.slot, expected_slot, locked.target
+            ),
+        ));
+    }
+    if !manifest.supported_modes.contains(&locked.mode) {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock mode '{}' is not supported by catalog block '{}'",
+                locked.mode.as_str(),
+                manifest.id
+            ),
+        ));
+    }
+    if locked.used_kernel_port && !manifest.reuse_kernel_port {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock claims used_kernel_port=true but catalog block '{}' has reuse_kernel_port=false",
+                manifest.id
+            ),
+        ));
+    }
+
+    let expected_owner_key = format!("{expected_slot}-{}", manifest.layer);
+    let expected_owner_path = format!("crates/shared/{expected_slot}/{}", manifest.layer);
+    let expected_owner_pkg = BlockManifest::rust_package_name(&expected_slot, &manifest.layer);
+    if locked.owner_key != expected_owner_key {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock owner_key '{}' != expected '{expected_owner_key}'",
+                locked.owner_key
+            ),
+        ));
+    }
+    if locked.owner_crate_path != expected_owner_path {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock owner_crate_path '{}' != expected '{expected_owner_path}'",
+                locked.owner_crate_path
+            ),
+        ));
+    }
+    if locked.owner_package != expected_owner_pkg {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock owner_package '{}' != expected '{expected_owner_pkg}'",
+                locked.owner_package
+            ),
+        ));
+    }
+
+    let expected_members = derive_expected_members(locked, manifest);
+    let locked_members_set: BTreeSet<String> = locked.installed_members.iter().cloned().collect();
+    if locked.installed_members.len() != locked_members_set.len()
+        || locked_members_set != expected_members
+    {
+        errs.push((
+            "catalog_manifest_mismatch",
+            format!(
+                "lock installed_members ({:?}) != expected ({:?})",
+                locked.installed_members, expected_members
+            ),
+        ));
+    }
+
+    // Strictly parse `reference_version` whenever present so invalid locked semver is never
+    // silently accepted or compared lexically.
+    if let Some(lv) = locked.reference_version.as_deref()
+        && let Err(err) = Version::parse_semver(lv)
+    {
+        errs.push((
+            "invalid_lock_semver",
+            format!(
+                "lock reference_version '{lv}' for '{}' is not valid SemVer 2.0.0: {err}",
+                manifest.id
+            ),
+        ));
+    }
+
+    match locked.mode {
+        InstallMode::Reference => match &manifest.reference {
+            None => errs.push((
+                "catalog_manifest_mismatch",
+                format!(
+                    "lock uses reference mode but catalog block '{}' has no [reference] spec",
+                    manifest.id
+                ),
+            )),
+            Some(spec) => {
+                if locked.reference_package.as_deref() != Some(spec.package_name.as_str()) {
+                    errs.push((
+                        "catalog_manifest_mismatch",
+                        format!(
+                            "lock reference_package '{:?}' != catalog '{}'",
+                            locked.reference_package, spec.package_name
+                        ),
+                    ));
+                }
+                if let Err(err) = Version::parse_semver(&spec.package_version) {
+                    errs.push((
+                        "catalog_manifest_mismatch",
+                        format!(
+                            "catalog [reference].package_version '{}' for '{}' is not valid SemVer 2.0.0: {err}",
+                            spec.package_version, manifest.id
+                        ),
+                    ));
+                }
+                if locked.reference_version.as_deref() != Some(spec.package_version.as_str()) {
+                    errs.push((
+                        "catalog_manifest_mismatch",
+                        format!(
+                            "lock reference_version '{:?}' != catalog '{}'",
+                            locked.reference_version, spec.package_version
+                        ),
+                    ));
+                }
+                if locked.reference_default_features != Some(spec.default_features) {
+                    errs.push((
+                        "catalog_manifest_mismatch",
+                        format!(
+                            "lock reference_default_features '{:?}' != catalog '{}'",
+                            locked.reference_default_features, spec.default_features
+                        ),
+                    ));
+                }
+                if !matches!(
+                    locked.reference_source_kind.as_deref(),
+                    Some("git-rev") | Some("version")
+                ) {
+                    errs.push((
+                        "catalog_manifest_mismatch",
+                        format!(
+                            "lock reference_source_kind '{:?}' must be 'git-rev' or 'version'",
+                            locked.reference_source_kind
+                        ),
+                    ));
+                }
+                match locked.reference_source_kind.as_deref() {
+                    Some("version") => {
+                        if let Some(stale_git) = locked.reference_git_url.as_deref() {
+                            errs.push((
+                                "catalog_manifest_mismatch",
+                                format!(
+                                    "lock reference_git_url '{stale_git}' is unexpected for version-pinned block '{}'",
+                                    manifest.id
+                                ),
+                            ));
+                        }
+                    }
+                    _ => {
+                        let effective_git = locked
+                            .reference_git_url
+                            .as_deref()
+                            .unwrap_or(manifest.provenance.repo.as_str());
+                        if let Err(reason) = validate_cargo_git_url(effective_git) {
+                            errs.push((
+                                "catalog_manifest_mismatch",
+                                format!(
+                                    "lock reference_git_url '{effective_git}' for '{}' is not a valid Cargo Git URL: {reason}",
+                                    manifest.id
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let mut seen_feats = BTreeSet::new();
+                let mut expected_gated = BTreeMap::new();
+                for feat in &locked.reference_features {
+                    if !seen_feats.insert(feat.as_str()) {
+                        errs.push((
+                            "catalog_manifest_mismatch",
+                            format!("lock reference_features contains duplicate feature '{feat}'"),
+                        ));
+                    }
+                    if !spec.declares_feature(feat) {
+                        errs.push((
+                            "catalog_manifest_mismatch",
+                            format!(
+                                "lock reference_features lists undeclared feature '{feat}' for '{}'",
+                                manifest.id
+                            ),
+                        ));
+                    }
+                    if let Some(cfg) = spec.target_gated_features.get(feat) {
+                        expected_gated.insert(feat.clone(), cfg.clone());
+                    }
+                }
+                if locked.target_gated_features != expected_gated {
+                    errs.push((
+                        "catalog_manifest_mismatch",
+                        format!(
+                            "lock target_gated_features ({:?}) != expected ({:?})",
+                            locked.target_gated_features, expected_gated
+                        ),
+                    ));
+                }
+            }
+        },
+        InstallMode::Copy => {
+            if locked.reference_package.is_some()
+                || locked.reference_version.is_some()
+                || locked.reference_source_kind.is_some()
+                || locked.reference_git_url.is_some()
+                || locked.reference_default_features.is_some()
+                || !locked.reference_features.is_empty()
+                || !locked.target_gated_features.is_empty()
+            {
+                errs.push((
+                    "catalog_manifest_mismatch",
+                    format!(
+                        "lock for copy-mode block '{}' carries stale reference-mode pin fields",
+                        manifest.id
+                    ),
+                ));
+            }
+        }
+        InstallMode::Create => {
+            errs.push((
+                "catalog_manifest_mismatch",
+                format!("lock for '{}' cannot use 'create' mode", manifest.id),
+            ));
+        }
+    }
+
+    errs
+}
+
+fn is_valid_workspace_root_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && check_path_component_hygiene(raw).is_ok()
+        && !raw.contains('\\')
+        && !raw.starts_with('/')
+        && !raw.split('/').any(|seg| seg == "..")
+}
+
+/// Verifies that every transitively required `requires_blocks` dependency of `manifest` is
+/// present in `projected_lock` for the SAME `target` AND the SAME physical `workspace_root`.
+///
+/// Shared identically by `install.rs` (on the projected final lock map) and `verify.rs`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_row_transitive_requires(
+    catalog: &impl CatalogStore,
+    workspace: &impl WorkspaceStore,
+    projected_lock: &BlocksLock,
+    locked: &LockedBlock,
+    manifest: &BlockManifest,
+    row_ws_phys: Option<&PhysicalPathKey>,
+    manifest_cache: &mut BTreeMap<String, std::result::Result<BlockManifest, String>>,
+    ws_phys_cache: &mut BTreeMap<String, PhysicalPathKey>,
+) -> Result<Vec<String>> {
+    let mut issues = Vec::new();
+    if manifest.requires_blocks.is_empty() {
+        return Ok(issues);
+    }
+
+    let mut visited_reqs: BTreeSet<String> = BTreeSet::new();
+    visited_reqs.insert(manifest.id.clone());
+    let mut req_queue: VecDeque<String> = manifest.requires_blocks.iter().cloned().collect();
+
+    while let Some(req_id) = req_queue.pop_front() {
+        if !visited_reqs.insert(req_id.clone()) {
+            continue;
+        }
+        let req_key = BlocksLock::key(&locked.target, &req_id);
+        match projected_lock.blocks.get(&req_key) {
+            None => {
+                issues.push(format!(
+                    "blocks.lock.toml is missing required dependency block '{req_id}' (key '{req_key}') transitively required by '{}' for target '{}'",
+                    locked.id, locked.target
+                ));
+            }
+            Some(req_locked) => {
+                if req_locked.target != locked.target {
+                    issues.push(format!(
+                        "required dependency block '{req_id}' ('{req_key}') has target '{}' != expected '{}'",
+                        req_locked.target, locked.target
+                    ));
+                }
+                if let Some(ws_phys) = row_ws_phys {
+                    if !is_valid_workspace_root_path(&req_locked.workspace_root) {
+                        issues.push(format!(
+                            "required dependency block '{req_id}' ('{req_key}') has invalid workspace_root '{}'",
+                            req_locked.workspace_root
+                        ));
+                    } else {
+                        let req_ws_norm = normalize_workspace_root(&req_locked.workspace_root);
+                        let req_ws_phys = if let Some(cached) = ws_phys_cache.get(&req_ws_norm) {
+                            cached.clone()
+                        } else {
+                            let resolved = workspace.resolve_physical_path_key(&req_ws_norm)?;
+                            ws_phys_cache.insert(req_ws_norm, resolved.clone());
+                            resolved
+                        };
+                        if !req_ws_phys.same_target(ws_phys) {
+                            issues.push(format!(
+                                "required dependency block '{req_id}' ('{req_key}') is bound to workspace_root '{}' which does not match '{}' physical workspace_root '{}'",
+                                req_locked.workspace_root, locked.id, locked.workspace_root
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !manifest_cache.contains_key(&req_id) {
+            let res = catalog.load_manifest(&req_id).map_err(|e| e.to_string());
+            manifest_cache.insert(req_id.clone(), res);
+        }
+        match manifest_cache.get(&req_id) {
+            Some(Ok(req_manifest)) => {
+                for transitive in &req_manifest.requires_blocks {
+                    if !visited_reqs.contains(transitive) {
+                        req_queue.push_back(transitive.clone());
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                issues.push(format!(
+                    "unable to load catalog manifest for required dependency block '{req_id}' of '{}': {err}",
+                    locked.id
+                ));
+            }
+            None => {}
+        }
+    }
+
+    Ok(issues)
+}
+
+/// One projected-lock coherence failure across any root in `.hachi/blocks.lock.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LockCoherenceIssue {
+    pub lock_key: String,
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// Validates the **projected final lock map** across EVERY workspace root:
+/// 1. Loads every row's active catalog manifest and checks strict SemVer 2.0.0 (`version` and
+///    `reference_version`), `manifest_sha256`, `reference_version == Some(package_version)`,
+///    provenance, mode, features, members, and owner fields via
+///    [`validate_lock_row_identity_against_manifest`].
+/// 2. Verifies every transitively required `requires_blocks` dependency for EVERY row exists in
+///    `projected_lock` for the same `target` AND the same physical `workspace_root` via
+///    [`validate_row_transitive_requires`].
+pub(crate) fn validate_projected_lock_coherence(
+    catalog: &impl CatalogStore,
+    workspace: &impl WorkspaceStore,
+    projected_lock: &BlocksLock,
+    manifest_cache: &mut BTreeMap<String, std::result::Result<BlockManifest, String>>,
+) -> Result<Vec<LockCoherenceIssue>> {
+    let mut issues = Vec::new();
+    let mut ws_phys_cache: BTreeMap<String, PhysicalPathKey> = BTreeMap::new();
+
+    for (lock_key, row) in &projected_lock.blocks {
+        if !manifest_cache.contains_key(&row.id) {
+            let res = catalog.load_manifest(&row.id).map_err(|e| e.to_string());
+            manifest_cache.insert(row.id.clone(), res);
+        }
+        let manifest = match manifest_cache.get(&row.id) {
+            Some(Ok(m)) => m.clone(),
+            Some(Err(err)) => {
+                issues.push(LockCoherenceIssue {
+                    lock_key: lock_key.clone(),
+                    code: "missing_lock_block_manifest",
+                    message: format!(
+                        "locked block '{}' in workspace '{}' cannot be loaded from active catalogs ({err}); supply the required --extra-catalog before modifying this workspace",
+                        row.id, row.workspace_root
+                    ),
+                });
+                continue;
+            }
+            None => continue,
+        };
+
+        for (code, message) in validate_lock_row_identity_against_manifest(lock_key, row, &manifest)
+        {
+            issues.push(LockCoherenceIssue {
+                lock_key: lock_key.clone(),
+                code,
+                message,
+            });
+        }
+
+        let row_ws_phys = if is_valid_workspace_root_path(&row.workspace_root) {
+            let norm = normalize_workspace_root(&row.workspace_root);
+            if let Some(cached) = ws_phys_cache.get(&norm) {
+                Some(cached.clone())
+            } else {
+                let resolved = workspace.resolve_physical_path_key(&norm)?;
+                ws_phys_cache.insert(norm, resolved.clone());
+                Some(resolved)
+            }
+        } else {
+            None
+        };
+
+        for message in validate_row_transitive_requires(
+            catalog,
+            workspace,
+            projected_lock,
+            row,
+            &manifest,
+            row_ws_phys.as_ref(),
+            manifest_cache,
+            &mut ws_phys_cache,
+        )? {
+            issues.push(LockCoherenceIssue {
+                lock_key: lock_key.clone(),
+                code: "missing_required_block_lock",
+                message,
+            });
+        }
+    }
+
+    Ok(issues)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3883,6 +4601,127 @@ mod tests {
         for key in entries.keys() {
             let msgs = res.issues_by_key.get(key).unwrap();
             assert!(!msgs.is_empty(), "{key} missing diagnostic");
+        }
+    }
+
+    #[test]
+    fn workspace_inheritance_validates_edition_msrv_targets_and_edition_2024_deprecations() {
+        // 1. Workspace-level numeric edition and numeric/malformed rust-version fail closed.
+        let mut ws_bad = WorkspaceWiringSnapshot::default();
+        ws_bad.workspace_package.has_edition = true;
+        ws_bad.workspace_package.invalid_edition = true;
+        ws_bad.workspace_package.has_rust_version = true;
+        ws_bad.workspace_package.invalid_rust_version = true;
+        let ws_issues = validate_all_workspace_inheritance("sdk", &ws_bad);
+        assert!(
+            ws_issues
+                .iter()
+                .any(|(_, m)| m.contains("[workspace.package].edition")),
+            "{ws_issues:?}"
+        );
+        assert!(
+            ws_issues
+                .iter()
+                .any(|(_, m)| m.contains("[workspace.package].rust-version")),
+            "{ws_issues:?}"
+        );
+
+        let mut ws_bad_msrv_str = WorkspaceWiringSnapshot::default();
+        ws_bad_msrv_str.workspace_package.has_rust_version = true;
+        ws_bad_msrv_str.workspace_package.rust_version = Some("^1.89".to_string());
+        let ws_str_issues = validate_all_workspace_inheritance("sdk", &ws_bad_msrv_str);
+        assert!(
+            ws_str_issues
+                .iter()
+                .any(|(_, m)| m.contains("[workspace.package].rust-version '^1.89'")),
+            "{ws_str_issues:?}"
+        );
+
+        // 2. Member-level invalid edition, numeric rust-version, missing target name, and
+        //    Edition 2024 deprecated fields fail closed.
+        let mut member_bad = WorkspaceWiringSnapshot::default();
+        member_bad.crate_packages.insert(
+            "examples/sample".to_string(),
+            CratePackageObserved {
+                name: Some("sample".to_string()),
+                edition: Some("2023".to_string()),
+                invalid_rust_version: true,
+                invalid_target_declarations: vec![
+                    "[[bin]] target entry #0 is missing required `name` field".to_string(),
+                ],
+                ..Default::default()
+            },
+        );
+        let m_issues = validate_all_workspace_inheritance("sdk", &member_bad);
+        assert!(
+            m_issues
+                .iter()
+                .any(|(_, m)| m.contains("unsupported Rust edition '2023'")),
+            "{m_issues:?}"
+        );
+        assert!(
+            m_issues
+                .iter()
+                .any(|(_, m)| m.contains("[package].rust-version")),
+            "{m_issues:?}"
+        );
+        assert!(
+            m_issues
+                .iter()
+                .any(|(_, m)| m.contains("missing required `name` field")),
+            "{m_issues:?}"
+        );
+
+        // 3. Edition 2024 deprecated target keys & [project] fail in 2024, pass in 2021 & omitted.
+        let base_dep_pkg = CratePackageObserved {
+            name: Some("sample".to_string()),
+            uses_deprecated_project_section: true,
+            deprecated_2024_target_fields: vec![
+                "[lib].crate_type (use `crate-type`)".to_string(),
+                "[lib].proc_macro (use `proc-macro`)".to_string(),
+            ],
+            ..Default::default()
+        };
+        let mut ed2024 = WorkspaceWiringSnapshot::default();
+        ed2024.crate_packages.insert(
+            "examples/sample".to_string(),
+            CratePackageObserved {
+                edition: Some("2024".to_string()),
+                ..base_dep_pkg.clone()
+            },
+        );
+        let e24_issues = validate_all_workspace_inheritance("sdk", &ed2024);
+        assert!(
+            e24_issues.iter().any(|(_, m)| m.contains("[project]")),
+            "{e24_issues:?}"
+        );
+        assert!(
+            e24_issues
+                .iter()
+                .any(|(_, m)| m.contains("[lib].crate_type")),
+            "{e24_issues:?}"
+        );
+        assert!(
+            e24_issues
+                .iter()
+                .any(|(_, m)| m.contains("[lib].proc_macro")),
+            "{e24_issues:?}"
+        );
+
+        for control_edition in [Some("2021"), Some("2018"), Some("2015"), None] {
+            let mut ctrl = WorkspaceWiringSnapshot::default();
+            ctrl.crate_packages.insert(
+                "examples/sample".to_string(),
+                CratePackageObserved {
+                    edition: control_edition.map(str::to_string),
+                    ..base_dep_pkg.clone()
+                },
+            );
+            let ctrl_issues = validate_all_workspace_inheritance("sdk", &ctrl);
+            assert!(
+                ctrl_issues.is_empty(),
+                "edition {control_edition:?} control must allow pre-2024 keys: {ctrl_issues:?}"
+            );
         }
     }
 }

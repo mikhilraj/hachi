@@ -71,6 +71,7 @@ pub struct WorkspacePackageFields {
     pub invalid_edition: bool,
     pub has_rust_version: bool,
     pub rust_version: Option<String>,
+    pub invalid_rust_version: bool,
     pub has_license: bool,
     /// All field keys defined in `[workspace.package]` (used to validate every inheritable
     /// `[package].<field>.workspace = true` across all workspace members).
@@ -100,6 +101,7 @@ pub struct CratePackageObserved {
     pub edition: Option<String>,
     pub invalid_edition: bool,
     pub rust_version: Option<String>,
+    pub invalid_rust_version: bool,
     pub workspace: Option<String>,
     pub version_workspace: bool,
     pub edition_workspace: bool,
@@ -112,9 +114,16 @@ pub struct CratePackageObserved {
     pub invalid_workspace_fields: Vec<String>,
     /// True when `[lints] workspace = true` is declared cleanly with no extra keys/tables.
     pub lints_workspace: bool,
+    /// True when the manifest used the legacy `[project]` section (rejected in Edition 2024).
+    pub uses_deprecated_project_section: bool,
     /// Deprecated underscored dependency table names (`dev_dependencies`, `build_dependencies`,
     /// `target.<cfg>.dev_dependencies`, `target.<cfg>.build_dependencies`) rejected under Edition 2024.
     pub deprecated_2024_dep_tables: Vec<String>,
+    /// Deprecated underscored target keys (`crate_type`, `proc_macro`) rejected under Edition 2024.
+    pub deprecated_2024_target_fields: Vec<String>,
+    /// Malformed target declarations (non-table `[lib]`, non-array `[[bin]]`/`[[example]]`/
+    /// `[[test]]`/`[[bench]]`, missing/non-string/empty `name`, or invalid target field types).
+    pub invalid_target_declarations: Vec<String>,
     /// True when the crate declares neither an explicit nor an auto-discovered Cargo target.
     pub missing_cargo_target: bool,
     /// Explicit `[lib]` or `[[bin]]` targets declared without `path` whose inferred source file is missing.

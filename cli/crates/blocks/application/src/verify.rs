@@ -15,25 +15,26 @@ use crate::ports::{
     WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use crate::validation::{
-    ExpectedReferencePin, LockOwnership, canonical_infra_dep_edges, extract_planned_dirs_and_files,
-    format_dep_edge, is_canonical_local_workspace_dep, is_supported_generated_edition,
-    resolve_expected_notice_sha256, validate_all_workspace_inheritance,
-    validate_all_workspace_package_collisions, validate_cargo_git_url,
-    validate_copy_mode_no_stale_external_pin, validate_effective_workspace_msrv,
-    validate_enclosing_ancestor_workspace_captures_scoped, validate_generated_crate_file_mappings,
-    validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
-    validate_local_workspace_dep, validate_lock_managed_path_overlaps,
+    ExpectedReferencePin, LockOwnership, canonical_infra_dep_edges, derive_expected_members,
+    extract_planned_dirs_and_files, format_dep_edge, is_canonical_local_workspace_dep,
+    is_supported_generated_edition, is_valid_sha256_hex, resolve_expected_notice_sha256,
+    validate_all_workspace_inheritance, validate_all_workspace_package_collisions,
+    validate_cargo_git_url, validate_copy_mode_no_stale_external_pin,
+    validate_effective_workspace_msrv, validate_enclosing_ancestor_workspace_captures_scoped,
+    validate_generated_crate_file_mappings, validate_incompatible_external_owners,
+    validate_kernel_reuse_no_duplicate_local_domain, validate_local_workspace_dep,
+    validate_lock_managed_path_overlaps, validate_lock_row_identity_against_manifest,
     validate_managed_package_name_collisions, validate_missing_workspace_dependencies,
     validate_owner_registry_conflicts, validate_reference_crate_edges,
-    validate_reference_workspace_dep, validate_unmatched_workspace_member_globs,
-    validate_workspace_default_members, validate_workspace_package_edition,
+    validate_reference_workspace_dep, validate_row_transitive_requires,
+    validate_unmatched_workspace_member_globs, validate_workspace_default_members,
+    validate_workspace_package_edition,
 };
 use blocks_domain::model::{
-    BlockManifest, BlocksLock, CopyMapping, CopySource, InstallMode, LockedBlock,
-    WorkspaceLocalView, check_path_component_hygiene, join_workspace_rel_path,
-    normalize_repo_rel_path, normalize_workspace_root,
+    BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, WorkspaceLocalView,
+    check_path_component_hygiene, join_workspace_rel_path, normalize_repo_rel_path,
+    normalize_workspace_root,
 };
-use blocks_domain::semver::Version;
 use shared_kernel_domain::error::Result;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,6 +129,7 @@ pub fn verify_workspace_with_options(
         BTreeMap::new();
     let mut manifest_cache: BTreeMap<String, std::result::Result<BlockManifest, String>> =
         BTreeMap::new();
+    let mut ws_phys_cache: BTreeMap<String, PhysicalPathKey> = BTreeMap::new();
     let mut ok = true;
 
     for (lock_key, locked) in &lock.blocks {
@@ -200,8 +202,13 @@ pub fn verify_workspace_with_options(
             Ok(manifest) => {
                 match verify_block_integrity(catalog, digest, &manifest, require_dist) {
                     Ok(()) => {
-                        let identity_mismatches =
-                            verify_lock_identity_against_manifest(locked, &manifest)?;
+                        let identity_mismatches: Vec<String> =
+                            validate_lock_row_identity_against_manifest(
+                                lock_key, locked, &manifest,
+                            )
+                            .into_iter()
+                            .map(|(_, msg)| msg)
+                            .collect();
                         if identity_mismatches.is_empty() {
                             (true, None, Some(manifest))
                         } else {
@@ -374,82 +381,19 @@ pub fn verify_workspace_with_options(
 
         // 2b. Verify every transitively required `requires_blocks` dependency exists in
         //     `.hachi/blocks.lock.toml` with the SAME `target` AND the SAME physical
-        //     `workspace_root`.
-        if let Some(manifest) = &manifest_opt
-            && !manifest.requires_blocks.is_empty()
-        {
-            let mut visited_reqs: BTreeSet<String> = BTreeSet::new();
-            visited_reqs.insert(manifest.id.clone());
-            let mut req_queue: std::collections::VecDeque<String> =
-                manifest.requires_blocks.iter().cloned().collect();
-            while let Some(req_id) = req_queue.pop_front() {
-                if !visited_reqs.insert(req_id.clone()) {
-                    continue;
-                }
-                let req_key = BlocksLock::key(&locked.target, &req_id);
-                match lock.blocks.get(&req_key) {
-                    None => {
-                        wiring_issues.push(format!(
-                            "blocks.lock.toml is missing required dependency block '{req_id}' (key '{req_key}') transitively required by '{}' for target '{}'",
-                            locked.id, locked.target
-                        ));
-                    }
-                    Some(req_locked) => {
-                        if req_locked.target != locked.target {
-                            wiring_issues.push(format!(
-                                "required dependency block '{req_id}' ('{req_key}') has target '{}' != expected '{}'",
-                                req_locked.target, locked.target
-                            ));
-                        }
-                        if let Some((_, ws_phys)) = &valid_ws_info {
-                            let req_ws_valid = !req_locked.workspace_root.is_empty()
-                                && check_path_component_hygiene(&req_locked.workspace_root).is_ok()
-                                && !req_locked.workspace_root.contains('\\')
-                                && !req_locked.workspace_root.starts_with('/')
-                                && !req_locked.workspace_root.split('/').any(|seg| seg == "..");
-                            if !req_ws_valid {
-                                wiring_issues.push(format!(
-                                    "required dependency block '{req_id}' ('{req_key}') has invalid workspace_root '{}'",
-                                    req_locked.workspace_root
-                                ));
-                            } else {
-                                let req_ws_norm =
-                                    normalize_workspace_root(&req_locked.workspace_root);
-                                let req_ws_phys =
-                                    workspace.resolve_physical_path_key(&req_ws_norm)?;
-                                if !req_ws_phys.same_target(ws_phys) {
-                                    wiring_issues.push(format!(
-                                        "required dependency block '{req_id}' ('{req_key}') is bound to workspace_root '{}' which does not match '{}' physical workspace_root '{}'",
-                                        req_locked.workspace_root,
-                                        locked.id,
-                                        locked.workspace_root
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                if !manifest_cache.contains_key(&req_id) {
-                    let res = catalog.load_manifest(&req_id).map_err(|e| e.to_string());
-                    manifest_cache.insert(req_id.clone(), res);
-                }
-                match manifest_cache.get(&req_id) {
-                    Some(Ok(req_manifest)) => {
-                        for transitive in &req_manifest.requires_blocks {
-                            if !visited_reqs.contains(transitive) {
-                                req_queue.push_back(transitive.clone());
-                            }
-                        }
-                    }
-                    Some(Err(err)) => {
-                        wiring_issues.push(format!(
-                            "unable to load catalog manifest for required dependency block '{req_id}' of '{}': {err}",
-                            locked.id
-                        ));
-                    }
-                    None => {}
-                }
-            }
+        //     `workspace_root` (shared identically with `install.rs`).
+        if let Some(manifest) = &manifest_opt {
+            let row_ws_phys = valid_ws_info.as_ref().map(|(_, phys)| phys);
+            wiring_issues.extend(validate_row_transitive_requires(
+                catalog,
+                workspace,
+                &lock,
+                locked,
+                manifest,
+                row_ws_phys,
+                &mut manifest_cache,
+                &mut ws_phys_cache,
+            )?);
         }
 
         // 3. Strict independently-derived live Cargo.toml (workspace, local/kernel/external deps,
@@ -532,10 +476,6 @@ pub fn verify_workspace_with_options(
     })
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn check_locked_file_on_disk(
     workspace: &impl WorkspaceStore,
@@ -590,314 +530,6 @@ fn check_locked_file_on_disk(
         }
     }
     Ok(())
-}
-
-/// Independently validates every identity, provenance, pin, member, and owner field of
-/// `locked` against the authoritative catalog `manifest` (never trusting lock self-reports).
-fn verify_lock_identity_against_manifest(
-    locked: &LockedBlock,
-    manifest: &BlockManifest,
-) -> Result<Vec<String>> {
-    let mut errs = Vec::new();
-    if locked.id != manifest.id {
-        errs.push(format!(
-            "lock id '{}' != catalog id '{}'",
-            locked.id, manifest.id
-        ));
-    }
-    if let Err(err) = Version::parse_semver(&locked.version) {
-        errs.push(format!(
-            "lock version '{}' for '{}' is not a valid SemVer 2.0.0 version: {err}",
-            locked.version, manifest.id
-        ));
-    }
-    if let Err(err) = Version::parse_semver(&manifest.version) {
-        errs.push(format!(
-            "catalog version '{}' for '{}' is not a valid SemVer 2.0.0 version: {err}",
-            manifest.version, manifest.id
-        ));
-    }
-    if locked.version != manifest.version {
-        errs.push(format!(
-            "lock version '{}' != catalog version '{}' for '{}'",
-            locked.version, manifest.version, manifest.id
-        ));
-    }
-    if locked.manifest_sha256.is_empty() {
-        errs.push(format!(
-            "unbound_manifest_digest: lock entry for '{}' is missing manifest_sha256; reinstall or rebind explicitly against the active catalog",
-            manifest.id
-        ));
-    } else if !is_valid_sha256_hex(&locked.manifest_sha256) {
-        errs.push(format!(
-            "lock manifest_sha256 '{}' for '{}' is not a valid SHA-256 hex digest",
-            locked.manifest_sha256, manifest.id
-        ));
-    } else if locked.manifest_sha256 != manifest.manifest_sha256 {
-        errs.push(format!(
-            "lock manifest_sha256 '{}' != catalog manifest_sha256 '{}' for '{}' (catalog manifest changed or mismatched overlay)",
-            locked.manifest_sha256, manifest.manifest_sha256, manifest.id
-        ));
-    }
-    if locked.capability != manifest.capability {
-        errs.push(format!(
-            "lock capability '{}' != catalog capability '{}' for '{}'",
-            locked.capability, manifest.capability, manifest.id
-        ));
-    }
-    if locked.license != manifest.license {
-        errs.push(format!(
-            "lock license '{}' != catalog license '{}' for '{}'",
-            locked.license, manifest.license, manifest.id
-        ));
-    }
-    if locked.msrv != manifest.msrv {
-        errs.push(format!(
-            "lock msrv '{}' != catalog msrv '{}' for '{}'",
-            locked.msrv, manifest.msrv, manifest.id
-        ));
-    }
-    if locked.repo != manifest.provenance.repo {
-        errs.push(format!(
-            "lock repo '{}' != catalog repo '{}' for '{}'",
-            locked.repo, manifest.provenance.repo, manifest.id
-        ));
-    }
-    if locked.tag != manifest.provenance.tag {
-        errs.push(format!(
-            "lock tag '{}' != catalog tag '{}' for '{}'",
-            locked.tag, manifest.provenance.tag, manifest.id
-        ));
-    }
-    if locked.rev != manifest.provenance.rev {
-        errs.push(format!(
-            "lock rev '{}' != catalog rev '{}' for '{}'",
-            locked.rev, manifest.provenance.rev, manifest.id
-        ));
-    }
-    if locked.distribution_tree_sha256 != manifest.provenance.distribution_tree_sha256 {
-        errs.push(format!(
-            "lock distribution_tree_sha256 '{}' != catalog '{}'",
-            locked.distribution_tree_sha256, manifest.provenance.distribution_tree_sha256
-        ));
-    }
-    if locked.templates_tree_sha256 != manifest.provenance.templates_tree_sha256 {
-        errs.push(format!(
-            "lock templates_tree_sha256 '{}' != catalog '{}'",
-            locked.templates_tree_sha256, manifest.provenance.templates_tree_sha256
-        ));
-    }
-    if locked.update_policy != manifest.provenance.update_policy {
-        errs.push(format!(
-            "lock update_policy '{}' != catalog '{}'",
-            locked.update_policy.as_str(),
-            manifest.provenance.update_policy.as_str()
-        ));
-    }
-
-    // Independently derive expected normalized NOTICE digest from manifest distribution files.
-    match resolve_expected_notice_sha256(manifest) {
-        Ok(expected_notice_sha) => {
-            if locked.notice_sha256 != expected_notice_sha {
-                errs.push(format!(
-                    "lock notice_sha256 '{:?}' != catalog NOTICE digest '{:?}' for '{}'",
-                    locked.notice_sha256, expected_notice_sha, manifest.id
-                ));
-            }
-        }
-        Err(reason) => errs.push(reason),
-    }
-
-    if !manifest.targets.iter().any(|t| t == &locked.target) {
-        errs.push(format!(
-            "lock target '{}' is not supported by catalog block '{}'",
-            locked.target, manifest.id
-        ));
-    }
-    let expected_slot = manifest.slot_for_target(&locked.target);
-    if locked.slot != expected_slot {
-        errs.push(format!(
-            "lock slot '{}' != expected slot '{}' for target '{}'",
-            locked.slot, expected_slot, locked.target
-        ));
-    }
-    if !manifest.supported_modes.contains(&locked.mode) {
-        errs.push(format!(
-            "lock mode '{}' is not supported by catalog block '{}'",
-            locked.mode.as_str(),
-            manifest.id
-        ));
-    }
-    if locked.used_kernel_port && !manifest.reuse_kernel_port {
-        errs.push(format!(
-            "lock claims used_kernel_port=true but catalog block '{}' has reuse_kernel_port=false",
-            manifest.id
-        ));
-    }
-
-    let expected_owner_key = format!("{expected_slot}-{}", manifest.layer);
-    let expected_owner_path = format!("crates/shared/{expected_slot}/{}", manifest.layer);
-    let expected_owner_pkg = BlockManifest::rust_package_name(&expected_slot, &manifest.layer);
-    if locked.owner_key != expected_owner_key {
-        errs.push(format!(
-            "lock owner_key '{}' != expected '{expected_owner_key}'",
-            locked.owner_key
-        ));
-    }
-    if locked.owner_crate_path != expected_owner_path {
-        errs.push(format!(
-            "lock owner_crate_path '{}' != expected '{expected_owner_path}'",
-            locked.owner_crate_path
-        ));
-    }
-    if locked.owner_package != expected_owner_pkg {
-        errs.push(format!(
-            "lock owner_package '{}' != expected '{expected_owner_pkg}'",
-            locked.owner_package
-        ));
-    }
-
-    let expected_members = derive_expected_members(locked, manifest);
-    let locked_members_set: BTreeSet<String> = locked.installed_members.iter().cloned().collect();
-    if locked.installed_members.len() != locked_members_set.len()
-        || locked_members_set != expected_members
-    {
-        errs.push(format!(
-            "lock installed_members ({:?}) != expected ({:?})",
-            locked.installed_members, expected_members
-        ));
-    }
-
-    match locked.mode {
-        InstallMode::Reference => match &manifest.reference {
-            None => errs.push(format!(
-                "lock uses reference mode but catalog block '{}' has no [reference] spec",
-                manifest.id
-            )),
-            Some(spec) => {
-                if locked.reference_package.as_deref() != Some(spec.package_name.as_str()) {
-                    errs.push(format!(
-                        "lock reference_package '{:?}' != catalog '{}'",
-                        locked.reference_package, spec.package_name
-                    ));
-                }
-                if let Err(err) = Version::parse_semver(&spec.package_version) {
-                    errs.push(format!(
-                        "catalog [reference].package_version '{}' for '{}' is not valid SemVer 2.0.0: {err}",
-                        spec.package_version, manifest.id
-                    ));
-                }
-                if let Some(lv) = locked.reference_version.as_deref()
-                    && let Err(err) = Version::parse_semver(lv)
-                {
-                    errs.push(format!(
-                        "lock reference_version '{lv}' for '{}' is not valid SemVer 2.0.0: {err}",
-                        manifest.id
-                    ));
-                }
-                if locked.reference_version.as_deref() != Some(spec.package_version.as_str()) {
-                    errs.push(format!(
-                        "lock reference_version '{:?}' != catalog '{}'",
-                        locked.reference_version, spec.package_version
-                    ));
-                }
-                if locked.reference_default_features != Some(spec.default_features) {
-                    errs.push(format!(
-                        "lock reference_default_features '{:?}' != catalog '{}'",
-                        locked.reference_default_features, spec.default_features
-                    ));
-                }
-                if !matches!(
-                    locked.reference_source_kind.as_deref(),
-                    Some("git-rev") | Some("version")
-                ) {
-                    errs.push(format!(
-                        "lock reference_source_kind '{:?}' must be 'git-rev' or 'version'",
-                        locked.reference_source_kind
-                    ));
-                }
-                match locked.reference_source_kind.as_deref() {
-                    Some("version") => {
-                        if let Some(stale_git) = locked.reference_git_url.as_deref() {
-                            errs.push(format!(
-                                "lock reference_git_url '{stale_git}' is unexpected for version-pinned block '{}'",
-                                manifest.id
-                            ));
-                        }
-                    }
-                    _ => {
-                        let effective_git = locked
-                            .reference_git_url
-                            .as_deref()
-                            .unwrap_or(manifest.provenance.repo.as_str());
-                        if let Err(reason) = validate_cargo_git_url(effective_git) {
-                            errs.push(format!(
-                                "lock reference_git_url '{effective_git}' for '{}' is not a valid Cargo Git URL: {reason}",
-                                manifest.id
-                            ));
-                        }
-                    }
-                }
-                let mut seen_feats = BTreeSet::new();
-                let mut expected_gated = BTreeMap::new();
-                for feat in &locked.reference_features {
-                    if !seen_feats.insert(feat.as_str()) {
-                        errs.push(format!(
-                            "lock reference_features contains duplicate feature '{feat}'"
-                        ));
-                    }
-                    if !spec.optional_features.contains(feat) {
-                        errs.push(format!(
-                            "lock reference_features lists undeclared feature '{feat}' for '{}'",
-                            manifest.id
-                        ));
-                    }
-                    if let Some(cfg) = spec.target_gated_features.get(feat) {
-                        expected_gated.insert(feat.clone(), cfg.clone());
-                    }
-                }
-                if locked.target_gated_features != expected_gated {
-                    errs.push(format!(
-                        "lock target_gated_features ({:?}) != expected ({:?})",
-                        locked.target_gated_features, expected_gated
-                    ));
-                }
-            }
-        },
-        InstallMode::Copy => {
-            if locked.reference_package.is_some()
-                || locked.reference_version.is_some()
-                || locked.reference_source_kind.is_some()
-                || locked.reference_git_url.is_some()
-                || locked.reference_default_features.is_some()
-                || !locked.reference_features.is_empty()
-                || !locked.target_gated_features.is_empty()
-            {
-                errs.push(format!(
-                    "lock for copy-mode block '{}' carries stale reference-mode pin fields",
-                    manifest.id
-                ));
-            }
-        }
-        InstallMode::Create => {
-            errs.push(format!(
-                "lock for '{}' cannot use 'create' mode",
-                manifest.id
-            ));
-        }
-    }
-
-    Ok(errs)
-}
-
-fn derive_expected_members(locked: &LockedBlock, manifest: &BlockManifest) -> BTreeSet<String> {
-    let slot = manifest.slot_for_target(&locked.target);
-    let mut members = BTreeSet::new();
-    if !locked.used_kernel_port && !manifest.port_copy_files.is_empty() {
-        members.insert(format!("crates/shared/{slot}/domain"));
-    }
-    members.insert(format!("crates/shared/{slot}/{}", manifest.layer));
-    members
 }
 
 /// Independently derives the exact set of managed file paths and their authoritative source

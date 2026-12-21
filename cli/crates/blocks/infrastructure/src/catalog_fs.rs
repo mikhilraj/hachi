@@ -1035,6 +1035,30 @@ impl RawBlockManifest {
                         r.package_version
                     ))
                 })?;
+                for feat in &r.optional_features {
+                    if feat.is_empty() || feat != feat.trim() || feat.chars().any(char::is_control)
+                    {
+                        return Err(HachiError::InvalidManifest(format!(
+                            "{}: invalid [reference].optional_features entry '{feat}'",
+                            path.display()
+                        )));
+                    }
+                }
+                for (feat, cfg) in &r.target_gated_features {
+                    if feat.is_empty() || feat != feat.trim() || feat.chars().any(char::is_control)
+                    {
+                        return Err(HachiError::InvalidManifest(format!(
+                            "{}: invalid [reference.target_gated_features] feature key '{feat}'",
+                            path.display()
+                        )));
+                    }
+                    if cfg.is_empty() || cfg != cfg.trim() || cfg.chars().any(char::is_control) {
+                        return Err(HachiError::InvalidManifest(format!(
+                            "{}: invalid [reference.target_gated_features].{feat} cfg predicate '{cfg}'",
+                            path.display()
+                        )));
+                    }
+                }
                 Some(ReferenceSpec {
                     package_name: r.package_name,
                     package_version: r.package_version,
