@@ -93,6 +93,12 @@ pub fn guidance_root(repo: &Path, allow_example: bool) -> Result<PathBuf> {
     Ok(root)
 }
 
+/// Canonical consumer repository root shared across nested `blocks` previews, `verify`, and
+/// `hachi_apply_plan`.
+pub fn resolve_consumer_root(repo: &Path) -> Result<PathBuf> {
+    guidance_root(repo, true)
+}
+
 // Never retain a ResolvedStack here. Its shared pin lease belongs to the request.
 type ProjectKey = (PathBuf, PathBuf);
 const MAX_LIVE_PROJECTS: usize = 2;

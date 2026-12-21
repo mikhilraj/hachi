@@ -2,8 +2,7 @@
 
 use crate::cache::{resolve_stack, resolve_stack_read_only};
 use crate::error::{HachiError, Result};
-use crate::graph::GraphCache;
-use crate::pin::discover_repo_root;
+use crate::graph::{GraphCache, resolve_consumer_root};
 use blocks_application::domain::model::{BlockRole, InstallMode};
 use blocks_application::domain::search::SearchQuery;
 use blocks_application::install::{
@@ -32,7 +31,7 @@ pub fn run_blocks_action(
     offline: bool,
     action: BlocksAction,
 ) -> Result<(String, bool)> {
-    let repo_root = discover_repo_root(repo_dir)?;
+    let repo_root = resolve_consumer_root(repo_dir)?;
     let resolved = resolve_stack(&repo_root, offline)?;
     let workspace = FsWorkspaceStore::new(&repo_root);
 
@@ -232,7 +231,7 @@ pub(crate) fn mcp_search(
     cache_dirs: Vec<PathBuf>,
 ) -> Result<String> {
     query.validate()?;
-    let repo_root = discover_repo_root(repo_dir)?;
+    let repo_root = resolve_consumer_root(repo_dir)?;
     let resolved = resolve_stack_read_only(&repo_root)?;
     let catalog = LeasedCatalogStore::new(
         resolved.stack_dir(),
@@ -253,7 +252,7 @@ pub(crate) fn mcp_show(
     extra_catalogs: Vec<PathBuf>,
     cache_dirs: Vec<PathBuf>,
 ) -> Result<Value> {
-    let repo_root = discover_repo_root(repo_dir)?;
+    let repo_root = resolve_consumer_root(repo_dir)?;
     let resolved = resolve_stack_read_only(&repo_root)?;
     let catalog = LeasedCatalogStore::new(
         resolved.stack_dir(),
@@ -275,7 +274,7 @@ pub(crate) fn mcp_install_preview(
     extra_catalogs: Vec<PathBuf>,
     cache_dirs: Vec<PathBuf>,
 ) -> Result<(Value, bool)> {
-    let repo_root = discover_repo_root(repo_dir)?;
+    let repo_root = resolve_consumer_root(repo_dir)?;
     let resolved = resolve_stack_read_only(&repo_root)?;
     let catalog = LeasedCatalogStore::new(
         resolved.stack_dir(),
@@ -298,7 +297,7 @@ pub(crate) fn mcp_verify(
     extra_catalogs: Vec<PathBuf>,
     cache_dirs: Vec<PathBuf>,
 ) -> Result<(Value, bool)> {
-    let repo_root = discover_repo_root(repo_dir)?;
+    let repo_root = resolve_consumer_root(repo_dir)?;
     let resolved = resolve_stack_read_only(&repo_root)?;
     let catalog = LeasedCatalogStore::new(
         resolved.stack_dir(),

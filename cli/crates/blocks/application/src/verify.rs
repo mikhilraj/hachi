@@ -18,9 +18,10 @@ use crate::validation::{
     validate_all_workspace_package_collisions,
     validate_enclosing_ancestor_workspace_captures_scoped, validate_lock_managed_path_overlaps,
     validate_lock_row_identity_against_manifest, validate_lock_row_mode_and_reference_structure,
-    validate_lock_row_structural_wiring, validate_missing_workspace_dependencies,
-    validate_row_transitive_requires, validate_unmatched_workspace_member_globs,
-    validate_workspace_default_members, validate_workspace_package_edition,
+    validate_lock_row_structural_wiring, validate_lock_row_tree_digests,
+    validate_missing_workspace_dependencies, validate_row_transitive_requires,
+    validate_unmatched_workspace_member_globs, validate_workspace_default_members,
+    validate_workspace_package_edition,
 };
 use blocks_domain::model::{
     BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, WorkspaceLocalView,
@@ -207,14 +208,19 @@ pub fn verify_workspace_with_options(
                             (false, Some(identity_mismatches.join("; ")), Some(manifest))
                         }
                     }
-                    Err(err) => (false, Some(err.to_string()), Some(manifest)),
+                    Err(err) => {
+                        for (_, msg) in
+                            validate_lock_row_tree_digests(lock_key, locked, Some(&manifest))
+                        {
+                            wiring_issues.push(msg);
+                        }
+                        (false, Some(err.to_string()), Some(manifest))
+                    }
                 }
             }
             Err(err) => {
-                if locked.manifest_sha256.is_empty() {
-                    wiring_issues.push(format!(
-                        "unbound_manifest_digest: blocks.lock.toml entry '{lock_key}' is missing manifest_sha256"
-                    ));
+                for (_, msg) in validate_lock_row_tree_digests(lock_key, locked, None) {
+                    wiring_issues.push(msg);
                 }
                 for (_, msg) in validate_lock_row_mode_and_reference_structure(lock_key, locked) {
                     wiring_issues.push(msg);

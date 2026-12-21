@@ -91,7 +91,29 @@ fn is_blocks_plan(plan: &Value) -> bool {
         || plan.get("coordinated_lock_keys").is_some()
 }
 
-fn verify_blocks_plan_sha256(plan: &Value) -> std::result::Result<(), String> {
+fn operation_targets_managed_lock(op: &Value) -> bool {
+    let Some(raw) = op.get("path").and_then(Value::as_str) else {
+        return false;
+    };
+    let normalized = catalog_domain::paths::relative(raw).unwrap_or_else(|_| {
+        raw.replace('\\', "/")
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect::<Vec<_>>()
+            .join("/")
+    });
+    shared_text_infrastructure::casefold::name_key(&normalized) == ".hachi/blocks.lock.toml"
+}
+
+fn verify_blocks_plan_sha256(
+    plan: &Value,
+    touches_managed_lock: bool,
+) -> std::result::Result<(), String> {
+    if plan.get("schema_version").and_then(Value::as_str) != Some("hachi.change_plan/v1") {
+        return Err(
+            "blocks change plan must declare schema_version = 'hachi.change_plan/v1'".into(),
+        );
+    }
     let expected = plan
         .get("plan_sha256")
         .and_then(Value::as_str)
@@ -99,16 +121,17 @@ fn verify_blocks_plan_sha256(plan: &Value) -> std::result::Result<(), String> {
     if !is_sha256_hex(expected) {
         return Err(format!("invalid plan_sha256 digest '{expected}'"));
     }
-    if let Some(conflicts) = plan.get("conflicts") {
-        let Some(arr) = conflicts.as_array() else {
-            return Err("plan.conflicts must be an array".into());
-        };
-        if !arr.is_empty() {
-            return Err(format!(
-                "refusing to apply blocks plan containing {} unresolved conflict(s)",
-                arr.len()
-            ));
-        }
+    let conflicts = plan
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            "missing or non-array field 'conflicts' on blocks change plan".to_string()
+        })?;
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "refusing to apply blocks plan containing {} unresolved conflict(s)",
+            conflicts.len()
+        ));
     }
 
     fn req_str<'a>(obj: &'a Value, key: &str, ctx: &str) -> std::result::Result<&'a str, String> {
@@ -150,6 +173,11 @@ fn verify_blocks_plan_sha256(plan: &Value) -> std::result::Result<(), String> {
         .get("resolved_packages")
         .and_then(Value::as_array)
         .ok_or_else(|| "missing or non-array field 'resolved_packages' in plan".to_string())?;
+    if touches_managed_lock && pkgs.is_empty() {
+        return Err(
+            "blocks plan touching '.hachi/blocks.lock.toml' must include resolved_packages".into(),
+        );
+    }
     out.push_str(&format!("packages:{}\n", pkgs.len()));
     for pkg in pkgs {
         push_len_prefixed(&mut out, req_str(pkg, "target", "resolved_packages[]")?);
@@ -199,8 +227,15 @@ fn verify_blocks_plan_sha256(plan: &Value) -> std::result::Result<(), String> {
         .ok_or_else(|| "missing or non-array field 'operations' in plan".to_string())?;
     out.push_str(&format!("operations:{}\n", ops.len()));
     for op in ops {
-        push_len_prefixed(&mut out, req_str(op, "path", "operations[]")?);
-        push_len_prefixed(&mut out, req_str(op, "action", "operations[]")?);
+        let op_path = req_str(op, "path", "operations[]")?;
+        let op_action = req_str(op, "action", "operations[]")?;
+        if !matches!(op_action, "create" | "update" | "noop") {
+            return Err(format!(
+                "disallowed operation action '{op_action}' on '{op_path}' in blocks change plan"
+            ));
+        }
+        push_len_prefixed(&mut out, op_path);
+        push_len_prefixed(&mut out, op_action);
         push_len_prefixed(&mut out, req_str(op, "owner_target", "operations[]")?);
         push_len_prefixed(
             &mut out,
@@ -514,7 +549,11 @@ pub(super) fn run(
         .as_array()
         .ok_or_else(|| invalid("expected plan.operations"))?;
     let approved = args.get("approve") == Some(&Value::Bool(true));
-    let root = Dir::open(repo)?;
+    // Refuse a symlinked or non-directory caller path before resolving the canonical consumer
+    // repository root shared identically with nested `blocks` preview and `verify`.
+    let _ = Dir::open(repo)?;
+    let resolved_repo = resolve_consumer_root(repo)?;
+    let root = Dir::open(&resolved_repo)?;
     let _writer = Writer::acquire(&root)?;
     #[cfg(unix)]
     let _lock = root.lock_exclusive_while(|| {
@@ -526,7 +565,7 @@ pub(super) fn run(
         Ok(())
     })?;
     check_cancelled()?;
-    let graph = cache.snapshot(repo)?;
+    let graph = cache.snapshot(&resolved_repo)?;
     let revision = |key: &str, expected: &str| Revision {
         embedded: constraint(plan.get(key)),
         expected_in_plan: constraint(plan.get(expected)),
@@ -538,11 +577,13 @@ pub(super) fn run(
             Some(Value::Array(arr)) => (arr.as_slice(), None),
             Some(_) => (&[], Some("plan.read_preconditions must be an array".into())),
         };
-    if plan_integrity_error.is_none()
-        && is_blocks_plan(plan)
-        && let Err(err) = verify_blocks_plan_sha256(plan)
-    {
-        plan_integrity_error = Some(err);
+    let touches_managed_lock = ops.iter().any(operation_targets_managed_lock);
+    let mut blocks_plan_verified = false;
+    if plan_integrity_error.is_none() && (is_blocks_plan(plan) || touches_managed_lock) {
+        match verify_blocks_plan_sha256(plan, touches_managed_lock) {
+            Ok(()) => blocks_plan_verified = true,
+            Err(err) => plan_integrity_error = Some(err),
+        }
     }
     let request = Request {
         approved,
@@ -550,6 +591,7 @@ pub(super) fn run(
         snapshot: revision("snapshot_id", "expected_snapshot_id"),
         contract: revision("contract_fingerprint", "expected_contract_fingerprint"),
         plan_integrity_error,
+        blocks_plan_verified,
     };
     let prepared = application::preflight(
         &Held(&root),
@@ -687,18 +729,18 @@ mod tests {
             ],
             "plan_sha256": plan_sha,
         });
-        assert!(verify_blocks_plan_sha256(&valid_plan).is_ok());
+        assert!(verify_blocks_plan_sha256(&valid_plan, false).is_ok());
 
         let mut stripped_pre = valid_plan.clone();
         stripped_pre
             .as_object_mut()
             .unwrap()
             .remove("read_preconditions");
-        assert!(verify_blocks_plan_sha256(&stripped_pre).is_err());
+        assert!(verify_blocks_plan_sha256(&stripped_pre, false).is_err());
 
         let mut mutated_sha = valid_plan.clone();
         mutated_sha["read_preconditions"][0]["sha256"] = json!("b".repeat(64));
-        assert!(verify_blocks_plan_sha256(&mutated_sha).is_err());
+        assert!(verify_blocks_plan_sha256(&mutated_sha, false).is_err());
 
         let mut missing_digest = valid_plan;
         missing_digest
@@ -706,6 +748,82 @@ mod tests {
             .unwrap()
             .remove("plan_sha256");
         assert!(is_blocks_plan(&missing_digest));
-        assert!(verify_blocks_plan_sha256(&missing_digest).is_err());
+        assert!(verify_blocks_plan_sha256(&missing_digest, false).is_err());
+    }
+
+    #[test]
+    fn managed_lock_path_detection_and_complete_sealed_blocks_plan_checks() {
+        for path in [
+            ".hachi/blocks.lock.toml",
+            "./.hachi/blocks.lock.toml",
+            ".hachi//blocks.lock.toml",
+            ".hachi\\blocks.lock.toml",
+            ".HACHI/BLOCKS.LOCK.TOML",
+        ] {
+            let op = json!({"path": path, "action": "update", "content": "x"});
+            assert!(
+                operation_targets_managed_lock(&op),
+                "path '{path}' must be recognized as managed lock target"
+            );
+        }
+        assert!(!operation_targets_managed_lock(
+            &json!({"path": ".hachi/hachi.toml", "action": "update", "content": "x"})
+        ));
+
+        // Unsealed non-blocks plan targeting `.hachi/blocks.lock.toml` fails sealed verification.
+        let unsealed = json!({
+            "schema_version": "hachi.change_plan/v1",
+            "operations": [{"path": ".hachi/blocks.lock.toml", "action": "update", "content": "x"}]
+        });
+        assert!(!is_blocks_plan(&unsealed));
+        assert!(verify_blocks_plan_sha256(&unsealed, true).is_err());
+
+        // Blocks plan with missing `conflicts`, non-empty `conflicts`, empty `resolved_packages`,
+        // or `delete` action targeting `.hachi/blocks.lock.toml` MUST be rejected.
+        let post = sha256_hex(b"schema_version = 1\n");
+        let mut payload = String::from("hachi.blocks.plan/v1\n");
+        for field in ["rust-sdk", "sdk", "test-obs", "snap"] {
+            push_len_prefixed(&mut payload, field);
+        }
+        payload.push_str("coordinated:0\npackages:0\noperations:1\n");
+        push_len_prefixed(&mut payload, ".hachi/blocks.lock.toml");
+        push_len_prefixed(&mut payload, "update");
+        push_len_prefixed(&mut payload, "_cross_target");
+        push_len_prefixed(&mut payload, "<none>");
+        push_len_prefixed(&mut payload, "<none>");
+        push_len_prefixed(&mut payload, &post);
+        payload.push_str("read_preconditions:0\n");
+        let empty_pkgs_plan = json!({
+            "schema_version": "hachi.change_plan/v1",
+            "target": "rust-sdk",
+            "workspace_root": "sdk",
+            "requested_block": "test-obs",
+            "catalog_snapshot": "snap",
+            "coordinated_lock_keys": [],
+            "resolved_packages": [],
+            "conflicts": [],
+            "operations": [{
+                "path": ".hachi/blocks.lock.toml",
+                "action": "update",
+                "owner_target": "_cross_target",
+                "pre_sha256": null,
+                "base_sha256": null,
+                "post_sha256": post,
+                "content": "schema_version = 1\n",
+            }],
+            "plan_sha256": sha256_hex(payload.as_bytes()),
+        });
+        assert!(verify_blocks_plan_sha256(&empty_pkgs_plan, true).is_err());
+
+        let mut delete_plan = empty_pkgs_plan.clone();
+        delete_plan["operations"][0]["action"] = json!("delete");
+        assert!(verify_blocks_plan_sha256(&delete_plan, true).is_err());
+
+        let mut missing_conflicts = empty_pkgs_plan.clone();
+        missing_conflicts
+            .as_object_mut()
+            .unwrap()
+            .remove("conflicts");
+        assert!(verify_blocks_plan_sha256(&missing_conflicts, false).is_err());
     }
 }

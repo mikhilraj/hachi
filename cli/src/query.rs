@@ -16,7 +16,8 @@ use std::path::Path;
 pub mod graph {
     pub(crate) use catalog_infrastructure::graph::{
         DEFAULT_BYTES, GraphCache, ImpactFilter, Inspection, MAX_BYTES, MIN_BYTES, commit_log,
-        compile, finish_budget, git_sources, guidance_root, relative, validate_base, with_guidance,
+        compile, finish_budget, git_sources, guidance_root, relative, resolve_consumer_root,
+        validate_base, with_guidance,
     };
     pub use catalog_infrastructure::graph::{
         TaskPackFilter, audit_cli, audit_summary, expand_sections, task_pack,

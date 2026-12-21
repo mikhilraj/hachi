@@ -18,6 +18,7 @@ use blocks_domain::model::{
     WorkspaceLocalView, join_workspace_rel_path, managed_crate_paths_overlap_normalized,
     normalize_repo_rel_path, normalize_workspace_root,
 };
+use shared_digest_infrastructure::sha256_hex;
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::Dir;
 use shared_serialization_infrastructure::{serde, toml, toml_edit};
@@ -427,12 +428,14 @@ impl FsWorkspaceStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_workspace_manifest_cached<'a>(
         &self,
         ws_norm_dir: &str,
         ws_cargo_rel: &str,
         visit_budget: &mut VisitBudget,
         malformed: &mut MalformedDiagnostics,
+        inspected_digests: &mut BTreeMap<String, String>,
         cache: &'a mut BTreeMap<String, ExternalWorkspaceCacheEntry>,
     ) -> Result<&'a ExternalWorkspaceCacheEntry> {
         if !cache.contains_key(ws_norm_dir) {
@@ -455,69 +458,80 @@ impl FsWorkspaceStore {
             };
             let entry = match self.read_file(&cargo_rel)? {
                 None => ExternalWorkspaceCacheEntry::Missing,
-                Some(raw) => match raw.parse::<toml::Table>() {
-                    Err(err) => ExternalWorkspaceCacheEntry::Invalid(format!("{cargo_rel}: {err}")),
-                    Ok(table) => match table.get("workspace") {
-                        None => ExternalWorkspaceCacheEntry::NotWorkspace,
-                        Some(ws_val) => match ws_val.as_table() {
-                            None => ExternalWorkspaceCacheEntry::Invalid(format!(
-                                "{cargo_rel}: [workspace] is not a TOML table"
-                            )),
-                            Some(ws) => {
-                                let mut excludes = Vec::new();
-                                if let Some(arr) = ws.get("exclude").and_then(toml::Value::as_array)
-                                {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str()
-                                            && let Ok(norm) = normalize_workspace_exclude(s)
-                                        {
-                                            excludes.push(norm);
+                Some(raw) => {
+                    inspected_digests.insert(
+                        normalize_repo_rel_path(&cargo_rel),
+                        sha256_hex(raw.as_bytes()),
+                    );
+                    match raw.parse::<toml::Table>() {
+                        Err(err) => {
+                            ExternalWorkspaceCacheEntry::Invalid(format!("{cargo_rel}: {err}"))
+                        }
+                        Ok(table) => match table.get("workspace") {
+                            None => ExternalWorkspaceCacheEntry::NotWorkspace,
+                            Some(ws_val) => match ws_val.as_table() {
+                                None => ExternalWorkspaceCacheEntry::Invalid(format!(
+                                    "{cargo_rel}: [workspace] is not a TOML table"
+                                )),
+                                Some(ws) => {
+                                    let mut excludes = Vec::new();
+                                    if let Some(arr) =
+                                        ws.get("exclude").and_then(toml::Value::as_array)
+                                    {
+                                        for item in arr {
+                                            if let Some(s) = item.as_str()
+                                                && let Ok(norm) = normalize_workspace_exclude(s)
+                                            {
+                                                excludes.push(norm);
+                                            }
                                         }
                                     }
-                                }
-                                let mut literal_members = Vec::new();
-                                let mut member_globs = Vec::new();
-                                let mut member_glob_raws = Vec::new();
-                                let mut unparsed_member_patterns = Vec::new();
-                                let mut unparsed_member_seen: BTreeSet<String> = BTreeSet::new();
-                                let mut unparsed_member_patterns_omitted = 0usize;
-                                let mut push_unparsed_member = |raw: &str| {
-                                    let tok =
-                                        truncate_diag_utf8(raw, MAX_ANCESTOR_PATTERN_TOKEN_BYTES)
-                                            .into_owned();
-                                    if !unparsed_member_seen.insert(tok.clone()) {
-                                        unparsed_member_patterns_omitted =
-                                            unparsed_member_patterns_omitted.saturating_add(1);
-                                        return;
-                                    }
-                                    if unparsed_member_patterns.len()
-                                        < MAX_ANCESTOR_UNPARSED_PATTERNS
-                                    {
-                                        unparsed_member_patterns.push(tok);
-                                    } else {
-                                        unparsed_member_patterns_omitted =
-                                            unparsed_member_patterns_omitted.saturating_add(1);
-                                    }
-                                };
-                                if let Some(members_val) = ws.get("members") {
-                                    match members_val.as_array() {
-                                        Some(arr) => {
-                                            for item in arr {
-                                                match item.as_str() {
-                                                    Some(s) => {
-                                                        if contains_glob_meta(s) {
-                                                            match CargoGlob::parse(s) {
-                                                                Ok(parsed) => {
-                                                                    member_globs.push(parsed);
-                                                                    member_glob_raws
-                                                                        .push(s.to_string());
+                                    let mut literal_members = Vec::new();
+                                    let mut member_globs = Vec::new();
+                                    let mut member_glob_raws = Vec::new();
+                                    let mut unparsed_member_patterns = Vec::new();
+                                    let mut unparsed_member_seen: BTreeSet<String> =
+                                        BTreeSet::new();
+                                    let mut unparsed_member_patterns_omitted = 0usize;
+                                    let mut push_unparsed_member = |raw: &str| {
+                                        let tok = truncate_diag_utf8(
+                                            raw,
+                                            MAX_ANCESTOR_PATTERN_TOKEN_BYTES,
+                                        )
+                                        .into_owned();
+                                        if !unparsed_member_seen.insert(tok.clone()) {
+                                            unparsed_member_patterns_omitted =
+                                                unparsed_member_patterns_omitted.saturating_add(1);
+                                            return;
+                                        }
+                                        if unparsed_member_patterns.len()
+                                            < MAX_ANCESTOR_UNPARSED_PATTERNS
+                                        {
+                                            unparsed_member_patterns.push(tok);
+                                        } else {
+                                            unparsed_member_patterns_omitted =
+                                                unparsed_member_patterns_omitted.saturating_add(1);
+                                        }
+                                    };
+                                    if let Some(members_val) = ws.get("members") {
+                                        match members_val.as_array() {
+                                            Some(arr) => {
+                                                for item in arr {
+                                                    match item.as_str() {
+                                                        Some(s) => {
+                                                            if contains_glob_meta(s) {
+                                                                match CargoGlob::parse(s) {
+                                                                    Ok(parsed) => {
+                                                                        member_globs.push(parsed);
+                                                                        member_glob_raws
+                                                                            .push(s.to_string());
+                                                                    }
+                                                                    Err(_) => {
+                                                                        push_unparsed_member(s);
+                                                                    }
                                                                 }
-                                                                Err(_) => {
-                                                                    push_unparsed_member(s);
-                                                                }
-                                                            }
-                                                        } else {
-                                                            match normalize_workspace_member_literal(
+                                                            } else {
+                                                                match normalize_workspace_member_literal(
                                                                 s,
                                                             ) {
                                                                 Ok(norm) => {
@@ -527,65 +541,68 @@ impl FsWorkspaceStore {
                                                                     push_unparsed_member(s);
                                                                 }
                                                             }
+                                                            }
                                                         }
-                                                    }
-                                                    None => {
-                                                        push_unparsed_member("<non-string>");
+                                                        None => {
+                                                            push_unparsed_member("<non-string>");
+                                                        }
                                                     }
                                                 }
                                             }
+                                            None => {
+                                                push_unparsed_member("<non-array members>");
+                                            }
                                         }
-                                        None => {
-                                            push_unparsed_member("<non-array members>");
+                                    }
+                                    let mut default_member_literals = Vec::new();
+                                    let mut default_member_globs = Vec::new();
+                                    let mut default_member_glob_raws = Vec::new();
+                                    let mut unparsed_default_member_patterns = Vec::new();
+                                    let mut unparsed_default_seen: BTreeSet<String> =
+                                        BTreeSet::new();
+                                    let mut unparsed_default_member_patterns_omitted = 0usize;
+                                    let mut push_unparsed_default = |raw: &str| {
+                                        let tok = truncate_diag_utf8(
+                                            raw,
+                                            MAX_ANCESTOR_PATTERN_TOKEN_BYTES,
+                                        )
+                                        .into_owned();
+                                        if !unparsed_default_seen.insert(tok.clone()) {
+                                            unparsed_default_member_patterns_omitted =
+                                                unparsed_default_member_patterns_omitted
+                                                    .saturating_add(1);
+                                            return;
                                         }
-                                    }
-                                }
-                                let mut default_member_literals = Vec::new();
-                                let mut default_member_globs = Vec::new();
-                                let mut default_member_glob_raws = Vec::new();
-                                let mut unparsed_default_member_patterns = Vec::new();
-                                let mut unparsed_default_seen: BTreeSet<String> = BTreeSet::new();
-                                let mut unparsed_default_member_patterns_omitted = 0usize;
-                                let mut push_unparsed_default = |raw: &str| {
-                                    let tok =
-                                        truncate_diag_utf8(raw, MAX_ANCESTOR_PATTERN_TOKEN_BYTES)
-                                            .into_owned();
-                                    if !unparsed_default_seen.insert(tok.clone()) {
-                                        unparsed_default_member_patterns_omitted =
-                                            unparsed_default_member_patterns_omitted
-                                                .saturating_add(1);
-                                        return;
-                                    }
-                                    if unparsed_default_member_patterns.len()
-                                        < MAX_ANCESTOR_UNPARSED_PATTERNS
-                                    {
-                                        unparsed_default_member_patterns.push(tok);
-                                    } else {
-                                        unparsed_default_member_patterns_omitted =
-                                            unparsed_default_member_patterns_omitted
-                                                .saturating_add(1);
-                                    }
-                                };
-                                if let Some(def_val) = ws.get("default-members") {
-                                    match def_val.as_array() {
-                                        Some(arr) => {
-                                            for item in arr {
-                                                match item.as_str() {
-                                                    Some(s) => {
-                                                        if contains_glob_meta(s) {
-                                                            match CargoGlob::parse(s) {
-                                                                Ok(parsed) => {
-                                                                    default_member_globs
-                                                                        .push(parsed);
-                                                                    default_member_glob_raws
-                                                                        .push(s.to_string());
+                                        if unparsed_default_member_patterns.len()
+                                            < MAX_ANCESTOR_UNPARSED_PATTERNS
+                                        {
+                                            unparsed_default_member_patterns.push(tok);
+                                        } else {
+                                            unparsed_default_member_patterns_omitted =
+                                                unparsed_default_member_patterns_omitted
+                                                    .saturating_add(1);
+                                        }
+                                    };
+                                    if let Some(def_val) = ws.get("default-members") {
+                                        match def_val.as_array() {
+                                            Some(arr) => {
+                                                for item in arr {
+                                                    match item.as_str() {
+                                                        Some(s) => {
+                                                            if contains_glob_meta(s) {
+                                                                match CargoGlob::parse(s) {
+                                                                    Ok(parsed) => {
+                                                                        default_member_globs
+                                                                            .push(parsed);
+                                                                        default_member_glob_raws
+                                                                            .push(s.to_string());
+                                                                    }
+                                                                    Err(_) => {
+                                                                        push_unparsed_default(s);
+                                                                    }
                                                                 }
-                                                                Err(_) => {
-                                                                    push_unparsed_default(s);
-                                                                }
-                                                            }
-                                                        } else {
-                                                            match normalize_workspace_member_literal(
+                                                            } else {
+                                                                match normalize_workspace_member_literal(
                                                                 s,
                                                             ) {
                                                                 Ok(norm) => {
@@ -596,56 +613,59 @@ impl FsWorkspaceStore {
                                                                     push_unparsed_default(s);
                                                                 }
                                                             }
+                                                            }
                                                         }
-                                                    }
-                                                    None => {
-                                                        push_unparsed_default("<non-string>");
+                                                        None => {
+                                                            push_unparsed_default("<non-string>");
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        None => {
-                                            push_unparsed_default("<non-array default-members>");
+                                            None => {
+                                                push_unparsed_default(
+                                                    "<non-array default-members>",
+                                                );
+                                            }
                                         }
                                     }
-                                }
-                                let workspace_package = ws
-                                    .get("package")
-                                    .and_then(toml::Value::as_table)
-                                    .map(parse_workspace_package_fields)
-                                    .unwrap_or_default();
-                                let has_workspace_lints =
-                                    ws.get("lints").is_some_and(toml::Value::is_table);
-                                let mut deps = BTreeMap::new();
-                                if let Some(ws_deps) =
-                                    ws.get("dependencies").and_then(toml::Value::as_table)
-                                {
-                                    for (k, v) in ws_deps {
-                                        deps.insert(k.clone(), parse_workspace_dep_observed(v));
+                                    let workspace_package = ws
+                                        .get("package")
+                                        .and_then(toml::Value::as_table)
+                                        .map(parse_workspace_package_fields)
+                                        .unwrap_or_default();
+                                    let has_workspace_lints =
+                                        ws.get("lints").is_some_and(toml::Value::is_table);
+                                    let mut deps = BTreeMap::new();
+                                    if let Some(ws_deps) =
+                                        ws.get("dependencies").and_then(toml::Value::as_table)
+                                    {
+                                        for (k, v) in ws_deps {
+                                            deps.insert(k.clone(), parse_workspace_dep_observed(v));
+                                        }
                                     }
+                                    ExternalWorkspaceCacheEntry::Workspace(Box::new(
+                                        ExternalWorkspaceData {
+                                            excludes,
+                                            literal_members,
+                                            member_globs,
+                                            member_glob_raws,
+                                            default_member_literals,
+                                            default_member_globs,
+                                            default_member_glob_raws,
+                                            unparsed_member_patterns,
+                                            unparsed_member_patterns_omitted,
+                                            unparsed_default_member_patterns,
+                                            unparsed_default_member_patterns_omitted,
+                                            workspace_package,
+                                            has_workspace_lints,
+                                            deps,
+                                        },
+                                    ))
                                 }
-                                ExternalWorkspaceCacheEntry::Workspace(Box::new(
-                                    ExternalWorkspaceData {
-                                        excludes,
-                                        literal_members,
-                                        member_globs,
-                                        member_glob_raws,
-                                        default_member_literals,
-                                        default_member_globs,
-                                        default_member_glob_raws,
-                                        unparsed_member_patterns,
-                                        unparsed_member_patterns_omitted,
-                                        unparsed_default_member_patterns,
-                                        unparsed_default_member_patterns_omitted,
-                                        workspace_package,
-                                        has_workspace_lints,
-                                        deps,
-                                    },
-                                ))
-                            }
+                            },
                         },
-                    },
-                },
+                    }
+                }
             };
             cache.insert(ws_norm_dir.to_string(), entry);
         }
@@ -661,6 +681,7 @@ impl FsWorkspaceStore {
         ws_cargo_rel: &str,
         visit_budget: &mut VisitBudget,
         malformed: &mut MalformedDiagnostics,
+        inspected_digests: &mut BTreeMap<String, String>,
         cache: &mut BTreeMap<String, ExternalWorkspaceCacheEntry>,
     ) -> Result<std::result::Result<String, String>> {
         if has_self_workspace {
@@ -669,6 +690,7 @@ impl FsWorkspaceStore {
                 ws_cargo_rel,
                 visit_budget,
                 malformed,
+                inspected_digests,
                 cache,
             )? {
                 ExternalWorkspaceCacheEntry::Workspace(_) => {
@@ -693,6 +715,7 @@ impl FsWorkspaceStore {
                 ws_cargo_rel,
                 visit_budget,
                 malformed,
+                inspected_digests,
                 cache,
             )? {
                 ExternalWorkspaceCacheEntry::Workspace(_) => Ok(Ok(target)),
@@ -721,6 +744,7 @@ impl FsWorkspaceStore {
                 ws_cargo_rel,
                 visit_budget,
                 malformed,
+                inspected_digests,
                 cache,
             )? {
                 ExternalWorkspaceCacheEntry::Missing
@@ -863,14 +887,20 @@ impl FsWorkspaceStore {
         }
 
         let table = match self.read_file(&crate_cargo_rel)? {
-            Some(raw) => match raw.parse::<toml::Table>() {
-                Ok(table) => table,
-                Err(err) => {
-                    visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
-                    diag.push(format!("{crate_cargo_rel}: {err}"));
-                    return Ok(());
+            Some(raw) => {
+                snap.inspected_manifest_digests.insert(
+                    normalize_repo_rel_path(&crate_cargo_rel),
+                    sha256_hex(raw.as_bytes()),
+                );
+                match raw.parse::<toml::Table>() {
+                    Ok(table) => table,
+                    Err(err) => {
+                        visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Failed);
+                        diag.push(format!("{crate_cargo_rel}: {err}"));
+                        return Ok(());
+                    }
                 }
-            },
+            }
             None => {
                 if planned_norm_dirs.contains(norm_dir) {
                     visited_repo_dirs.insert(norm_dir.to_string(), PathVisitState::Member);
@@ -942,6 +972,7 @@ impl FsWorkspaceStore {
                         &ws_cargo_rel,
                         visit_budget,
                         diag,
+                        &mut snap.inspected_manifest_digests,
                         ext_ws_cache,
                     )? {
                         ExternalWorkspaceCacheEntry::Workspace(_) => {
@@ -1080,13 +1111,13 @@ impl WorkspaceStore for FsWorkspaceStore {
         read_dir_string_optional(&dir, rel_path)
     }
 
-    fn read_lock(&self) -> Result<BlocksLock> {
+    fn read_lock_with_raw(&self) -> Result<(BlocksLock, Option<String>)> {
         let Some(raw) = self.read_file(LOCK_REL_PATH)? else {
-            return Ok(BlocksLock::new());
+            return Ok((BlocksLock::new(), None));
         };
         let parsed: RawBlocksLock = toml::from_str(&raw)
             .map_err(|e| HachiError::InvalidManifest(format!("{LOCK_REL_PATH}: {e}")))?;
-        parsed.into_domain()
+        Ok((parsed.into_domain()?, Some(raw)))
     }
 
     fn render_lock(&self, lock: &BlocksLock) -> Result<String> {
@@ -1494,6 +1525,11 @@ impl WorkspaceStore for FsWorkspaceStore {
             && let Some(raw) = self.read_file(&ws_cargo_rel)?
         {
             ws_cargo_exists = true;
+            snap.inspected_manifest_digests.insert(
+                normalize_repo_rel_path(&ws_cargo_rel),
+                sha256_hex(raw.as_bytes()),
+            );
+            snap.raw_workspace_cargo = Some(raw.clone());
             match raw.parse::<toml::Table>() {
                 Ok(table) => {
                     if let Some(ws_val) = table.get("workspace") {
@@ -1675,6 +1711,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                     &ws_cargo_rel,
                     &mut visit_budget,
                     &mut diag,
+                    &mut snap.inspected_manifest_digests,
                     &mut ext_ws_cache,
                 )? {
                     ExternalWorkspaceCacheEntry::Missing
@@ -2001,44 +2038,50 @@ impl WorkspaceStore for FsWorkspaceStore {
             let crate_cargo_rel =
                 join_workspace_rel_path(workspace_root, &format!("{member}/Cargo.toml"));
             match self.read_file(&crate_cargo_rel)? {
-                Some(raw) => match raw.parse::<toml::Table>() {
-                    Ok(table) => {
-                        let (member_has_pkg, mut pkg, edges, pkg_errors) =
-                            parse_crate_package_and_edges_checked(&table, &crate_cargo_rel);
-                        diag.extend(pkg_errors);
-                        if member_has_pkg {
-                            let member_dir = ws_dir.join(&member);
-                            attach_crate_cargo_target_status(&member_dir, &table, &mut pkg);
-                        }
-                        if table.contains_key("workspace") {
-                            diag.push(format!(
+                Some(raw) => {
+                    snap.inspected_manifest_digests.insert(
+                        normalize_repo_rel_path(&crate_cargo_rel),
+                        sha256_hex(raw.as_bytes()),
+                    );
+                    match raw.parse::<toml::Table>() {
+                        Ok(table) => {
+                            let (member_has_pkg, mut pkg, edges, pkg_errors) =
+                                parse_crate_package_and_edges_checked(&table, &crate_cargo_rel);
+                            diag.extend(pkg_errors);
+                            if member_has_pkg {
+                                let member_dir = ws_dir.join(&member);
+                                attach_crate_cargo_target_status(&member_dir, &table, &mut pkg);
+                            }
+                            if table.contains_key("workspace") {
+                                diag.push(format!(
                                 "{crate_cargo_rel}: unexcluded nested [workspace] inside '{workspace_root}' (Cargo rejects multiple workspace roots in the same workspace)"
                             ));
-                        } else if !member_has_pkg {
-                            diag.push(format!(
+                            } else if !member_has_pkg {
+                                diag.push(format!(
                                 "{crate_cargo_rel}: workspace member manifest is missing [package] or [project]"
                             ));
-                        }
-                        if let Some(raw_ws) = pkg.workspace.as_deref() {
-                            let resolved_ws = member_norm_dir
-                                .as_deref()
-                                .and_then(|dir| normalize_rel_join(dir, raw_ws));
-                            if resolved_ws.as_deref() != Some(norm_ws_root.as_str()) {
-                                diag.push(format!(
+                            }
+                            if let Some(raw_ws) = pkg.workspace.as_deref() {
+                                let resolved_ws = member_norm_dir
+                                    .as_deref()
+                                    .and_then(|dir| normalize_rel_join(dir, raw_ws));
+                                if resolved_ws.as_deref() != Some(norm_ws_root.as_str()) {
+                                    diag.push(format!(
                                     "{crate_cargo_rel}: [package].workspace '{raw_ws}' does not match workspace root '{workspace_root}'"
                                 ));
+                                }
                             }
+                            if has_observed_package_fields(&pkg) {
+                                snap.crate_packages.insert(member.clone(), pkg);
+                            }
+                            snap.crate_dep_edges.insert(member.clone(), edges);
+                            worklist.push_back((PathWorkItem::WorkspaceMember(member), 0));
                         }
-                        if has_observed_package_fields(&pkg) {
-                            snap.crate_packages.insert(member.clone(), pkg);
+                        Err(err) => {
+                            diag.push(format!("{crate_cargo_rel}: {err}"));
                         }
-                        snap.crate_dep_edges.insert(member.clone(), edges);
-                        worklist.push_back((PathWorkItem::WorkspaceMember(member), 0));
                     }
-                    Err(err) => {
-                        diag.push(format!("{crate_cargo_rel}: {err}"));
-                    }
-                },
+                }
                 None => {
                     if !planned_set.contains(&member) {
                         diag.push(format!(
@@ -2166,6 +2209,7 @@ impl WorkspaceStore for FsWorkspaceStore {
                             &ws_cargo_rel,
                             &mut visit_budget,
                             &mut diag,
+                            &mut snap.inspected_manifest_digests,
                             &mut ext_ws_cache,
                         )? {
                             Err(reason) => {
@@ -2269,6 +2313,11 @@ impl WorkspaceStore for FsWorkspaceStore {
         // arrays/scalars/fields).
         let owners_rel = join_workspace_rel_path(workspace_root, "dependency-owners.toml");
         if let Some(raw) = self.read_file(&owners_rel)? {
+            snap.inspected_manifest_digests.insert(
+                normalize_repo_rel_path(&owners_rel),
+                sha256_hex(raw.as_bytes()),
+            );
+            snap.raw_owners_toml = Some(raw.clone());
             match raw.parse::<toml::Table>() {
                 Ok(table) => {
                     snap.owner_entries = parse_owners_table(&table, &owners_rel, &mut diag);

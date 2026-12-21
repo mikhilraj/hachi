@@ -143,6 +143,10 @@ pub struct Request<'a> {
     pub snapshot: Revision<'a>,
     pub contract: Revision<'a>,
     pub plan_integrity_error: Option<String>,
+    /// True strictly when the submitted plan passed complete sealed blocks-plan verification
+    /// (`hachi.blocks.plan/v1` `plan_sha256`, empty conflicts, and blocks plan metadata).
+    /// Any operation targeting `.hachi/blocks.lock.toml` MUST have `blocks_plan_verified == true`.
+    pub blocks_plan_verified: bool,
 }
 pub struct Prepared<'a> {
     edits: Vec<Edit<'a>>,
@@ -171,6 +175,17 @@ pub fn preflight<'a>(
     let prepared = prepare(repo, operations, request.replayable);
     if matches!(prepared, Err(HachiError::Cancelled)) {
         return Err(HachiError::Cancelled);
+    }
+    if !request.blocks_plan_verified
+        && let Ok(edits) = &prepared
+        && edits
+            .iter()
+            .any(|edit| repo.name_key(&edit.path) == ".hachi/blocks.lock.toml")
+    {
+        return Ok(Err(Rejection::Precondition(
+            "operations targeting '.hachi/blocks.lock.toml' require a complete sealed blocks change plan verified by plan_sha256"
+                .into(),
+        )));
     }
     let replay = request.replayable
         && prepared
@@ -304,6 +319,7 @@ mod tests {
             snapshot: Revision::default(),
             contract: Revision::default(),
             plan_integrity_error: None,
+            blocks_plan_verified: false,
         }
     }
     fn operations() -> [Operation<'static>; 2] {
@@ -418,6 +434,151 @@ mod tests {
         .unwrap();
         assert!(
             matches!(missing_exact, Err(Rejection::Precondition(msg)) if msg.contains("missing file"))
+        );
+    }
+
+    #[test]
+    fn managed_lock_operations_require_verified_sealed_blocks_plan() {
+        for raw_path in [".hachi/blocks.lock.toml", ".HACHI/blocks.lock.toml"] {
+            let op = [Operation {
+                raw_path: Some(raw_path),
+                action: Some("create"),
+                content: Constraint::Text("schema_version = 1\n"),
+                ..Default::default()
+            }];
+            let rejected = preflight(
+                &EmptyRepo { cancelled: false },
+                request(true),
+                op,
+                [],
+                "live",
+                "contract",
+            )
+            .unwrap();
+            assert!(
+                matches!(rejected, Err(Rejection::Precondition(ref msg)) if msg.contains("blocks.lock.toml")),
+                "unverified write to '{raw_path}' must fail closed: {:?}",
+                rejected.err()
+            );
+        }
+
+        let mut verified = request(true);
+        verified.blocks_plan_verified = true;
+        let op = [Operation {
+            raw_path: Some(".hachi/blocks.lock.toml"),
+            action: Some("create"),
+            content: Constraint::Text("schema_version = 1\n"),
+            ..Default::default()
+        }];
+        assert!(
+            preflight(
+                &EmptyRepo { cancelled: false },
+                verified,
+                op,
+                [],
+                "live",
+                "contract",
+            )
+            .unwrap()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn replay_still_enforces_read_preconditions_when_all_writes_are_noops() {
+        struct ReplayRepo {
+            lock_bytes: Vec<u8>,
+            retained_cargo: Vec<u8>,
+        }
+        impl Repository for ReplayRepo {
+            fn check_cancelled(&self) -> Result<()> {
+                Ok(())
+            }
+            fn name_key(&self, path: &str) -> String {
+                path.to_ascii_lowercase()
+            }
+            fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(match path {
+                    ".hachi/blocks.lock.toml" => Some(self.lock_bytes.clone()),
+                    "runtime/Cargo.toml" => Some(self.retained_cargo.clone()),
+                    _ => None,
+                })
+            }
+            fn exists_regular_file(&self, path: &str) -> Result<bool> {
+                Ok(path == "runtime/src/lib.rs")
+            }
+            fn digest(&self, bytes: &[u8]) -> String {
+                let h = bytes
+                    .iter()
+                    .fold(0u128, |a, &b| a.wrapping_mul(131).wrapping_add(b as u128));
+                format!("{h:064x}")
+            }
+        }
+
+        let repo = ReplayRepo {
+            lock_bytes: b"schema_version = 1\n".to_vec(),
+            retained_cargo: b"[workspace]\nmembers = []\n".to_vec(),
+        };
+        let lock_post = repo.digest(&repo.lock_bytes);
+        let good_cargo = repo.digest(&repo.retained_cargo);
+        let bad_cargo = "0".repeat(64);
+        let make_req = || Request {
+            approved: true,
+            replayable: true,
+            snapshot: Revision::default(),
+            contract: Revision::default(),
+            plan_integrity_error: None,
+            blocks_plan_verified: true,
+        };
+        let make_ops = || {
+            [Operation {
+                raw_path: Some(".hachi/blocks.lock.toml"),
+                action: Some("update"),
+                content: Constraint::Text("schema_version = 1\n"),
+                pre: Constraint::Text("old-sha-ignored-on-replay"),
+                post: Constraint::Text(&lock_post),
+                ..Default::default()
+            }]
+        };
+
+        assert!(
+            preflight(
+                &repo,
+                make_req(),
+                make_ops(),
+                [
+                    ReadPrecondition {
+                        raw_path: Some("runtime/Cargo.toml"),
+                        kind: ReadPreconditionKind::ExactSha256(Constraint::Text(&good_cargo)),
+                    },
+                    ReadPrecondition {
+                        raw_path: Some("runtime/src/lib.rs"),
+                        kind: ReadPreconditionKind::ExistsRegularFile,
+                    },
+                ],
+                "live",
+                "contract",
+            )
+            .unwrap()
+            .is_ok()
+        );
+
+        let failed = preflight(
+            &repo,
+            make_req(),
+            make_ops(),
+            [ReadPrecondition {
+                raw_path: Some("runtime/Cargo.toml"),
+                kind: ReadPreconditionKind::ExactSha256(Constraint::Text(&bad_cargo)),
+            }],
+            "live",
+            "contract",
+        )
+        .unwrap();
+        assert!(
+            matches!(failed, Err(Rejection::Precondition(ref msg)) if msg.contains("sha256 mismatch")),
+            "replay must reject mutated ExactSha256 read precondition: {:?}",
+            failed.err()
         );
     }
 }

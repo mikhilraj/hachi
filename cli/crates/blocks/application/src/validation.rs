@@ -1217,6 +1217,25 @@ pub(crate) fn validate_reference_crate_edges(
     issues
 }
 
+/// Controls strictness of `<ws_root>/dependency-owners.toml` validation across pre-install,
+/// pre-upgrade (prior state), and post-projection / `verify` (exact final state) phases.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OwnerRegistryMode<'a> {
+    /// Pre-install check against live `existing_wiring`: entry may be absent; if present, must
+    /// match managed identity and have no unexpected extras outside `expected_owns`.
+    PreInstall,
+    /// Pre-upgrade check against PRIOR live `existing_wiring`: entry MUST already exist with
+    /// matching prior identity/notice and contain every crate in `required_prior_owns` without
+    /// unexpected extras outside `expected_owns` (permitting legitimate `wraps_external` additions
+    /// introduced in the target upgrade version).
+    PriorUpgrade {
+        required_prior_owns: &'a BTreeSet<String>,
+    },
+    /// Final projected or `verify` check: entry MUST exist and match `expected_owns` and
+    /// `expected_notice_sha256` exactly.
+    ExactMatch,
+}
+
 /// Validates `<ws_root>/dependency-owners.toml` for legacy `external` vs managed `owns_external`
 /// conflicts on the target `[owners.<owner_key>]` entry AND incompatible external-crate
 /// ownership across other `[owners.*]` entries.
@@ -1235,10 +1254,11 @@ pub(crate) fn validate_owner_registry_conflicts(
     ref_pkg: Option<&str>,
     expected_notice_sha256: Option<&str>,
     wiring: &WorkspaceWiringSnapshot,
-    strict_must_exist: bool,
+    check_mode: OwnerRegistryMode<'_>,
 ) -> Vec<(String, String, String)> {
     let mut issues = Vec::new();
     let owners_path = join_workspace_rel_path(ws_root, "dependency-owners.toml");
+    let must_exist = !matches!(check_mode, OwnerRegistryMode::PreInstall);
 
     match wiring.owner_entries.get(owner_key) {
         Some(owner) if owner.is_legacy_array => {
@@ -1292,7 +1312,7 @@ pub(crate) fn validate_owner_registry_conflicts(
                         ),
                     ));
                 }
-            } else if strict_must_exist {
+            } else if must_exist {
                 issues.push((
                     owners_path.clone(),
                     "owner_registry_conflict".into(),
@@ -1311,7 +1331,7 @@ pub(crate) fn validate_owner_registry_conflicts(
                         ),
                     ));
                 }
-            } else if strict_must_exist {
+            } else if must_exist {
                 issues.push((
                     owners_path.clone(),
                     "owner_registry_conflict".into(),
@@ -1320,7 +1340,7 @@ pub(crate) fn validate_owner_registry_conflicts(
                     ),
                 ));
             }
-            if strict_must_exist {
+            if must_exist {
                 match (expected_notice_sha256, owner.notice_sha256.as_deref()) {
                     (Some(expected), Some(actual)) if actual == expected => {}
                     (Some(expected), actual) => {
@@ -1354,31 +1374,64 @@ pub(crate) fn validate_owner_registry_conflicts(
                         owner.owns_external
                     ),
                 ));
-            } else if strict_must_exist {
-                if observed_owns != *expected_owns {
-                    issues.push((
-                        owners_path.clone(),
-                        "owner_registry_conflict".into(),
-                        format!(
-                            "{owners_path} [owners.{owner_key}].owns_external ({:?}) != expected managed set ({:?})",
-                            owner.owns_external, expected_owns
-                        ),
-                    ));
-                }
             } else {
-                let extras: Vec<&String> = observed_owns.difference(expected_owns).collect();
-                if !extras.is_empty() {
-                    issues.push((
-                        owners_path.clone(),
-                        "owner_registry_conflict".into(),
-                        format!(
-                            "{owners_path} [owners.{owner_key}].owns_external contains unexpected entries ({extras:?}) outside managed set ({expected_owns:?}) for '{block_id}'"
-                        ),
-                    ));
+                match check_mode {
+                    OwnerRegistryMode::ExactMatch => {
+                        if observed_owns != *expected_owns {
+                            issues.push((
+                                owners_path.clone(),
+                                "owner_registry_conflict".into(),
+                                format!(
+                                    "{owners_path} [owners.{owner_key}].owns_external ({:?}) != expected managed set ({:?})",
+                                    owner.owns_external, expected_owns
+                                ),
+                            ));
+                        }
+                    }
+                    OwnerRegistryMode::PriorUpgrade {
+                        required_prior_owns,
+                    } => {
+                        let missing_required: Vec<&String> =
+                            required_prior_owns.difference(&observed_owns).collect();
+                        if !missing_required.is_empty() {
+                            issues.push((
+                                owners_path.clone(),
+                                "owner_registry_conflict".into(),
+                                format!(
+                                    "{owners_path} [owners.{owner_key}].owns_external ({:?}) is missing required prior owned crate(s) ({missing_required:?}) for '{block_id}'",
+                                    owner.owns_external
+                                ),
+                            ));
+                        }
+                        let extras: Vec<&String> =
+                            observed_owns.difference(expected_owns).collect();
+                        if !extras.is_empty() {
+                            issues.push((
+                                owners_path.clone(),
+                                "owner_registry_conflict".into(),
+                                format!(
+                                    "{owners_path} [owners.{owner_key}].owns_external contains unexpected entries ({extras:?}) outside managed set ({expected_owns:?}) for '{block_id}'"
+                                ),
+                            ));
+                        }
+                    }
+                    OwnerRegistryMode::PreInstall => {
+                        let extras: Vec<&String> =
+                            observed_owns.difference(expected_owns).collect();
+                        if !extras.is_empty() {
+                            issues.push((
+                                owners_path.clone(),
+                                "owner_registry_conflict".into(),
+                                format!(
+                                    "{owners_path} [owners.{owner_key}].owns_external contains unexpected entries ({extras:?}) outside managed set ({expected_owns:?}) for '{block_id}'"
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         }
-        None if strict_must_exist => {
+        None if must_exist => {
             issues.push((
                 owners_path.clone(),
                 "owner_registry_conflict".into(),
@@ -3472,9 +3525,68 @@ pub(crate) fn validate_lock_row_mode_and_reference_structure(
     errs
 }
 
+/// Validates cryptographic SHA-256 hex format of lock-row digest fields (`manifest_sha256`,
+/// `distribution_tree_sha256`, `templates_tree_sha256`, and optional `notice_sha256`) independent
+/// of catalog version changes.
+///
+/// When `manifest_opt` is `Some(manifest)` and that manifest declares templates, an empty
+/// `locked.templates_tree_sha256` is also rejected.
+pub(crate) fn validate_lock_row_tree_digests(
+    lock_key: &str,
+    locked: &LockedBlock,
+    manifest_opt: Option<&BlockManifest>,
+) -> Vec<(&'static str, String)> {
+    let mut errs = Vec::new();
+    if !is_valid_sha256_hex(&locked.manifest_sha256) {
+        errs.push((
+            "unbound_manifest_digest",
+            format!(
+                "unbound_manifest_digest: blocks.lock.toml entry '{lock_key}' is missing a valid manifest_sha256 digest ('{}')",
+                locked.manifest_sha256
+            ),
+        ));
+    }
+    if !is_valid_sha256_hex(&locked.distribution_tree_sha256) {
+        errs.push((
+            "invalid_lock_sha256",
+            format!(
+                "blocks.lock.toml entry '{lock_key}' has invalid distribution_tree_sha256 digest ('{}')",
+                locked.distribution_tree_sha256
+            ),
+        ));
+    }
+    let manifest_has_templates = manifest_opt.is_some_and(|m| {
+        !m.template_files.is_empty() || !m.provenance.templates_tree_sha256.is_empty()
+    });
+    if (!locked.templates_tree_sha256.is_empty() || manifest_has_templates)
+        && !is_valid_sha256_hex(&locked.templates_tree_sha256)
+    {
+        errs.push((
+            "invalid_lock_sha256",
+            format!(
+                "blocks.lock.toml entry '{lock_key}' has invalid templates_tree_sha256 digest ('{}')",
+                locked.templates_tree_sha256
+            ),
+        ));
+    }
+    if let Some(notice) = locked.notice_sha256.as_deref()
+        && !is_valid_sha256_hex(notice)
+    {
+        errs.push((
+            "invalid_lock_sha256",
+            format!(
+                "blocks.lock.toml entry '{lock_key}' has invalid notice_sha256 digest ('{notice}')"
+            ),
+        ));
+    }
+    errs
+}
+
 /// Rejects any `reference`-mode upgrade/reapply whose active catalog `[reference].package_version`
 /// is an older SemVer 2.0.0 than the locked `reference_version` (e.g. `0.0.9 < 0.1.0` or
 /// `0.1.0-rc.1 < 0.1.0`), independent of whether the block version itself increased.
+///
+/// Fails closed if `locked.reference_version` is missing or invalid SemVer on a reference row.
 pub(crate) fn validate_reference_package_not_downgraded(
     lock_key: &str,
     locked: &LockedBlock,
@@ -3483,13 +3595,47 @@ pub(crate) fn validate_reference_package_not_downgraded(
     if locked.mode != InstallMode::Reference {
         return None;
     }
-    let spec = manifest.reference.as_ref()?;
-    let locked_ref_ver = locked.reference_version.as_deref()?;
-    let (Ok(new_pkg_ver), Ok(locked_pkg_ver)) = (
-        Version::parse_semver(&spec.package_version),
-        Version::parse_semver(locked_ref_ver),
-    ) else {
-        return None;
+    let Some(spec) = manifest.reference.as_ref() else {
+        return Some((
+            "catalog_manifest_mismatch",
+            format!(
+                "refusing reference upgrade for '{}' ('{lock_key}'): active catalog manifest lacks a [reference] specification",
+                manifest.id
+            ),
+        ));
+    };
+    let Some(locked_ref_ver) = locked.reference_version.as_deref() else {
+        return Some((
+            "corrupted_lock_row",
+            format!(
+                "refusing reference upgrade for '{}' ('{lock_key}'): blocks.lock.toml entry is missing reference_version",
+                manifest.id
+            ),
+        ));
+    };
+    let locked_pkg_ver = match Version::parse_semver(locked_ref_ver) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some((
+                "invalid_lock_semver",
+                format!(
+                    "refusing reference upgrade for '{}' ('{lock_key}'): locked reference_version '{locked_ref_ver}' is not valid SemVer 2.0.0: {err}",
+                    manifest.id
+                ),
+            ));
+        }
+    };
+    let new_pkg_ver = match Version::parse_semver(&spec.package_version) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some((
+                "catalog_manifest_mismatch",
+                format!(
+                    "refusing reference upgrade for '{}' ('{lock_key}'): catalog [reference].package_version '{}' is not valid SemVer 2.0.0: {err}",
+                    manifest.id, spec.package_version
+                ),
+            ));
+        }
     };
     if new_pkg_ver < locked_pkg_ver {
         return Some((
@@ -3618,7 +3764,15 @@ pub(crate) fn validate_lock_row_identity_against_manifest(
             ),
         ));
     }
-    if locked.distribution_tree_sha256 != manifest.provenance.distribution_tree_sha256 {
+    if !is_valid_sha256_hex(&locked.distribution_tree_sha256) {
+        errs.push((
+            "invalid_lock_sha256",
+            format!(
+                "lock distribution_tree_sha256 '{}' for '{}' is not a valid 64-hex SHA-256 digest",
+                locked.distribution_tree_sha256, manifest.id
+            ),
+        ));
+    } else if locked.distribution_tree_sha256 != manifest.provenance.distribution_tree_sha256 {
         errs.push((
             "catalog_manifest_mismatch",
             format!(
@@ -3627,7 +3781,19 @@ pub(crate) fn validate_lock_row_identity_against_manifest(
             ),
         ));
     }
-    if locked.templates_tree_sha256 != manifest.provenance.templates_tree_sha256 {
+    let manifest_has_templates = !manifest.template_files.is_empty()
+        || !manifest.provenance.templates_tree_sha256.is_empty();
+    if (!locked.templates_tree_sha256.is_empty() || manifest_has_templates)
+        && !is_valid_sha256_hex(&locked.templates_tree_sha256)
+    {
+        errs.push((
+            "invalid_lock_sha256",
+            format!(
+                "lock templates_tree_sha256 '{}' for '{}' is not a valid 64-hex SHA-256 digest",
+                locked.templates_tree_sha256, manifest.id
+            ),
+        ));
+    } else if locked.templates_tree_sha256 != manifest.provenance.templates_tree_sha256 {
         errs.push((
             "catalog_manifest_mismatch",
             format!(
@@ -4408,14 +4574,32 @@ pub(crate) fn validate_lock_row_structural_wiring(
         scope,
         RowWiringScope::StalePreUpgrade(_) | RowWiringScope::LockOnly
     );
+    let is_stale_pre_upgrade = matches!(scope, RowWiringScope::StalePreUpgrade(_));
     let mut issues: Vec<(String, String, String)> = Vec::new();
     let ws_cargo = ws_cargo_manifest_path(ws_root);
-    let slot = manifest_opt
-        .map(|m| m.slot_for_target(&locked.target))
-        .unwrap_or_else(|| locked.slot.clone());
-    let layer = manifest_opt
-        .map(|m| m.layer.as_str())
-        .unwrap_or("infrastructure");
+    let slot = if is_stale_pre_upgrade {
+        locked.slot.clone()
+    } else {
+        manifest_opt
+            .map(|m| m.slot_for_target(&locked.target))
+            .unwrap_or_else(|| locked.slot.clone())
+    };
+    let layer = if is_stale_pre_upgrade {
+        locked
+            .owner_crate_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                manifest_opt
+                    .map(|m| m.layer.as_str())
+                    .unwrap_or("infrastructure")
+            })
+    } else {
+        manifest_opt
+            .map(|m| m.layer.as_str())
+            .unwrap_or("infrastructure")
+    };
 
     if let RowWiringScope::CurrentManifest(manifest) = scope {
         for (path, code, message) in validate_generated_crate_file_mappings(
@@ -4429,10 +4613,14 @@ pub(crate) fn validate_lock_row_structural_wiring(
         }
     }
 
-    let has_generated_domain = manifest_opt
-        .map(|m| !locked.used_kernel_port && !m.port_copy_files.is_empty())
-        .unwrap_or(!locked.used_kernel_port);
     let domain_member = format!("crates/shared/{slot}/domain");
+    let has_generated_domain = if is_stale_pre_upgrade {
+        !locked.used_kernel_port && locked.installed_members.iter().any(|m| m == &domain_member)
+    } else {
+        manifest_opt
+            .map(|m| !locked.used_kernel_port && !m.port_copy_files.is_empty())
+            .unwrap_or(!locked.used_kernel_port)
+    };
     let domain_pkg = BlockManifest::rust_package_name(&slot, "domain");
     let owner_path = format!("crates/shared/{slot}/{layer}");
     let owner_pkg = BlockManifest::rust_package_name(&slot, layer);
@@ -4903,8 +5091,11 @@ pub(crate) fn validate_lock_row_structural_wiring(
         }
     }
 
-    // 5. Verify exact `[owners.<owner_key>]` entry in `<ws_root>/dependency-owners.toml`
-    //    (strict_must_exist = true).
+    // 5. Verify `[owners.<owner_key>]` entry in `<ws_root>/dependency-owners.toml`:
+    //    - `StalePreUpgrade`: compare PRIOR on-disk ownership against PRIOR lock identity/notice
+    //      and required prior reference ownership (without rejecting new `wraps_external` additions
+    //      introduced in the target upgrade version).
+    //    - `CurrentManifest` / `LockOnly`: verify exact final ownership against desired projection.
     let mut expected_owns: BTreeSet<String> = manifest_opt
         .map(|m| m.wraps_external.iter().cloned().collect())
         .unwrap_or_default();
@@ -4913,9 +5104,19 @@ pub(crate) fn validate_lock_row_structural_wiring(
     {
         expected_owns.insert(ref_pkg.clone());
     }
-    let incompatible_slice: &[String] = manifest_opt
-        .map(|m| m.incompatible_external_owners.as_slice())
-        .unwrap_or(&[]);
+    let mut required_prior_owns: BTreeSet<String> = BTreeSet::new();
+    if locked.mode == InstallMode::Reference
+        && let Some(ref_pkg) = &effective_ref_pkg
+    {
+        required_prior_owns.insert(ref_pkg.clone());
+    }
+    let incompatible_slice: &[String] = if is_stale_pre_upgrade {
+        &[]
+    } else {
+        manifest_opt
+            .map(|m| m.incompatible_external_owners.as_slice())
+            .unwrap_or(&[])
+    };
     let owner_ref_pkg = if locked.mode == InstallMode::Reference {
         effective_ref_pkg.as_deref()
     } else {
@@ -4927,6 +5128,13 @@ pub(crate) fn validate_lock_row_structural_wiring(
         manifest_opt
             .map(|m| resolve_expected_notice_sha256(m).ok().flatten())
             .unwrap_or_else(|| locked.notice_sha256.clone())
+    };
+    let owner_check_mode = if is_stale_pre_upgrade {
+        OwnerRegistryMode::PriorUpgrade {
+            required_prior_owns: &required_prior_owns,
+        }
+    } else {
+        OwnerRegistryMode::ExactMatch
     };
     for (path, code, message) in validate_owner_registry_conflicts(
         ws_root,
@@ -4940,7 +5148,7 @@ pub(crate) fn validate_lock_row_structural_wiring(
         owner_ref_pkg,
         expected_notice_sha.as_deref(),
         wiring,
-        true,
+        owner_check_mode,
     ) {
         issues.push((path, code, message));
     }
@@ -4957,7 +5165,8 @@ pub(crate) fn validate_lock_row_structural_wiring(
         issues.push((ws_cargo.clone(), "msrv_incompatible".into(), message));
     }
 
-    if let Some(manifest) = manifest_opt
+    if !is_stale_pre_upgrade
+        && let Some(manifest) = manifest_opt
         && !manifest.incompatible_external_owners.is_empty()
     {
         let owners_slice: &[LocalOwner] = if let Some(override_owners) = local_owners_override {
@@ -6041,5 +6250,159 @@ mod tests {
                 "expected {allowed} to be allowed"
             );
         }
+
+        // Missing or invalid locked `reference_version` MUST fail closed instead of returning None.
+        let mut missing_ver = locked.clone();
+        missing_ver.reference_version = None;
+        assert!(matches!(
+            validate_reference_package_not_downgraded(
+                "rust-runtime::test-clock",
+                &missing_ver,
+                &make_manifest("0.1.1"),
+            ),
+            Some(("corrupted_lock_row", _))
+        ));
+        let mut bad_ver = locked.clone();
+        bad_ver.reference_version = Some("not-a-semver".into());
+        assert!(matches!(
+            validate_reference_package_not_downgraded(
+                "rust-runtime::test-clock",
+                &bad_ver,
+                &make_manifest("0.1.1"),
+            ),
+            Some(("invalid_lock_semver", _))
+        ));
+    }
+
+    #[test]
+    fn tree_digest_validation_and_prior_owner_upgrade_check_enforce_strict_invariants() {
+        use crate::ports::OwnerEntryObserved;
+        use blocks_domain::model::{CatalogSourceKind, UpdatePolicy};
+        let mut locked = LockedBlock {
+            id: "test-obs".into(),
+            version: "0.1.0".into(),
+            manifest_sha256: "a".repeat(64),
+            target: "rust-sdk".into(),
+            workspace_root: "sdk".into(),
+            slot: "observability".into(),
+            capability: "observability".into(),
+            mode: InstallMode::Reference,
+            used_kernel_port: false,
+            license: "Apache-2.0".into(),
+            msrv: "1.89".into(),
+            source_kind: CatalogSourceKind::External,
+            repo: "https://example.com/obs.git".into(),
+            tag: "v0.1.0".into(),
+            rev: "1".repeat(40),
+            distribution_tree_sha256: "b".repeat(64),
+            templates_tree_sha256: "c".repeat(64),
+            notice_sha256: Some("d".repeat(64)),
+            update_policy: UpdatePolicy::Pinned,
+            reference_package: Some("hachi-observability".into()),
+            reference_version: Some("0.1.0".into()),
+            reference_source_kind: Some("version".into()),
+            reference_git_url: None,
+            reference_default_features: Some(false),
+            reference_features: vec![],
+            target_gated_features: BTreeMap::new(),
+            installed_members: vec!["crates/shared/observability/infrastructure".into()],
+            owner_key: "observability-infrastructure".into(),
+            owner_crate_path: "crates/shared/observability/infrastructure".into(),
+            owner_package: "shared-observability-infrastructure".into(),
+            files: vec![],
+        };
+        assert!(validate_lock_row_tree_digests("rust-sdk::test-obs", &locked, None).is_empty());
+
+        locked.distribution_tree_sha256 = "bad".into();
+        assert!(
+            validate_lock_row_tree_digests("rust-sdk::test-obs", &locked, None)
+                .iter()
+                .any(|(c, _)| *c == "invalid_lock_sha256")
+        );
+        locked.distribution_tree_sha256 = String::new();
+        assert!(
+            validate_lock_row_tree_digests("rust-sdk::test-obs", &locked, None)
+                .iter()
+                .any(|(c, _)| *c == "invalid_lock_sha256")
+        );
+        locked.distribution_tree_sha256 = "b".repeat(64);
+        locked.templates_tree_sha256 = "bad".into();
+        assert!(
+            validate_lock_row_tree_digests("rust-sdk::test-obs", &locked, None)
+                .iter()
+                .any(|(c, _)| *c == "invalid_lock_sha256")
+        );
+
+        // PriorUpgrade permits adding a new `wraps_external` crate (`tracing-subscriber`) in 0.1.1
+        // while rejecting missing prior reference ownership or foreign injected entries.
+        let mut wiring = WorkspaceWiringSnapshot::default();
+        wiring.owner_entries.insert(
+            "observability-infrastructure".into(),
+            OwnerEntryObserved {
+                is_legacy_array: false,
+                crate_path: Some("crates/shared/observability/infrastructure".into()),
+                package: Some("shared-observability-infrastructure".into()),
+                block_id: Some("test-obs".into()),
+                mode: Some("reference".into()),
+                notice_sha256: Some("d".repeat(64)),
+                owns_external: vec!["hachi-observability".into(), "tracing".into()],
+                legacy_external: vec![],
+                has_legacy_external_key: false,
+            },
+        );
+        let new_expected: BTreeSet<String> = [
+            "hachi-observability".into(),
+            "tracing".into(),
+            "tracing-subscriber".into(),
+        ]
+        .into_iter()
+        .collect();
+        let req_prior: BTreeSet<String> = ["hachi-observability".into()].into_iter().collect();
+
+        assert!(
+            validate_owner_registry_conflicts(
+                "sdk",
+                "test-obs",
+                "observability-infrastructure",
+                "crates/shared/observability/infrastructure",
+                "shared-observability-infrastructure",
+                "reference",
+                &new_expected,
+                &[],
+                Some("hachi-observability"),
+                Some(&"d".repeat(64)),
+                &wiring,
+                OwnerRegistryMode::PriorUpgrade {
+                    required_prior_owns: &req_prior,
+                },
+            )
+            .is_empty()
+        );
+
+        // Removing required prior reference package MUST fail PriorUpgrade.
+        wiring
+            .owner_entries
+            .get_mut("observability-infrastructure")
+            .unwrap()
+            .owns_external = vec!["tracing".into()];
+        assert!(
+            !validate_owner_registry_conflicts(
+                "sdk",
+                "test-obs",
+                "observability-infrastructure",
+                "crates/shared/observability/infrastructure",
+                "shared-observability-infrastructure",
+                "reference",
+                &new_expected,
+                &[],
+                Some("hachi-observability"),
+                Some(&"d".repeat(64)),
+                &wiring,
+                OwnerRegistryMode::PriorUpgrade {
+                    required_prior_owns: &req_prior,
+                },
+            )
+            .is_empty()
+        );
     }
 }

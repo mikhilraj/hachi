@@ -509,7 +509,11 @@ impl McpServer {
         let repo = string(args, key)?
             .filter(|s| Path::new(s).is_absolute())
             .ok_or_else(|| invalid("absolute repository path required"))?;
-        let repo = if (!graph && !preview && !blocks) || name == "hachi_task_pack" {
+        let repo = if (!graph && !preview && !blocks)
+            || name == "hachi_task_pack"
+            || blocks
+            || name == "hachi_apply_plan"
+        {
             graph::guidance_root(Path::new(repo), name != "hachi_run_gates")
                 .map_err(ToolCallError::ToolError)?
         } else {

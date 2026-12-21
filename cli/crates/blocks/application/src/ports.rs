@@ -419,6 +419,16 @@ pub struct WorkspaceWiringSnapshot {
     pub path_dep_crates: BTreeMap<String, LocalCrateObserved>,
     pub malformed_manifests: Vec<String>,
     pub owner_entries: BTreeMap<String, OwnerEntryObserved>,
+    /// Exact raw text of `<ws_root>/Cargo.toml` captured during wiring inspection (eliminates
+    /// double-read TOCTOU between preflight validation and Phase 5 patching).
+    pub raw_workspace_cargo: Option<String>,
+    /// Exact raw text of `<ws_root>/dependency-owners.toml` captured during wiring inspection.
+    pub raw_owners_toml: Option<String>,
+    /// Canonical repo-relative paths of ALL structural Cargo/owner manifests read during wiring
+    /// inspection (`<ws_root>/Cargo.toml`, `<ws_root>/dependency-owners.toml`, workspace members,
+    /// local path-dep crates, enclosing external workspaces, and enclosing ancestor workspaces),
+    /// mapped to the exact SHA-256 hex digest of the bytes parsed during inspection.
+    pub inspected_manifest_digests: BTreeMap<String, String>,
 }
 
 /// Symlink-resolved, mount-case-aware physical path identity used to detect filesystem
@@ -514,6 +524,11 @@ pub trait CatalogStore {
     fn read_template_file(&self, block: &BlockManifest, rel_path: &str) -> Result<Vec<u8>>;
     fn has_distribution_bundle(&self, block: &BlockManifest) -> Result<bool>;
     fn read_distribution_file(&self, block: &BlockManifest, rel_path: &str) -> Result<Vec<u8>>;
+    /// Canonical repo-relative paths and exact SHA-256 hex digests of any in-repo catalog files
+    /// (indexes, selected manifests, templates, or in-repo cache files) read by this store.
+    fn in_repo_read_digests(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 }
 
 /// Read-only inspection and non-destructive TOML rendering for consumer workspaces.
@@ -522,7 +537,13 @@ pub trait CatalogStore {
 /// `hachi.change_plan/v1` and Hachi's single transactional `hachi_apply_plan` journal.
 pub trait WorkspaceStore {
     fn read_file(&self, rel_path: &str) -> Result<Option<String>>;
-    fn read_lock(&self) -> Result<BlocksLock>;
+    /// Read `.hachi/blocks.lock.toml` once, returning both the parsed [`BlocksLock`] and the
+    /// exact raw file text (`None` if absent) so planners bind write preconditions to the exact
+    /// snapshot they planned from without a second disk read.
+    fn read_lock_with_raw(&self) -> Result<(BlocksLock, Option<String>)>;
+    fn read_lock(&self) -> Result<BlocksLock> {
+        self.read_lock_with_raw().map(|(lock, _)| lock)
+    }
     fn render_lock(&self, lock: &BlocksLock) -> Result<String>;
     fn scan_local_owners(&self, target: Option<&str>) -> Result<WorkspaceLocalView>;
     /// Scan local owners strictly inside the caller's effective `workspace_root`

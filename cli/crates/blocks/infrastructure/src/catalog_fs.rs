@@ -100,11 +100,15 @@ pub struct LeasedCatalogStore<'a> {
     stack_dir: &'a Dir,
     extra_catalog_dirs: Vec<PathBuf>,
     project_catalog_dir: Option<PathBuf>,
+    repo_root_canonical: Option<PathBuf>,
     distribution_cache_dirs: Vec<PathBuf>,
     distribution_root_cache: Mutex<BTreeMap<DistributionRootCacheKey, PathBuf>>,
     /// Operation-scoped index cache populated once per `LeasedCatalogStore` instance
     /// (dropped when the command/MCP call completes — zero cross-operation staleness).
     index_cache: Mutex<Option<CachedCatalogIndex>>,
+    /// Exact repo-relative paths and SHA-256 hex digests of in-repo catalog files read during
+    /// this operation (used to bind `read_preconditions` at apply and replay).
+    in_repo_read_digests: Mutex<BTreeMap<String, String>>,
     #[cfg(test)]
     index_load_count: AtomicUsize,
 }
@@ -117,6 +121,7 @@ impl<'a> LeasedCatalogStore<'a> {
         distribution_cache_dirs: Vec<PathBuf>,
     ) -> Self {
         let project_catalog_dir = repo_root.map(|r| r.join(".hachi/product/catalog"));
+        let repo_root_canonical = repo_root.and_then(|r| fs::canonicalize(r).ok());
         let mut cache_dirs = distribution_cache_dirs;
         if let Ok(env_dir) = std::env::var("HACHI_BLOCKS_CACHE_DIR")
             && !env_dir.trim().is_empty()
@@ -136,11 +141,42 @@ impl<'a> LeasedCatalogStore<'a> {
             stack_dir,
             extra_catalog_dirs,
             project_catalog_dir,
+            repo_root_canonical,
             distribution_cache_dirs: cache_dirs,
             distribution_root_cache: Mutex::new(BTreeMap::new()),
             index_cache: Mutex::new(None),
+            in_repo_read_digests: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             index_load_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn record_in_repo_read(&self, base_dir: &Path, rel_path: &str, bytes: &[u8]) {
+        let Some(repo_root) = &self.repo_root_canonical else {
+            return;
+        };
+        let Ok(canon_base) = fs::canonicalize(base_dir) else {
+            return;
+        };
+        let Ok(rel_base) = canon_base.strip_prefix(repo_root) else {
+            return;
+        };
+        let joined = rel_base.join(rel_path);
+        let raw = joined.to_string_lossy().replace('\\', "/");
+        if raw.contains('\\') || raw.starts_with('/') || raw.split('/').any(|s| s == "..") {
+            return;
+        }
+        let norm = blocks_domain::model::normalize_repo_rel_path(&raw);
+        if norm == "."
+            || norm
+                .split('/')
+                .any(|s| s.eq_ignore_ascii_case(".git") || s.ends_with(['.', ' ']))
+        {
+            return;
+        }
+        let sha = sha256_hex(bytes);
+        if let Ok(mut guard) = self.in_repo_read_digests.lock() {
+            guard.insert(norm, sha);
         }
     }
 
@@ -252,6 +288,7 @@ impl<'a> LeasedCatalogStore<'a> {
         let Some(raw) = read_dir_string_optional(self.stack_dir, "catalog/index.toml")? else {
             return Ok((CatalogIndexMeta::default(), Vec::new()));
         };
+        self.record_in_repo_read(self.stack_dir.path(), "catalog/index.toml", raw.as_bytes());
         let parsed: RawIndex = toml::from_str(&raw)
             .map_err(|e| HachiError::InvalidManifest(format!("catalog/index.toml: {e}")))?;
         if parsed.schema_version != 1 {
@@ -295,6 +332,7 @@ impl<'a> LeasedCatalogStore<'a> {
         let root_str = dir.display().to_string();
         let opened = Dir::open(dir)?;
         if let Some(raw) = read_dir_string_optional(&opened, "index.toml")? {
+            self.record_in_repo_read(dir, "index.toml", raw.as_bytes());
             let parsed: RawIndex = toml::from_str(&raw).map_err(|e| {
                 HachiError::InvalidManifest(format!("{}/index.toml: {e}", dir.display()))
             })?;
@@ -544,6 +582,7 @@ impl CatalogStore for LeasedCatalogStore<'_> {
                     read_dir_string_optional(self.stack_dir, &stack_rel)?.ok_or_else(|| {
                         HachiError::InvalidManifest(format!("missing stack manifest '{stack_rel}'"))
                     })?;
+                self.record_in_repo_read(self.stack_dir.path(), &stack_rel, raw.as_bytes());
                 (raw, PathBuf::from(stack_rel))
             }
             CatalogSourceKind::External | CatalogSourceKind::ProjectLocal => {
@@ -560,6 +599,7 @@ impl CatalogStore for LeasedCatalogStore<'_> {
                         "missing manifest '{rel_str}' under '{root_str}'"
                     ))
                 })?;
+                self.record_in_repo_read(&root_path, &rel_str, raw.as_bytes());
                 (raw, root_path.join(&safe_rel))
             }
         };
@@ -599,12 +639,16 @@ impl CatalogStore for LeasedCatalogStore<'_> {
         let combined = safe_dir.join(safe_file);
         let rel_str = combined.to_string_lossy().replace('\\', "/");
         match block.provenance.source_kind {
-            CatalogSourceKind::Stack => read_dir_bytes_optional(self.stack_dir, &rel_str)?
-                .ok_or_else(|| {
-                    HachiError::InvalidManifest(format!(
-                        "missing template file '{rel_str}' in held stack lease"
-                    ))
-                }),
+            CatalogSourceKind::Stack => {
+                let bytes =
+                    read_dir_bytes_optional(self.stack_dir, &rel_str)?.ok_or_else(|| {
+                        HachiError::InvalidManifest(format!(
+                            "missing template file '{rel_str}' in held stack lease"
+                        ))
+                    })?;
+                self.record_in_repo_read(self.stack_dir.path(), &rel_str, &bytes);
+                Ok(bytes)
+            }
             CatalogSourceKind::External | CatalogSourceKind::ProjectLocal => {
                 let root_str = block.provenance.source_root.as_deref().ok_or_else(|| {
                     HachiError::InvalidManifest(format!(
@@ -613,12 +657,15 @@ impl CatalogStore for LeasedCatalogStore<'_> {
                         block.id
                     ))
                 })?;
-                let dir = Dir::open(Path::new(root_str))?;
-                read_dir_bytes_optional(&dir, &rel_str)?.ok_or_else(|| {
+                let root_path = Path::new(root_str);
+                let dir = Dir::open(root_path)?;
+                let bytes = read_dir_bytes_optional(&dir, &rel_str)?.ok_or_else(|| {
                     HachiError::InvalidManifest(format!(
                         "missing template '{rel_str}' in '{root_str}'"
                     ))
-                })
+                })?;
+                self.record_in_repo_read(root_path, &rel_str, &bytes);
+                Ok(bytes)
             }
         }
     }
@@ -647,7 +694,10 @@ impl CatalogStore for LeasedCatalogStore<'_> {
         };
         let rel_str = safe_file.to_string_lossy().replace('\\', "/");
         match read_dir_bytes_optional(&dir, &rel_str) {
-            Ok(Some(bytes)) => Ok(bytes),
+            Ok(Some(bytes)) => {
+                self.record_in_repo_read(&root, &rel_str, &bytes);
+                Ok(bytes)
+            }
             Ok(None) => {
                 self.invalidate_distribution_root_cache(&cache_key);
                 Err(HachiError::InvalidManifest(format!(
@@ -660,6 +710,13 @@ impl CatalogStore for LeasedCatalogStore<'_> {
                 Err(err)
             }
         }
+    }
+
+    fn in_repo_read_digests(&self) -> BTreeMap<String, String> {
+        self.in_repo_read_digests
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 }
 

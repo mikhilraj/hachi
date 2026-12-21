@@ -3640,48 +3640,34 @@ fn transactional_safety_stale_plan_rejection_rollback_and_upgrade_downgrade() {
         "failed apply must not leave partial crate files"
     );
 
-    // 2. Atomic mid-plan rollback on publication failure + clean recovery in a fresh process!
+    // 2. Atomic mid-plan rollback on publication failure (on a genuine sealed blocks plan) + clean recovery in a fresh process!
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let locked_dir = consumer.join("locked-target");
-        fs::create_dir(&locked_dir).unwrap();
-        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
-        if fs::write(locked_dir.join("probe"), "").is_err() {
-            let (_, fresh_text) = mcp.call(
-                "hachi_blocks_install",
-                json!({
-                    "repo_dir": consumer,
-                    "id": "rust-clock",
-                    "target": "rust-runtime",
-                    "mode": "copy",
-                    "extra_catalogs": [cat_v1.display().to_string()],
-                    "cache_dirs": [dist_v1.display().to_string()],
-                }),
-            );
-            let fresh_plan: Value = serde_json::from_str(&fresh_text).unwrap();
-            let mut ops = fresh_plan["operations"].as_array().unwrap().clone();
-            ops.push(json!({
-                "path": "locked-target/blocked.txt",
-                "action": "create",
-                "content": "should trigger rollback",
-            }));
-            // Build an unsealed generic `hachi.change_plan/v1` probe to exercise mid-plan
-            // publication failure and transactional rollback directly.
-            let failing_plan = json!({
-                "schema_version": "hachi.change_plan/v1",
-                "snapshot_id": fresh_plan["snapshot_id"],
-                "contract_fingerprint": fresh_plan["contract_fingerprint"],
-                "operations": ops,
-            });
+        let (_, fresh_text) = mcp.call(
+            "hachi_blocks_install",
+            json!({
+                "repo_dir": consumer,
+                "id": "rust-clock",
+                "target": "rust-runtime",
+                "mode": "copy",
+                "extra_catalogs": [cat_v1.display().to_string()],
+                "cache_dirs": [dist_v1.display().to_string()],
+            }),
+        );
+        let fresh_plan: Value = serde_json::from_str(&fresh_text).unwrap();
+        let locked_parent = consumer.join("runtime/crates/shared");
+        fs::create_dir_all(&locked_parent).unwrap();
+        fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(locked_parent.join("probe"), "").is_err() {
             let (rb_resp, rb_text) = mcp.call(
                 "hachi_apply_plan",
-                json!({ "repo_dir": consumer, "plan": failing_plan, "approve": true }),
+                json!({ "repo_dir": consumer, "plan": fresh_plan, "approve": true }),
             );
             assert_eq!(rb_resp["result"]["isError"], true, "{rb_text}");
             let rb: Value = serde_json::from_str(&rb_text).unwrap();
-            assert_eq!(rb["code"], "APPLY_FAILED");
-            assert_eq!(rb["rollback"], "succeeded");
+            assert_eq!(rb["code"], "APPLY_FAILED", "{rb}");
+            assert_eq!(rb["rollback"], "succeeded", "{rb}");
             assert!(
                 !consumer.join(".hachi/blocks.lock.toml").exists(),
                 "rollback must revert newly created lockfile"
@@ -3691,8 +3677,8 @@ fn transactional_safety_stale_plan_rejection_rollback_and_upgrade_downgrade() {
                 "rollback must revert newly created directories"
             );
         }
-        let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&locked_dir);
+        let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(consumer.join("runtime/crates"));
     }
 
     mcp.finish();
@@ -33146,4 +33132,1796 @@ fn saved_change_plan_read_preconditions_block_stale_applies_and_preserve_local_e
     assert!(run_cargo_metadata_offline(&repo.join("sdk")).0);
     assert!(run_cargo_metadata_offline(&repo.join("runtime")).0);
     mcp.finish();
+}
+
+#[test]
+fn overlapping_block_plans_reject_stale_lock_snapshot_without_clobbering_concurrent_install() {
+    let tmp = TempDir::new("overlapping-lock-snapshot");
+    let (clock_dist, clock_rev, clock_files, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_files,
+        &clock_tree,
+    );
+    let _ = fs::remove_file(clock_cat.join("index.toml"));
+
+    let obs_dist = tmp.path().join("obs-dist");
+    let raw_obs_cat = tmp.path().join("raw-obs-cat");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &raw_obs_cat);
+    let obs_cat = tmp.path().join("test-obs-cat");
+    copy_dir_recursive(&raw_obs_cat, &obs_cat);
+    let raw_obs = fs::read_to_string(raw_obs_cat.join("blocks/rust-observability.toml")).unwrap();
+    let _ = fs::remove_file(obs_cat.join("blocks/rust-observability.toml"));
+    let _ = fs::remove_file(obs_cat.join("index.toml"));
+    write_file(
+        &obs_cat.join("blocks/test-observability.toml"),
+        &raw_obs.replace("id = \"rust-observability\"", "id = \"test-observability\""),
+    );
+
+    let clock_cat_s = clock_cat.display().to_string();
+    let clock_dist_s = clock_dist.display().to_string();
+    let obs_cat_s = obs_cat.display().to_string();
+    let obs_dist_s = obs_dist.display().to_string();
+
+    let repo = tmp.path().join("consumer");
+    init_consumer_repo(&repo, &["rust-sdk", "rust-runtime", "rust-backend"]);
+    for ws in ["sdk", "runtime", "backend"] {
+        write_file(
+            &repo.join(format!("{ws}/Cargo.toml")),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        );
+        write_file(
+            &repo.join(format!("{ws}/app/Cargo.toml")),
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo.join(format!("{ws}/app/src/lib.rs")), "");
+    }
+
+    let mut mcp = McpClient::spawn();
+
+    // Case 1 (Create vs Create): Two overlapping previews before any lockfile exists.
+    let (r_a, t_a) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "test-observability",
+            "target": "rust-sdk",
+            "mode": "reference",
+            "extra_catalogs": [&clock_cat_s, &obs_cat_s],
+            "cache_dirs": [&clock_dist_s, &obs_dist_s],
+        }),
+    );
+    assert_eq!(r_a["result"]["isError"], false, "{t_a}");
+    let plan_a: Value = serde_json::from_str(&t_a).unwrap();
+
+    let (r_b, t_b) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "rust-clock",
+            "target": "rust-runtime",
+            "mode": "copy",
+            "extra_catalogs": [&clock_cat_s, &obs_cat_s],
+            "cache_dirs": [&clock_dist_s, &obs_dist_s],
+        }),
+    );
+    assert_eq!(r_b["result"]["isError"], false, "{t_b}");
+    let plan_b: Value = serde_json::from_str(&t_b).unwrap();
+
+    // First apply commits `.hachi/blocks.lock.toml` with `rust-sdk::test-observability`.
+    let (ap_a, ap_a_txt) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": plan_a, "approve": true }),
+    );
+    assert_eq!(ap_a["result"]["isError"], false, "{ap_a_txt}");
+    let snap_after_a = snapshot_tree_digests(&repo);
+
+    // Second stale overlapping plan MUST fail `PRECONDITION_FAILED` with ZERO writes and keep A intact!
+    let (ap_b, ap_b_txt) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": plan_b, "approve": true }),
+    );
+    assert_eq!(ap_b["result"]["isError"], true, "{ap_b_txt}");
+    let ap_b_val: Value = serde_json::from_str(&ap_b_txt).unwrap();
+    assert_eq!(ap_b_val["code"], "PRECONDITION_FAILED", "{ap_b_val}");
+    assert_eq!(snapshot_tree_digests(&repo), snap_after_a);
+    let lock_after_a = fs::read_to_string(repo.join(".hachi/blocks.lock.toml")).unwrap();
+    assert!(lock_after_a.contains("rust-sdk::test-observability"));
+    assert!(!lock_after_a.contains("rust-runtime::rust-clock"));
+
+    // Case 2 (Update vs Update): Two overlapping previews against the SAME existing lockfile.
+    let (r_c, t_c) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "rust-clock",
+            "target": "rust-runtime",
+            "mode": "copy",
+            "extra_catalogs": [&clock_cat_s, &obs_cat_s],
+            "cache_dirs": [&clock_dist_s, &obs_dist_s],
+        }),
+    );
+    assert_eq!(r_c["result"]["isError"], false, "{t_c}");
+    let plan_c: Value = serde_json::from_str(&t_c).unwrap();
+
+    let (r_d, t_d) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "rust-clock",
+            "target": "rust-backend",
+            "mode": "copy",
+            "extra_catalogs": [&clock_cat_s, &obs_cat_s],
+            "cache_dirs": [&clock_dist_s, &obs_dist_s],
+        }),
+    );
+    assert_eq!(r_d["result"]["isError"], false, "{t_d}");
+    let plan_d: Value = serde_json::from_str(&t_d).unwrap();
+
+    let (ap_c, ap_c_txt) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": plan_c, "approve": true }),
+    );
+    assert_eq!(ap_c["result"]["isError"], false, "{ap_c_txt}");
+    let snap_after_c = snapshot_tree_digests(&repo);
+
+    let (ap_d, ap_d_txt) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": plan_d, "approve": true }),
+    );
+    assert_eq!(ap_d["result"]["isError"], true, "{ap_d_txt}");
+    let ap_d_val: Value = serde_json::from_str(&ap_d_txt).unwrap();
+    assert_eq!(ap_d_val["code"], "PRECONDITION_FAILED", "{ap_d_val}");
+    assert_eq!(snapshot_tree_digests(&repo), snap_after_c);
+    let lock_after_c = fs::read_to_string(repo.join(".hachi/blocks.lock.toml")).unwrap();
+    assert!(lock_after_c.contains("rust-sdk::test-observability"));
+    assert!(lock_after_c.contains("rust-runtime::rust-clock"));
+    assert!(!lock_after_c.contains("rust-backend::rust-clock"));
+
+    mcp.finish();
+}
+
+#[test]
+fn saved_block_plan_enforces_retained_manifests_unmanaged_members_and_in_repo_catalog_on_apply_and_replay()
+ {
+    let tmp = TempDir::new("saved-plan-apply-and-replay");
+    let (clock_dist, clock_rev, clock_files, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_files,
+        &clock_tree,
+    );
+    let _ = fs::remove_file(clock_cat.join("index.toml"));
+
+    let obs_dist = tmp.path().join("obs-dist");
+    let raw_obs_cat = tmp.path().join("raw-obs-cat");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &raw_obs_cat);
+
+    let repo = tmp.path().join("consumer");
+    init_consumer_repo(&repo, &["rust-sdk", "rust-runtime"]);
+    for ws in ["sdk", "runtime"] {
+        write_file(
+            &repo.join(format!("{ws}/Cargo.toml")),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        );
+        write_file(
+            &repo.join(format!("{ws}/crates/app/Cargo.toml")),
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo.join(format!("{ws}/crates/app/src/lib.rs")), "");
+    }
+
+    // Place `test-observability` inside the repository's project-local catalog so selected
+    // catalog manifest & template files are bound as `ExactSha256` read preconditions.
+    let local_cat = repo.join(".hachi/product/catalog");
+    copy_dir_recursive(&raw_obs_cat, &local_cat);
+    let raw_obs = fs::read_to_string(raw_obs_cat.join("blocks/rust-observability.toml")).unwrap();
+    let _ = fs::remove_file(local_cat.join("blocks/rust-observability.toml"));
+    let _ = fs::remove_file(local_cat.join("index.toml"));
+    let local_manifest_path = local_cat.join("blocks/test-observability.toml");
+    write_file(
+        &local_manifest_path,
+        &raw_obs.replace("id = \"rust-observability\"", "id = \"test-observability\""),
+    );
+
+    let clock_cat_s = clock_cat.display().to_string();
+    let clock_dist_s = clock_dist.display().to_string();
+    let obs_dist_s = obs_dist.display().to_string();
+
+    // Install retained `rust-clock` copy in `runtime`.
+    assert!(
+        run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "rust-clock",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                "copy",
+                "--approve",
+                "--extra-catalog",
+                &clock_cat_s,
+                "--cache-dir",
+                &clock_dist_s,
+                "--format",
+                "json",
+            ],
+        )
+        .0
+    );
+
+    let mut mcp = McpClient::spawn();
+    let (prev_resp, prev_text) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "test-observability",
+            "target": "rust-sdk",
+            "mode": "reference",
+            "extra_catalogs": [&clock_cat_s],
+            "cache_dirs": [&clock_dist_s, &obs_dist_s],
+        }),
+    );
+    assert_eq!(prev_resp["result"]["isError"], false, "{prev_text}");
+    let saved_plan: Value = serde_json::from_str(&prev_text).unwrap();
+    let read_pres = saved_plan["read_preconditions"]
+        .as_array()
+        .expect("saved plan must emit read_preconditions");
+
+    for required_exact in [
+        "runtime/Cargo.toml",
+        "runtime/dependency-owners.toml",
+        "runtime/crates/shared/clock/domain/Cargo.toml",
+        "runtime/crates/shared/clock/infrastructure/Cargo.toml",
+        "runtime/crates/app/Cargo.toml",
+        "sdk/crates/app/Cargo.toml",
+        ".hachi/product/catalog/blocks/test-observability.toml",
+    ] {
+        assert!(
+            read_pres
+                .iter()
+                .any(|p| p["path"] == required_exact && p["kind"] == "exact_sha256"),
+            "expected ExactSha256 precondition on '{required_exact}': {read_pres:?}"
+        );
+    }
+    assert!(
+        read_pres.iter().any(|p| {
+            p["path"] == "runtime/crates/shared/clock/domain/src/lib.rs"
+                && p["kind"] == "exists_regular_file"
+        }),
+        "expected ExistsRegularFile precondition on retained .rs source file: {read_pres:?}"
+    );
+
+    let rt_infra_cargo = repo.join("runtime/crates/shared/clock/infrastructure/Cargo.toml");
+    let sdk_app_cargo = repo.join("sdk/crates/app/Cargo.toml");
+    let rt_app_cargo = repo.join("runtime/crates/app/Cargo.toml");
+    let rt_domain_lib = repo.join("runtime/crates/shared/clock/domain/src/lib.rs");
+
+    let orig_rt_infra = fs::read_to_string(&rt_infra_cargo).unwrap();
+    let orig_sdk_app = fs::read_to_string(&sdk_app_cargo).unwrap();
+    let orig_rt_app = fs::read_to_string(&rt_app_cargo).unwrap();
+    let orig_manifest = fs::read_to_string(&local_manifest_path).unwrap();
+    let orig_rt_domain_lib = fs::read_to_string(&rt_domain_lib).unwrap();
+
+    let assert_apply_fails = |mcp: &mut McpClient, label: &str| {
+        let snap = snapshot_tree_digests(&repo);
+        let (resp, txt) = mcp.call(
+            "hachi_apply_plan",
+            json!({ "repo_dir": repo, "plan": saved_plan, "approve": true }),
+        );
+        assert_eq!(resp["result"]["isError"], true, "{label}: {txt}");
+        let val: Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(val["code"], "PRECONDITION_FAILED", "{label}: {val}");
+        assert_eq!(
+            snapshot_tree_digests(&repo),
+            snap,
+            "{label}: zero writes allowed"
+        );
+    };
+
+    // --- Initial Apply checks ---
+    // 1. Mutate retained managed crate Cargo.toml (`optional = true` on required port edge).
+    write_file(
+        &rt_infra_cargo,
+        &orig_rt_infra.replace(
+            "shared-clock-domain = { workspace = true }",
+            "shared-clock-domain = { workspace = true, optional = true }",
+        ),
+    );
+    assert_apply_fails(&mut mcp, "initial-apply-retained-member-optional-edge");
+    write_file(&rt_infra_cargo, &orig_rt_infra);
+
+    // 2. Mutate unmanaged touched-root member Cargo.toml (`tracing = "0.1"`).
+    write_file(
+        &sdk_app_cargo,
+        &format!("{orig_sdk_app}\n[dependencies]\ntracing = \"0.1\"\n"),
+    );
+    assert_apply_fails(&mut mcp, "initial-apply-unmanaged-sdk-member-tracing");
+    write_file(&sdk_app_cargo, &orig_sdk_app);
+
+    // 3. Mutate unmanaged retained-root member Cargo.toml.
+    write_file(
+        &rt_app_cargo,
+        &format!("{orig_rt_app}\n# drifted retained member\n"),
+    );
+    assert_apply_fails(&mut mcp, "initial-apply-unmanaged-runtime-member");
+    write_file(&rt_app_cargo, &orig_rt_app);
+
+    // 4. Mutate in-repo selected catalog manifest.
+    write_file(
+        &local_manifest_path,
+        &format!("{orig_manifest}\n# edited catalog manifest\n"),
+    );
+    assert_apply_fails(&mut mcp, "initial-apply-in-repo-catalog-manifest");
+    write_file(&local_manifest_path, &orig_manifest);
+
+    // 5. Allowed local `.rs` source edit MUST still succeed on initial apply!
+    let custom_lib_v1 = format!("{orig_rt_domain_lib}\n// allowed local customization 1\n");
+    write_file(&rt_domain_lib, &custom_lib_v1);
+    let (ok_apply, ok_apply_txt) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": saved_plan, "approve": true }),
+    );
+    assert_eq!(ok_apply["result"]["isError"], false, "{ok_apply_txt}");
+    let ok_val: Value = serde_json::from_str(&ok_apply_txt).unwrap();
+    assert_eq!(ok_val["status"], "applied", "{ok_val}");
+
+    // --- Post-Apply Replay checks ---
+    // 6. Clean replay (even with further allowed `.rs` source customization!) succeeds as noop!
+    let custom_lib_v2 = format!("{custom_lib_v1}// allowed local customization 2\n");
+    write_file(&rt_domain_lib, &custom_lib_v2);
+    let (ok_replay, ok_replay_txt) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": saved_plan, "approve": true }),
+    );
+    assert_eq!(ok_replay["result"]["isError"], false, "{ok_replay_txt}");
+    let replay_val: Value = serde_json::from_str(&ok_replay_txt).unwrap();
+    assert_eq!(replay_val["status"], "applied", "{replay_val}");
+    assert_eq!(replay_val["summary"]["create"], 0, "{replay_val}");
+    assert_eq!(replay_val["summary"]["update"], 0, "{replay_val}");
+    assert!(
+        replay_val["summary"]["noop"].as_u64().unwrap_or(0) > 0,
+        "{replay_val}"
+    );
+
+    // 7. Mutating retained managed Cargo.toml AFTER apply MUST fail replay `PRECONDITION_FAILED`!
+    write_file(
+        &rt_infra_cargo,
+        &orig_rt_infra.replace(
+            "shared-clock-domain = { workspace = true }",
+            "shared-clock-domain = { workspace = true, optional = true }",
+        ),
+    );
+    assert_apply_fails(&mut mcp, "replay-retained-member-optional-edge");
+    write_file(&rt_infra_cargo, &orig_rt_infra);
+
+    // 8. Mutating unmanaged touched-root member Cargo.toml AFTER apply MUST fail replay!
+    write_file(
+        &sdk_app_cargo,
+        &format!("{orig_sdk_app}\n[dependencies]\ntracing = \"0.1\"\n"),
+    );
+    assert_apply_fails(&mut mcp, "replay-unmanaged-sdk-member-tracing");
+    write_file(&sdk_app_cargo, &orig_sdk_app);
+
+    // 9. Mutating in-repo selected catalog manifest AFTER apply MUST fail replay!
+    write_file(
+        &local_manifest_path,
+        &format!("{orig_manifest}\n# edited after apply\n"),
+    );
+    assert_apply_fails(&mut mcp, "replay-in-repo-catalog-manifest");
+    write_file(&local_manifest_path, &orig_manifest);
+
+    // 10. Deleting retained `.rs` file AFTER apply MUST fail replay!
+    fs::remove_file(&rt_domain_lib).unwrap();
+    assert_apply_fails(&mut mcp, "replay-deleted-retained-source-file");
+    write_file(&rt_domain_lib, &custom_lib_v2);
+
+    // Final `verify` passes cleanly with permitted `.rs` customization.
+    let (ver_resp, ver_text) = mcp.call(
+        "hachi_blocks_verify",
+        json!({
+            "repo_dir": repo,
+            "extra_catalogs": [&clock_cat_s],
+            "cache_dirs": [&clock_dist_s, &obs_dist_s],
+        }),
+    );
+    assert_eq!(ver_resp["result"]["isError"], false, "{ver_text}");
+    let ver_json: Value = serde_json::from_str(&ver_text).unwrap();
+    assert_eq!(ver_json["ok"], true, "{ver_json}");
+    assert_eq!(ver_json["modified_files"], 1, "{ver_json}");
+    assert_eq!(ver_json["wiring_drift_count"], 0, "{ver_json}");
+    mcp.finish();
+}
+
+#[test]
+fn nested_consumer_subdir_aligns_preview_apply_and_verify_on_one_canonical_root() {
+    let tmp = TempDir::new("nested-consumer-root-parity");
+    let (clock_dist, clock_rev, clock_files, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_files,
+        &clock_tree,
+    );
+    let _ = fs::remove_file(clock_cat.join("index.toml"));
+
+    let obs_dist = tmp.path().join("obs-dist");
+    let obs_cat = tmp.path().join("obs-cat");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &obs_cat);
+
+    let clock_cat_s = clock_cat.display().to_string();
+    let clock_dist_s = clock_dist.display().to_string();
+    let obs_cat_s = obs_cat.display().to_string();
+    let obs_dist_s = obs_dist.display().to_string();
+
+    let repo = tmp.path().join("consumer");
+    init_consumer_repo(&repo, &["rust-sdk", "rust-runtime"]);
+    for ws in ["sdk", "runtime"] {
+        write_file(
+            &repo.join(format!("{ws}/Cargo.toml")),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        );
+        write_file(
+            &repo.join(format!("{ws}/crates/app/Cargo.toml")),
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo.join(format!("{ws}/crates/app/src/lib.rs")), "");
+    }
+
+    let nested_sdk = repo.join("sdk");
+    let nested_app = repo.join("sdk/crates/app");
+    let mut mcp = McpClient::spawn();
+
+    // 1. MCP preview from `consumer/sdk` + apply from `consumer/sdk` operate on canonical `consumer/`.
+    let (prev_resp, prev_text) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": nested_sdk,
+            "id": "rust-clock",
+            "target": "rust-sdk",
+            "mode": "copy",
+            "extra_catalogs": [&clock_cat_s, &obs_cat_s],
+            "cache_dirs": [&clock_dist_s, &obs_dist_s],
+        }),
+    );
+    assert_eq!(prev_resp["result"]["isError"], false, "{prev_text}");
+    let nested_plan: Value = serde_json::from_str(&prev_text).unwrap();
+
+    let (ap_resp, ap_text) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": nested_sdk, "plan": nested_plan, "approve": true }),
+    );
+    assert_eq!(ap_resp["result"]["isError"], false, "{ap_text}");
+    let ap_val: Value = serde_json::from_str(&ap_text).unwrap();
+    assert_eq!(ap_val["status"], "applied", "{ap_val}");
+
+    // Files MUST be written strictly under `consumer/`, NEVER under `consumer/sdk/sdk/` or `consumer/sdk/.hachi/`.
+    assert!(repo.join(".hachi/blocks.lock.toml").is_file());
+    assert!(
+        repo.join("sdk/crates/shared/clock/infrastructure/src/lib.rs")
+            .is_file()
+    );
+    assert!(!nested_sdk.join(".hachi").exists());
+    assert!(!nested_sdk.join("sdk").exists());
+
+    // 2. Replaying the nested-generated plan from consumer root `consumer/` succeeds identically as noop!
+    let (rep_resp, rep_text) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": nested_plan, "approve": true }),
+    );
+    assert_eq!(rep_resp["result"]["isError"], false, "{rep_text}");
+    let rep_val: Value = serde_json::from_str(&rep_text).unwrap();
+    assert_eq!(rep_val["status"], "applied", "{rep_val}");
+    assert_eq!(rep_val["summary"]["create"], 0, "{rep_val}");
+    assert_eq!(rep_val["summary"]["update"], 0, "{rep_val}");
+
+    // 3. MCP verify from `consumer/sdk/crates/app` and `consumer/` BOTH pass cleanly!
+    for dir in [&nested_app, &nested_sdk, &repo] {
+        let (vr, vt) = mcp.call(
+            "hachi_blocks_verify",
+            json!({
+                "repo_dir": dir,
+                "extra_catalogs": [&clock_cat_s, &obs_cat_s],
+                "cache_dirs": [&clock_dist_s, &obs_dist_s],
+            }),
+        );
+        assert_eq!(vr["result"]["isError"], false, "{dir:?}: {vt}");
+        let vj: Value = serde_json::from_str(&vt).unwrap();
+        assert_eq!(vj["ok"], true, "{dir:?}: {vj}");
+        assert_eq!(vj["installed_blocks"], 1, "{dir:?}: {vj}");
+    }
+
+    // 4. CLI parity: running `hachi blocks install --approve` and `hachi blocks verify` with cwd
+    //    inside `consumer/sdk/crates/app` (no explicit `--repo-dir`) operates on `consumer/`!
+    let cli_install = Command::new(hachi_bin())
+        .current_dir(&nested_app)
+        .env("HACHI_LOCAL_PATH", stack_root())
+        .args([
+            "--offline",
+            "blocks",
+            "install",
+            "rust-observability",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            "reference",
+            "--approve",
+            "--extra-catalog",
+            &clock_cat_s,
+            "--extra-catalog",
+            &obs_cat_s,
+            "--cache-dir",
+            &clock_dist_s,
+            "--cache-dir",
+            &obs_dist_s,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("nested cli install");
+    assert!(
+        cli_install.status.success(),
+        "nested CLI install failed:\n{}\n{}",
+        String::from_utf8_lossy(&cli_install.stdout),
+        String::from_utf8_lossy(&cli_install.stderr)
+    );
+    assert!(
+        repo.join("runtime/crates/shared/observability/infrastructure/src/lib.rs")
+            .is_file()
+    );
+    assert!(!nested_app.join(".hachi").exists());
+
+    let cli_verify = Command::new(hachi_bin())
+        .current_dir(&nested_app)
+        .env("HACHI_LOCAL_PATH", stack_root())
+        .args([
+            "--offline",
+            "blocks",
+            "verify",
+            "--extra-catalog",
+            &clock_cat_s,
+            "--extra-catalog",
+            &obs_cat_s,
+            "--cache-dir",
+            &clock_dist_s,
+            "--cache-dir",
+            &obs_dist_s,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("nested cli verify");
+    assert!(
+        cli_verify.status.success(),
+        "nested CLI verify failed:\n{}\n{}",
+        String::from_utf8_lossy(&cli_verify.stdout),
+        String::from_utf8_lossy(&cli_verify.stderr)
+    );
+    let cli_vjson: Value = serde_json::from_slice(&cli_verify.stdout).unwrap();
+    assert_eq!(cli_vjson["ok"], true, "{cli_vjson}");
+    assert_eq!(cli_vjson["installed_blocks"], 2, "{cli_vjson}");
+    mcp.finish();
+}
+
+#[test]
+fn apply_plan_requires_complete_sealed_blocks_plan_for_managed_lock_writes() {
+    let tmp = TempDir::new("sealed-managed-lock-writes");
+    let (clock_dist, clock_rev, clock_files, clock_tree) =
+        create_self_contained_clock_distribution(tmp.path(), "0.1.0");
+    let clock_cat = write_external_clock_catalog(
+        tmp.path(),
+        "0.1.0",
+        &clock_dist,
+        &clock_rev,
+        &clock_files,
+        &clock_tree,
+    );
+    let _ = fs::remove_file(clock_cat.join("index.toml"));
+
+    let repo = tmp.path().join("consumer");
+    init_consumer_repo(&repo, &["rust-sdk"]);
+    write_file(
+        &repo.join("sdk/Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+    );
+    write_file(
+        &repo.join("sdk/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+    );
+    write_file(&repo.join("sdk/app/src/lib.rs"), "");
+
+    let mut mcp = McpClient::spawn();
+    let (prev_resp, prev_text) = mcp.call(
+        "hachi_blocks_install",
+        json!({
+            "repo_dir": repo,
+            "id": "rust-clock",
+            "target": "rust-sdk",
+            "mode": "copy",
+            "extra_catalogs": [clock_cat.display().to_string()],
+            "cache_dirs": [clock_dist.display().to_string()],
+        }),
+    );
+    assert_eq!(prev_resp["result"]["isError"], false, "{prev_text}");
+    let real_plan: Value = serde_json::from_str(&prev_text).unwrap();
+
+    let snap_before = snapshot_tree_digests(&repo);
+
+    // 1. Non-blocks plans attempting create/update/delete/noop on `.hachi/blocks.lock.toml`
+    //    (including normalized aliases like `./.hachi/blocks.lock.toml` and `.HACHI/blocks.lock.toml`).
+    let unsealed_cases: Vec<(&str, Value)> = vec![
+        (
+            "non-blocks-create",
+            json!({
+                "schema_version": "hachi.change_plan/v1",
+                "snapshot_id": real_plan["snapshot_id"],
+                "contract_fingerprint": real_plan["contract_fingerprint"],
+                "operations": [{
+                    "path": ".hachi/blocks.lock.toml",
+                    "action": "create",
+                    "content": "schema_version = 1\n[blocks]\n",
+                }],
+            }),
+        ),
+        (
+            "non-blocks-dot-slash",
+            json!({
+                "schema_version": "hachi.change_plan/v1",
+                "snapshot_id": real_plan["snapshot_id"],
+                "contract_fingerprint": real_plan["contract_fingerprint"],
+                "operations": [{
+                    "path": "./.hachi//blocks.lock.toml",
+                    "action": "create",
+                    "content": "schema_version = 1\n[blocks]\n",
+                }],
+            }),
+        ),
+        (
+            "non-blocks-casefolded",
+            json!({
+                "schema_version": "hachi.change_plan/v1",
+                "snapshot_id": real_plan["snapshot_id"],
+                "contract_fingerprint": real_plan["contract_fingerprint"],
+                "operations": [{
+                    "path": ".HACHI/blocks.lock.toml",
+                    "action": "create",
+                    "content": "schema_version = 1\n[blocks]\n",
+                }],
+            }),
+        ),
+        (
+            "non-blocks-missing-schema-version",
+            json!({
+                "operations": [{
+                    "path": ".hachi/blocks.lock.toml",
+                    "action": "create",
+                    "content": "schema_version = 1\n[blocks]\n",
+                }],
+            }),
+        ),
+        ("incomplete-blocks-missing-plan-sha256", {
+            let mut p = real_plan.clone();
+            p.as_object_mut().unwrap().remove("plan_sha256");
+            p
+        }),
+        ("incomplete-blocks-missing-conflicts", {
+            let mut p = real_plan.clone();
+            p.as_object_mut().unwrap().remove("conflicts");
+            p
+        }),
+        ("incomplete-blocks-nonempty-conflicts", {
+            let mut p = real_plan.clone();
+            p["conflicts"] =
+                json!([{"path": ".hachi/blocks.lock.toml", "code": "err", "message": "x"}]);
+            p
+        }),
+        ("incomplete-blocks-missing-schema-version", {
+            let mut p = real_plan.clone();
+            p.as_object_mut().unwrap().remove("schema_version");
+            p
+        }),
+    ];
+
+    for (label, bad_plan) in unsealed_cases {
+        let (r, t) = mcp.call(
+            "hachi_apply_plan",
+            json!({ "repo_dir": repo, "plan": bad_plan, "approve": true }),
+        );
+        assert_eq!(r["result"]["isError"], true, "{label}: {t}");
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["code"], "PRECONDITION_FAILED", "{label}: {v}");
+        assert_eq!(
+            snapshot_tree_digests(&repo),
+            snap_before,
+            "{label}: zero writes allowed"
+        );
+    }
+
+    // Apply the genuine sealed plan cleanly, then verify unsealed update & delete of the live
+    // `.hachi/blocks.lock.toml` are ALSO refused with ZERO writes!
+    let (ok_r, ok_t) = mcp.call(
+        "hachi_apply_plan",
+        json!({ "repo_dir": repo, "plan": real_plan, "approve": true }),
+    );
+    assert_eq!(ok_r["result"]["isError"], false, "{ok_t}");
+    let snap_installed = snapshot_tree_digests(&repo);
+
+    for (label, op) in [
+        (
+            "unsealed-update-lock",
+            json!({
+                "path": ".hachi/blocks.lock.toml",
+                "action": "update",
+                "content": "schema_version = 1\n[blocks]\n",
+            }),
+        ),
+        (
+            "unsealed-delete-lock",
+            json!({
+                "path": ".hachi/blocks.lock.toml",
+                "action": "delete",
+            }),
+        ),
+    ] {
+        let bad = json!({
+            "schema_version": "hachi.change_plan/v1",
+            "snapshot_id": real_plan["snapshot_id"],
+            "contract_fingerprint": real_plan["contract_fingerprint"],
+            "operations": [op],
+        });
+        let (r, t) = mcp.call(
+            "hachi_apply_plan",
+            json!({ "repo_dir": repo, "plan": bad, "approve": true }),
+        );
+        assert_eq!(r["result"]["isError"], true, "{label}: {t}");
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["code"], "PRECONDITION_FAILED", "{label}: {v}");
+        assert_eq!(
+            snapshot_tree_digests(&repo),
+            snap_installed,
+            "{label}: zero writes allowed"
+        );
+    }
+
+    mcp.finish();
+}
+
+#[test]
+fn direct_upgrades_validate_prior_pins_metadata_and_tree_digests_while_preserving_same_release_repair()
+ {
+    let tmp = TempDir::new("direct-upgrade-prechecks");
+    let build_test_clock = |label: &str, block_ver: &str| -> (PathBuf, PathBuf) {
+        let base = tmp.path().join(label);
+        let (dist, rev, files, tree) = create_self_contained_clock_distribution(&base, block_ver);
+        let raw_cat = write_external_clock_catalog(&base, block_ver, &dist, &rev, &files, &tree);
+        let cat = base.join("cat");
+        copy_dir_recursive(&raw_cat, &cat);
+        let raw_manifest = fs::read_to_string(raw_cat.join("blocks/rust-clock.toml")).unwrap();
+        let _ = fs::remove_file(cat.join("blocks/rust-clock.toml"));
+        let _ = fs::remove_file(cat.join("index.toml"));
+        write_file(
+            &cat.join("blocks/test-clock.toml"),
+            &raw_manifest.replace("id = \"rust-clock\"", "id = \"test-clock\""),
+        );
+        (cat, dist)
+    };
+
+    let (cat_v1, dist_v1) = build_test_clock("clock-010", "0.1.0");
+    let (cat_v2, dist_v2) = build_test_clock("clock-011", "0.1.1");
+    let cat_v1_s = cat_v1.display().to_string();
+    let dist_v1_s = dist_v1.display().to_string();
+    let cat_v2_s = cat_v2.display().to_string();
+    let dist_v2_s = dist_v2.display().to_string();
+
+    let setup_single = |label: &str, mode: &str, ref_src: Option<&str>| -> PathBuf {
+        let repo = tmp.path().join(label);
+        init_consumer_repo(&repo, &["rust-runtime"]);
+        write_file(
+            &repo.join("runtime/Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+        );
+        write_file(
+            &repo.join("runtime/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+        );
+        write_file(&repo.join("runtime/app/src/lib.rs"), "");
+        let mut args = vec![
+            "blocks",
+            "install",
+            "test-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            mode,
+            "--approve",
+            "--extra-catalog",
+            &cat_v1_s,
+            "--cache-dir",
+            &dist_v1_s,
+            "--format",
+            "json",
+        ];
+        if let Some(src) = ref_src {
+            args.push("--reference-source");
+            args.push(src);
+        }
+        assert!(run_hachi(&repo, &args).0, "baseline {label} install failed");
+        repo
+    };
+
+    type LockMutator = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Box<dyn Fn(&mut shared_serialization_infrastructure::toml::Table)>,
+    );
+    let cases: Vec<LockMutator> = vec![
+        (
+            "reference-git-url-on-version",
+            "reference",
+            Some("version"),
+            Box::new(|tbl| {
+                tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert(
+                        "reference_git_url".into(),
+                        shared_serialization_infrastructure::toml::Value::String(
+                            "https://github.com/OpenGigantic/hachi-clock.git".into(),
+                        ),
+                    );
+            }),
+        ),
+        (
+            "missing-reference-package",
+            "reference",
+            Some("version"),
+            Box::new(|tbl| {
+                tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap()
+                    .remove("reference_package");
+            }),
+        ),
+        (
+            "missing-reference-default-features",
+            "reference",
+            Some("version"),
+            Box::new(|tbl| {
+                tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap()
+                    .remove("reference_default_features");
+            }),
+        ),
+        (
+            "inverted-reference-default-features",
+            "reference",
+            Some("version"),
+            Box::new(|tbl| {
+                let row = tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap();
+                let cur = row["reference_default_features"].as_bool().unwrap();
+                row.insert(
+                    "reference_default_features".into(),
+                    shared_serialization_infrastructure::toml::Value::Boolean(!cur),
+                );
+            }),
+        ),
+        (
+            "reference-field-on-copy",
+            "copy",
+            None,
+            Box::new(|tbl| {
+                tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert(
+                        "reference_source_kind".into(),
+                        shared_serialization_infrastructure::toml::Value::String("version".into()),
+                    );
+            }),
+        ),
+        (
+            "bad-distribution-tree-sha256",
+            "copy",
+            None,
+            Box::new(|tbl| {
+                tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert(
+                        "distribution_tree_sha256".into(),
+                        shared_serialization_infrastructure::toml::Value::String("bad".into()),
+                    );
+            }),
+        ),
+        (
+            "empty-distribution-tree-sha256",
+            "copy",
+            None,
+            Box::new(|tbl| {
+                tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert(
+                        "distribution_tree_sha256".into(),
+                        shared_serialization_infrastructure::toml::Value::String(String::new()),
+                    );
+            }),
+        ),
+        (
+            "bad-templates-tree-sha256",
+            "reference",
+            Some("version"),
+            Box::new(|tbl| {
+                tbl["blocks"]["rust-runtime::test-clock"]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert(
+                        "templates_tree_sha256".into(),
+                        shared_serialization_infrastructure::toml::Value::String("bad".into()),
+                    );
+            }),
+        ),
+    ];
+
+    for (label, mode, ref_src, mutate) in cases {
+        let repo = setup_single(&format!("direct-{label}"), mode, ref_src);
+        let lock_path = repo.join(".hachi/blocks.lock.toml");
+        let mut tbl: shared_serialization_infrastructure::toml::Table =
+            fs::read_to_string(&lock_path).unwrap().parse().unwrap();
+        mutate(&mut tbl);
+        write_file(
+            &lock_path,
+            &shared_serialization_infrastructure::toml::to_string_pretty(&tbl).unwrap(),
+        );
+
+        // `verify` MUST fail on every corrupted prior lock row.
+        assert!(
+            !run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    &cat_v1_s,
+                    "--cache-dir",
+                    &dist_v1_s,
+                    "--format",
+                    "json",
+                ],
+            )
+            .0,
+            "{label}: verify must fail"
+        );
+
+        // Direct upgrade `0.1.0 -> 0.1.1` (WITHOUT `--coordinate-upgrades`) MUST fail BEFORE writes!
+        let snap = snapshot_tree_digests(&repo);
+        let (ok_up, out_up, err_up) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "test-clock",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                mode,
+                "--approve",
+                "--extra-catalog",
+                &cat_v2_s,
+                "--cache-dir",
+                &dist_v2_s,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_up,
+            "{label}: direct 0.1.0 -> 0.1.1 upgrade MUST fail closed on corrupted prior row:\n{out_up}\n{err_up}"
+        );
+        assert_eq!(
+            snapshot_tree_digests(&repo),
+            snap,
+            "{label}: zero writes allowed on refused direct upgrade"
+        );
+
+        // Positive control: deliberate same-release repair (`0.1.0 -> 0.1.0` without
+        // `--coordinate-upgrades`) MUST still repair cleanly and pass `verify`!
+        let mut repair_args = vec![
+            "blocks",
+            "install",
+            "test-clock",
+            "--target",
+            "rust-runtime",
+            "--mode",
+            mode,
+            "--approve",
+            "--extra-catalog",
+            &cat_v1_s,
+            "--cache-dir",
+            &dist_v1_s,
+            "--format",
+            "json",
+        ];
+        if let Some(src) = ref_src {
+            repair_args.push("--reference-source");
+            repair_args.push(src);
+        }
+        let (ok_rep, out_rep, err_rep) = run_hachi(&repo, &repair_args);
+        assert!(
+            ok_rep,
+            "{label}: deliberate same-release repair MUST still succeed:\n{out_rep}\n{err_rep}"
+        );
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    &cat_v1_s,
+                    "--cache-dir",
+                    &dist_v1_s,
+                    "--format",
+                    "json",
+                ],
+            )
+            .0,
+            "{label}: verify after deliberate same-release repair must pass"
+        );
+    }
+}
+
+#[test]
+fn coordinated_upgrades_enforce_primary_monotonicity_same_version_identity_secondary_transitive_source_and_owner_additions()
+ {
+    let tmp = TempDir::new("coord-monotonicity-transitive-owners");
+
+    let obs_dist = tmp.path().join("obs-dist");
+    let obs_cat = tmp.path().join("obs-cat");
+    let _ = build_observability_dist_and_catalog(&obs_dist, &obs_cat);
+    let obs_cat_s = obs_cat.display().to_string();
+    let obs_dist_s = obs_dist.display().to_string();
+
+    let build_clock = |label: &str,
+                       block_ver: &str,
+                       pkg_ver: &str,
+                       requires: &[&str],
+                       wraps_external: &[&str],
+                       summary_note: &str|
+     -> (PathBuf, PathBuf) {
+        let base = tmp.path().join(label);
+        let (dist, rev, files, tree) = create_self_contained_clock_distribution(&base, block_ver);
+        let raw_cat = write_external_clock_catalog(&base, block_ver, &dist, &rev, &files, &tree);
+        let cat = base.join("cat");
+        copy_dir_recursive(&raw_cat, &cat);
+        let raw_manifest = fs::read_to_string(raw_cat.join("blocks/rust-clock.toml")).unwrap();
+        let _ = fs::remove_file(cat.join("blocks/rust-clock.toml"));
+        let _ = fs::remove_file(cat.join("index.toml"));
+
+        let req_toml = format!(
+            "[{}]",
+            requires
+                .iter()
+                .map(|r| format!("\"{r}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let wraps_toml = format!(
+            "[{}]",
+            wraps_external
+                .iter()
+                .map(|w| format!("\"{w}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut updated = raw_manifest
+            .replace("id = \"rust-clock\"", "id = \"test-clock\"")
+            .replace(
+                &format!("package_version = \"{block_ver}\""),
+                &format!("package_version = \"{pkg_ver}\""),
+            )
+            .replace(
+                "requires_blocks = []",
+                &format!("requires_blocks = {req_toml}"),
+            )
+            .replace(
+                "wraps_external = []",
+                &format!("wraps_external = {wraps_toml}"),
+            );
+        if !summary_note.is_empty() {
+            updated = updated.replace("summary = \"", &format!("summary = \"{summary_note} - "));
+        }
+        write_file(&cat.join("blocks/test-clock.toml"), &updated);
+        (cat, dist)
+    };
+
+    let (cat_010, dist_010) = build_clock("c-010", "0.1.0", "0.1.0", &[], &["humantime"], "");
+    let (cat_010_mut, dist_010_mut) = build_clock(
+        "c-010-mut",
+        "0.1.0",
+        "0.1.0",
+        &[],
+        &["humantime"],
+        "policy-mutation-without-bump",
+    );
+    let (cat_011_base, dist_011_base) =
+        build_clock("c-011-base", "0.1.1", "0.1.1", &[], &["humantime"], "");
+    let (cat_011_pkg_down, dist_011_pkg_down) =
+        build_clock("c-011-pkg-down", "0.1.1", "0.0.9", &[], &["humantime"], "");
+    let (cat_011_transitive, dist_011_transitive) = build_clock(
+        "c-011-trans",
+        "0.1.1",
+        "0.1.1",
+        &["rust-observability"],
+        &["humantime", "jiff"],
+        "",
+    );
+
+    let setup_repo = |label: &str| -> PathBuf {
+        let repo = tmp.path().join(label);
+        init_consumer_repo(&repo, &["rust-sdk", "rust-runtime"]);
+        for ws in ["sdk", "runtime"] {
+            write_file(
+                &repo.join(format!("{ws}/Cargo.toml")),
+                "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.89\"\nlicense = \"Apache-2.0\"\n",
+            );
+            write_file(
+                &repo.join(format!("{ws}/app/Cargo.toml")),
+                "[package]\nname = \"app\"\nversion.workspace = true\nedition.workspace = true\n",
+            );
+            write_file(&repo.join(format!("{ws}/app/src/lib.rs")), "");
+        }
+        repo
+    };
+
+    // --- 1. Coordinated primary block-version downgrade (single-root `0.1.1 -> 0.1.0`) MUST fail! ---
+    {
+        let repo = setup_repo("coord-primary-ver-downgrade");
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "copy",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_011_base.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_011_base.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+        let snap = snapshot_tree_digests(&repo);
+        let (ok, out, err) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "test-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--coordinate-upgrades",
+                "--approve",
+                "--extra-catalog",
+                cat_010.to_str().unwrap(),
+                "--cache-dir",
+                dist_010.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok,
+            "coordinated primary block downgrade MUST fail:\n{out}\n{err}"
+        );
+        assert!(
+            out.contains("version_downgrade") || err.contains("version_downgrade"),
+            "expected version_downgrade:\n{out}\n{err}"
+        );
+        assert_eq!(snapshot_tree_digests(&repo), snap);
+    }
+
+    // --- 2. Coordinated primary `reference.package_version` downgrade MUST fail! ---
+    {
+        let repo = setup_repo("coord-primary-pkg-downgrade");
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "reference",
+                    "--reference-source",
+                    "version",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_010.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_010.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+        let snap = snapshot_tree_digests(&repo);
+        let (ok, out, err) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "test-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--coordinate-upgrades",
+                "--approve",
+                "--extra-catalog",
+                cat_011_pkg_down.to_str().unwrap(),
+                "--cache-dir",
+                dist_011_pkg_down.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok,
+            "coordinated primary package_version downgrade MUST fail:\n{out}\n{err}"
+        );
+        assert!(
+            out.contains("reference_package_downgrade")
+                || err.contains("reference_package_downgrade"),
+            "expected reference_package_downgrade:\n{out}\n{err}"
+        );
+        assert_eq!(snapshot_tree_digests(&repo), snap);
+    }
+
+    // --- 3. Same-version `manifest_sha256` policy mutation on primary AND on sibling MUST fail under `--coordinate-upgrades`! ---
+    {
+        let repo = setup_repo("coord-same-ver-identity");
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "copy",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_010.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_010.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+        let snap = snapshot_tree_digests(&repo);
+        let (ok_p, out_p, err_p) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "test-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--coordinate-upgrades",
+                "--approve",
+                "--extra-catalog",
+                cat_010_mut.to_str().unwrap(),
+                "--cache-dir",
+                dist_010_mut.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_p,
+            "same-version manifest mutation on primary MUST fail under --coordinate-upgrades:\n{out_p}\n{err_p}"
+        );
+        assert!(
+            out_p.contains("catalog_manifest_mismatch")
+                || err_p.contains("catalog_manifest_mismatch"),
+            "{out_p}\n{err_p}"
+        );
+        assert_eq!(snapshot_tree_digests(&repo), snap);
+
+        // Also verify sibling same-version mutation fails when primary installs another block!
+        let (ok_s, out_s, err_s) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "rust-observability",
+                "--target",
+                "rust-runtime",
+                "--mode",
+                "reference",
+                "--coordinate-upgrades",
+                "--approve",
+                "--extra-catalog",
+                cat_010_mut.to_str().unwrap(),
+                "--extra-catalog",
+                &obs_cat_s,
+                "--cache-dir",
+                dist_010_mut.to_str().unwrap(),
+                "--cache-dir",
+                &obs_dist_s,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            !ok_s,
+            "same-version manifest mutation on sibling MUST fail under --coordinate-upgrades:\n{out_s}\n{err_s}"
+        );
+        assert!(
+            out_s.contains("catalog_manifest_mismatch")
+                || err_s.contains("catalog_manifest_mismatch"),
+            "{out_s}\n{err_s}"
+        );
+        assert_eq!(snapshot_tree_digests(&repo), snap);
+    }
+
+    // --- 4. Secondary root `version` parent adding a NEW transitive reference child AND expanded
+    //     `wraps_external` (`["humantime"] -> ["humantime", "jiff"]`) + pre-existing legacy/table
+    //     owners in `dependency-owners.toml`! ---
+    {
+        let repo = setup_repo("coord-secondary-version-and-owners");
+        // Pre-populate both legacy string-array AND table owners in `dependency-owners.toml`!
+        for ws in ["sdk", "runtime"] {
+            write_file(
+                &repo.join(format!("{ws}/dependency-owners.toml")),
+                "# Existing consumer owners\n[owners]\nlegacy-slot = [\"serde\"]\n\n[owners.custom-domain]\ncrate_path = \"crates/custom/domain\"\npackage = \"custom-domain\"\nowns_external = [\"uuid\"]\n",
+            );
+        }
+
+        // Baseline 0.1.0: SDK `copy`, Runtime `reference`/`version`.
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "copy",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_010.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_010.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-runtime",
+                    "--mode",
+                    "reference",
+                    "--reference-source",
+                    "version",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_010.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_010.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+
+        // Corrupt prior `distribution_tree_sha256` on sibling BEFORE coordinated upgrade -> MUST fail!
+        let lock_path = repo.join(".hachi/blocks.lock.toml");
+        let clean_lock = fs::read_to_string(&lock_path).unwrap();
+        {
+            let mut tbl: shared_serialization_infrastructure::toml::Table =
+                clean_lock.parse().unwrap();
+            tbl["blocks"]["rust-runtime::test-clock"]
+                .as_table_mut()
+                .unwrap()
+                .insert(
+                    "distribution_tree_sha256".into(),
+                    shared_serialization_infrastructure::toml::Value::String("bad".into()),
+                );
+            write_file(
+                &lock_path,
+                &shared_serialization_infrastructure::toml::to_string_pretty(&tbl).unwrap(),
+            );
+            let snap_bad = snapshot_tree_digests(&repo);
+            let (ok_bad, out_bad, err_bad) = run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "copy",
+                    "--coordinate-upgrades",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_011_transitive.to_str().unwrap(),
+                    "--extra-catalog",
+                    &obs_cat_s,
+                    "--cache-dir",
+                    dist_011_transitive.to_str().unwrap(),
+                    "--cache-dir",
+                    &obs_dist_s,
+                    "--format",
+                    "json",
+                ],
+            );
+            assert!(
+                !ok_bad,
+                "corrupted sibling distribution_tree_sha256 MUST fail coordinated upgrade:\n{out_bad}\n{err_bad}"
+            );
+            assert_eq!(snapshot_tree_digests(&repo), snap_bad);
+            write_file(&lock_path, &clean_lock);
+        }
+
+        // Now run the legitimate coordinated upgrade `0.1.0 -> 0.1.1` introducing:
+        // - NEW transitive dependency `rust-observability` (new `[owners.observability-infrastructure]`)
+        // - Expanded `wraps_external`: `["humantime"] -> ["humantime", "jiff"]`
+        // - Secondary root `runtime` is `reference`/`version`, so `runtime::rust-observability` MUST
+        //   receive a `version` pin while `sdk::rust-observability` defaults cleanly to `git-rev`!
+        let (ok_up, out_up, err_up) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "test-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "copy",
+                "--coordinate-upgrades",
+                "--approve",
+                "--extra-catalog",
+                cat_011_transitive.to_str().unwrap(),
+                "--extra-catalog",
+                &obs_cat_s,
+                "--cache-dir",
+                dist_011_transitive.to_str().unwrap(),
+                "--cache-dir",
+                &obs_dist_s,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_up,
+            "legitimate coordinated upgrade with new transitive dep & expanded wraps_external MUST succeed:\n{out_up}\n{err_up}"
+        );
+
+        let rt_cargo = fs::read_to_string(repo.join("runtime/Cargo.toml")).unwrap();
+        assert!(
+            rt_cargo.contains(
+                "hachi-observability = { version = \"=0.1.0\", default-features = false }"
+            ),
+            "secondary version-pinned root MUST give fresh transitive child a version pin:\n{rt_cargo}"
+        );
+        let sdk_cargo = fs::read_to_string(repo.join("sdk/Cargo.toml")).unwrap();
+        assert!(
+            sdk_cargo.contains("hachi-observability = { git = ")
+                && !sdk_cargo.contains("hachi-observability = { version = "),
+            "primary copy root MUST keep default git-rev for fresh transitive child:\n{sdk_cargo}"
+        );
+
+        let lock_after = fs::read_to_string(&lock_path).unwrap();
+        let lock_tbl: shared_serialization_infrastructure::toml::Table =
+            lock_after.parse().unwrap();
+        assert_eq!(
+            lock_tbl["blocks"]["rust-runtime::rust-observability"]["reference_source_kind"]
+                .as_str(),
+            Some("version"),
+            "{lock_after}"
+        );
+        assert_eq!(
+            lock_tbl["blocks"]["rust-sdk::rust-observability"]["reference_source_kind"].as_str(),
+            Some("git-rev"),
+            "{lock_after}"
+        );
+
+        // Verify both pre-existing owners AND new owner additions in `dependency-owners.toml`!
+        for ws in ["sdk", "runtime"] {
+            let owners =
+                fs::read_to_string(repo.join(format!("{ws}/dependency-owners.toml"))).unwrap();
+            assert!(owners.contains("legacy-slot = [\"serde\"]"), "{owners}");
+            assert!(owners.contains("[owners.custom-domain]"), "{owners}");
+            assert!(
+                owners.contains("[owners.observability-infrastructure]"),
+                "{owners}"
+            );
+            assert!(owners.contains("\"jiff\""), "{owners}");
+            assert!(owners.contains("\"humantime\""), "{owners}");
+        }
+
+        let (ok_v, out_v, err_v) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                cat_011_transitive.to_str().unwrap(),
+                "--extra-catalog",
+                &obs_cat_s,
+                "--cache-dir",
+                dist_011_transitive.to_str().unwrap(),
+                "--cache-dir",
+                &obs_dist_s,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_v,
+            "verify after coordinated upgrade MUST pass:\n{out_v}\n{err_v}"
+        );
+    }
+
+    // --- 5. Reverse secondary-root source propagation + direct upgrade with legitimate owner
+    //     additions: primary `sdk` is `reference`/`version` (passing `--reference-source version`),
+    //     secondary `runtime` is `reference`/`git-rev` -> `runtime`'s fresh transitive child MUST
+    //     keep `git-rev` (NOT forced to `version`)! ---
+    {
+        let repo = setup_repo("coord-reverse-secondary-gitrev");
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "reference",
+                    "--reference-source",
+                    "version",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_010.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_010.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-runtime",
+                    "--mode",
+                    "reference",
+                    "--reference-source",
+                    "git-rev",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_010.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_010.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+
+        let (ok_rev, out_rev, err_rev) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "test-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--reference-source",
+                "version",
+                "--coordinate-upgrades",
+                "--approve",
+                "--extra-catalog",
+                cat_011_transitive.to_str().unwrap(),
+                "--extra-catalog",
+                &obs_cat_s,
+                "--cache-dir",
+                dist_011_transitive.to_str().unwrap(),
+                "--cache-dir",
+                &obs_dist_s,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_rev,
+            "reverse coordinated upgrade MUST succeed:\n{out_rev}\n{err_rev}"
+        );
+
+        let lock_tbl: shared_serialization_infrastructure::toml::Table =
+            fs::read_to_string(repo.join(".hachi/blocks.lock.toml"))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            lock_tbl["blocks"]["rust-sdk::rust-observability"]["reference_source_kind"].as_str(),
+            Some("version"),
+            "primary version root child should use version"
+        );
+        assert_eq!(
+            lock_tbl["blocks"]["rust-runtime::rust-observability"]["reference_source_kind"]
+                .as_str(),
+            Some("git-rev"),
+            "secondary git-rev root child MUST follow runtime's git-rev style"
+        );
+        let rt_cargo = fs::read_to_string(repo.join("runtime/Cargo.toml")).unwrap();
+        assert!(
+            rt_cargo.contains("hachi-observability = { git = ")
+                && !rt_cargo.contains("hachi-observability = { version = "),
+            "{rt_cargo}"
+        );
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    cat_011_transitive.to_str().unwrap(),
+                    "--extra-catalog",
+                    &obs_cat_s,
+                    "--cache-dir",
+                    dist_011_transitive.to_str().unwrap(),
+                    "--cache-dir",
+                    &obs_dist_s,
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+    }
+
+    // --- 6. Direct single-root upgrade adding a new transitive dep AND expanding `wraps_external`! ---
+    {
+        let repo = setup_repo("direct-upgrade-owner-additions");
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "install",
+                    "test-clock",
+                    "--target",
+                    "rust-sdk",
+                    "--mode",
+                    "reference",
+                    "--reference-source",
+                    "version",
+                    "--approve",
+                    "--extra-catalog",
+                    cat_010.to_str().unwrap(),
+                    "--cache-dir",
+                    dist_010.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+        let (ok_dir, out_dir, err_dir) = run_hachi(
+            &repo,
+            &[
+                "blocks",
+                "install",
+                "test-clock",
+                "--target",
+                "rust-sdk",
+                "--mode",
+                "reference",
+                "--approve",
+                "--extra-catalog",
+                cat_011_transitive.to_str().unwrap(),
+                "--extra-catalog",
+                &obs_cat_s,
+                "--cache-dir",
+                dist_011_transitive.to_str().unwrap(),
+                "--cache-dir",
+                &obs_dist_s,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(
+            ok_dir,
+            "direct upgrade with new transitive dep & expanded wraps_external MUST pass:\n{out_dir}\n{err_dir}"
+        );
+        let sdk_owners = fs::read_to_string(repo.join("sdk/dependency-owners.toml")).unwrap();
+        assert!(sdk_owners.contains("\"jiff\""), "{sdk_owners}");
+        assert!(
+            sdk_owners.contains("[owners.observability-infrastructure]"),
+            "{sdk_owners}"
+        );
+        assert!(
+            run_hachi(
+                &repo,
+                &[
+                    "blocks",
+                    "verify",
+                    "--extra-catalog",
+                    cat_011_transitive.to_str().unwrap(),
+                    "--extra-catalog",
+                    &obs_cat_s,
+                    "--cache-dir",
+                    dist_011_transitive.to_str().unwrap(),
+                    "--cache-dir",
+                    &obs_dist_s,
+                    "--format",
+                    "json",
+                ],
+            )
+            .0
+        );
+    }
 }
