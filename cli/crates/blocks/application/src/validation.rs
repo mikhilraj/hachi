@@ -9,13 +9,14 @@ use crate::ports::{
     WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
-    InstallMode, LocalOwner, ReferenceSpec, join_workspace_rel_path,
-    managed_crate_paths_overlap_normalized, normalize_repo_rel_path,
+    BlockManifest, CopyMapping, InstallMode, LocalOwner, ReferenceSpec, join_workspace_rel_path,
+    managed_crate_paths_overlap_normalized, normalize_notice_path, normalize_repo_rel_path,
 };
 use blocks_domain::semver::msrv_compatible;
 use shared_kernel_domain::error::Result;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 
 /// Computes the canonical sorted dependency edges for a catalog-managed owning crate
 /// (`crates/shared/<slot>/<layer>/Cargo.toml`). Shared identically by `install.rs` and
@@ -148,6 +149,25 @@ pub(crate) fn validate_effective_workspace_msrv(
     required_msrv: &str,
     wiring: &WorkspaceWiringSnapshot,
 ) -> Vec<String> {
+    validate_effective_workspace_msrv_excluding(
+        ws_root,
+        block_id,
+        required_msrv,
+        wiring,
+        &BTreeSet::new(),
+    )
+}
+
+/// Like [`validate_effective_workspace_msrv`], optionally skipping `excluded_members` (used
+/// during pre-projection compatibility checks to ignore replaceable crates of the block being
+/// upgraded while still evaluating the final projected manifests on `proposed_wiring`).
+pub(crate) fn validate_effective_workspace_msrv_excluding(
+    ws_root: &str,
+    block_id: &str,
+    required_msrv: &str,
+    wiring: &WorkspaceWiringSnapshot,
+    excluded_members: &BTreeSet<String>,
+) -> Vec<String> {
     let mut issues = Vec::new();
     let ws_cargo = ws_cargo_manifest_path(ws_root);
     if let Some(ws_msrv) = wiring.workspace_package.rust_version.as_deref() {
@@ -163,6 +183,9 @@ pub(crate) fn validate_effective_workspace_msrv(
     }
 
     for (member, pkg) in &wiring.crate_packages {
+        if excluded_members.contains(member) {
+            continue;
+        }
         if pkg.rust_version_workspace {
             // Inherits `[workspace.package].rust-version`, already checked above.
             continue;
@@ -182,6 +205,136 @@ pub(crate) fn validate_effective_workspace_msrv(
         }
     }
     issues
+}
+
+/// Validates that EVERY generated Rust crate of `block` in `(mode, use_kernel_port)`:
+/// - includes a file mapping with normalized destination `"src/lib.rs"`, AND
+/// - does NOT map any file to a reserved generated destination (`"Cargo.toml"`, case-insensitively).
+///
+/// Shared identically by `install` preflight and `verify`.
+pub(crate) fn validate_generated_crate_file_mappings(
+    ws_root: &str,
+    block: &BlockManifest,
+    slot: &str,
+    mode: InstallMode,
+    use_kernel_port: bool,
+) -> Vec<(String, String, String)> {
+    let mut issues = Vec::new();
+    let check_crate = |crate_dir: &str,
+                       crate_role: &str,
+                       mappings: &[CopyMapping],
+                       out: &mut Vec<(String, String, String)>| {
+        let mut has_lib_rs = false;
+        let mut seen_dests: BTreeSet<String> = BTreeSet::new();
+        for mapping in mappings {
+            let norm_dest = normalize_repo_rel_path(&mapping.dest);
+            if norm_dest == "." || norm_dest.eq_ignore_ascii_case("Cargo.toml") {
+                out.push((
+                    format!("{crate_dir}/{norm_dest}"),
+                    "reserved_generated_dest".into(),
+                    format!(
+                        "block '{}' {crate_role} mapping '{}' targets reserved generated destination '{}'",
+                        block.id, mapping.source, mapping.dest
+                    ),
+                ));
+                continue;
+            }
+            if !seen_dests.insert(norm_dest.clone()) {
+                out.push((
+                    format!("{crate_dir}/{norm_dest}"),
+                    "duplicate_generated_dest".into(),
+                    format!(
+                        "block '{}' {crate_role} declares duplicate mapping destination '{norm_dest}'",
+                        block.id
+                    ),
+                ));
+            }
+            if norm_dest == "src/lib.rs" {
+                has_lib_rs = true;
+            }
+        }
+        if !has_lib_rs {
+            out.push((
+                format!("{crate_dir}/src/lib.rs"),
+                "missing_crate_entrypoint".into(),
+                format!(
+                    "block '{}' {crate_role} crate at '{crate_dir}' is missing required Rust library entry point 'src/lib.rs'",
+                    block.id
+                ),
+            ));
+        }
+    };
+
+    if !use_kernel_port && !block.port_copy_files.is_empty() {
+        let domain_dir = block.rust_crate_rel_dir(ws_root, slot, "domain");
+        check_crate(
+            &domain_dir,
+            "port_copy_files",
+            &block.port_copy_files,
+            &mut issues,
+        );
+    }
+
+    let infra_dir = block.rust_crate_rel_dir(ws_root, slot, &block.layer);
+    match mode {
+        InstallMode::Reference => {
+            if let Some(spec) = block.reference.as_ref() {
+                let (role, mappings) = if use_kernel_port && !spec.kernel_facade_files.is_empty() {
+                    (
+                        "reference.kernel_facade_files",
+                        spec.kernel_facade_files.as_slice(),
+                    )
+                } else {
+                    ("reference.facade_files", spec.facade_files.as_slice())
+                };
+                if !mappings.is_empty() {
+                    check_crate(&infra_dir, role, mappings, &mut issues);
+                }
+            }
+        }
+        InstallMode::Copy => {
+            let (role, mappings) = if use_kernel_port && !block.kernel_copy_files.is_empty() {
+                ("kernel_copy_files", block.kernel_copy_files.as_slice())
+            } else {
+                ("copy_files", block.copy_files.as_slice())
+            };
+            if !mappings.is_empty() {
+                check_crate(&infra_dir, role, mappings, &mut issues);
+            }
+        }
+        InstallMode::Create => {}
+    }
+
+    issues
+}
+
+/// Resolves the normalized NOTICE digest pinned in `manifest.distribution_files` for
+/// `manifest.provenance.notice_path`. Returns `Ok(None)` when `notice_path` is empty,
+/// `Ok(Some(sha256))` when pinned, or `Err` on malformed/unpinned `notice_path`.
+/// Shared identically by `install` and `verify`.
+pub(crate) fn resolve_expected_notice_sha256(
+    manifest: &BlockManifest,
+) -> std::result::Result<Option<String>, String> {
+    let norm = normalize_notice_path(&manifest.provenance.notice_path).map_err(|reason| {
+        format!(
+            "block '{}' has invalid provenance.notice_path '{}': {reason}",
+            manifest.id, manifest.provenance.notice_path
+        )
+    })?;
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    manifest
+        .distribution_files
+        .iter()
+        .find(|f| normalize_repo_rel_path(&f.path) == norm)
+        .map(|f| Some(f.sha256.clone()))
+        .ok_or_else(|| {
+            format!(
+                "block '{}' declares provenance.notice_path '{}' ('{norm}') which is not pinned in [[distribution_files]]",
+                manifest.id, manifest.provenance.notice_path
+            )
+        })
 }
 
 /// Validates a Cargo-compatible Git dependency URL without external crates:
@@ -305,12 +458,7 @@ pub(crate) fn validate_cargo_git_url(raw: &str) -> std::result::Result<(), Strin
         let Some((ipv6, after_close)) = after_open.split_once(']') else {
             return Err("git URL has unclosed IPv6 host bracket '['".into());
         };
-        if ipv6.is_empty()
-            || !ipv6
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-            || !ipv6.contains(':')
-        {
+        if ipv6.parse::<Ipv6Addr>().is_err() {
             return Err(format!("git URL contains invalid IPv6 host '[{ipv6}]'"));
         }
         if !after_close.is_empty() {
@@ -324,22 +472,122 @@ pub(crate) fn validate_cargo_git_url(raw: &str) -> std::result::Result<(), Strin
             Some((h, p)) => (h, Some(p)),
             None => (host_port, None),
         };
-        if host.is_empty()
-            || host.starts_with('.')
-            || host.starts_with('-')
-            || host.ends_with('-')
-            || host.contains("..")
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-        {
-            return Err(format!("git URL contains invalid host '{host}'"));
-        }
+        validate_whatwg_non_bracketed_host(host)?;
         if let Some(port_str) = port_opt {
             validate_url_port(port_str)?;
         }
     }
 
+    Ok(())
+}
+
+/// Validates a non-bracketed URL host using WHATWG URL host/IPv4 semantics (matching Cargo's
+/// `url` crate):
+/// - Strips at most one trailing `.` (FQDN root dot), rejecting empty labels (`..`, leading `.`).
+/// - If the final label is a number (all ASCII digits or `0x...` hex), the ENTIRE host MUST parse
+///   as a valid WHATWG IPv4 address (1–4 parts, decimal/octal/hex, each non-final part `<= 255`,
+///   final part `< 256^(5 - n)`), rejecting invalid IPv4 addresses (`192.0.2.999`, `08.0.0.1`)
+///   AND numeric-TLD domains (`git.123`, `git.0x1`, `git.08`).
+/// - Otherwise every dot-separated label must be a valid non-empty ASCII host label (no leading
+///   or trailing `-`, only ASCII alphanumeric / `-` / `_`).
+fn validate_whatwg_non_bracketed_host(host: &str) -> std::result::Result<(), String> {
+    if host.is_empty() {
+        return Err("git URL host must not be empty".into());
+    }
+    let mut parts: Vec<&str> = host.split('.').collect();
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("git URL contains invalid host '{host}'"));
+    }
+
+    let last = *parts.last().expect("non-empty parts");
+    if whatwg_label_is_number(last) {
+        validate_whatwg_ipv4(host, &parts)
+    } else {
+        for label in &parts {
+            if label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(format!("git URL contains invalid host '{host}'"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn whatwg_label_is_number(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn parse_whatwg_ipv4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Some(0);
+        }
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if part.len() >= 2 && part.starts_with('0') {
+        if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return None;
+        }
+        return u64::from_str_radix(part, 8).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn validate_whatwg_ipv4(host: &str, parts: &[&str]) -> std::result::Result<(), String> {
+    if parts.is_empty() || parts.len() > 4 {
+        return Err(format!("git URL contains invalid IPv4 host '{host}'"));
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some(n) = parse_whatwg_ipv4_number(part) else {
+            return Err(format!("git URL contains invalid IPv4 host '{host}'"));
+        };
+        nums.push(n);
+    }
+    let n = nums.len();
+    for &octet in &nums[..n - 1] {
+        if octet > 255 {
+            return Err(format!("git URL contains invalid IPv4 host '{host}'"));
+        }
+    }
+    let last_limit: u64 = match n {
+        1 => u32::MAX as u64,
+        2 => (1u64 << 24) - 1,
+        3 => (1u64 << 16) - 1,
+        4 => 255,
+        _ => unreachable!(),
+    };
+    if nums[n - 1] > last_limit {
+        return Err(format!("git URL contains invalid IPv4 host '{host}'"));
+    }
     Ok(())
 }
 
@@ -1076,6 +1324,97 @@ pub(crate) fn validate_managed_package_name_collisions(
     issues
 }
 
+/// Validates that NO two effective workspace members (existing, newly visible via un-exclusion,
+/// or planned) collide on package name — catching BOTH exact duplicates AND Cargo-normalized
+/// `name.replace('-', "_")` collisions across ALL members in `wiring.crate_packages`.
+/// Shared identically by `install` preview (on `proposed_wiring`) and `verify`.
+pub(crate) fn validate_all_workspace_package_collisions(
+    ws_root: &str,
+    wiring: &WorkspaceWiringSnapshot,
+) -> Vec<(String, String)> {
+    let mut by_norm: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
+    for (member, pkg) in &wiring.crate_packages {
+        let Some(name) = pkg.name.as_deref() else {
+            continue;
+        };
+        by_norm
+            .entry(name.replace('-', "_"))
+            .or_default()
+            .push((member.as_str(), name));
+    }
+
+    let mut issues = Vec::new();
+    for members in by_norm.values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let (first_member, first_name) = members[0];
+        let first_manifest = member_cargo_manifest_path(ws_root, first_member);
+        for &(other_member, other_name) in &members[1..] {
+            let other_manifest = member_cargo_manifest_path(ws_root, other_member);
+            issues.push((
+                other_manifest.clone(),
+                format!(
+                    "duplicate workspace package name '{other_name}' in '{other_manifest}' collides with '{first_name}' in '{first_manifest}'"
+                ),
+            ));
+        }
+    }
+    issues
+}
+
+/// Validates that EVERY effective workspace member declaring `[package].<field>.workspace = true`
+/// (across all 16 Cargo inheritable `[package]` fields) has `<field>` defined in
+/// `[workspace.package]`, EVERY member declaring `[lints] workspace = true` has `[workspace.lints]`
+/// defined, and NO member declares invalid `workspace = false` / non-boolean inheritance.
+/// Shared identically by `install` preview (on `proposed_wiring`) and `verify`.
+pub(crate) fn validate_all_workspace_inheritance(
+    ws_root: &str,
+    wiring: &WorkspaceWiringSnapshot,
+) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+    let ws_cargo = ws_cargo_manifest_path(ws_root);
+    for (member, pkg) in &wiring.crate_packages {
+        let member_manifest = member_cargo_manifest_path(ws_root, member);
+        for bad in &pkg.invalid_workspace_fields {
+            if bad == "lints" {
+                issues.push((
+                    member_manifest.clone(),
+                    format!(
+                        "{member_manifest} [lints].workspace must be `true` (Cargo rejects `workspace = false` or non-boolean)"
+                    ),
+                ));
+            } else {
+                issues.push((
+                    member_manifest.clone(),
+                    format!(
+                        "{member_manifest} [package].{bad}.workspace must be `true` (Cargo rejects `workspace = false`, non-boolean, or extra keys)"
+                    ),
+                ));
+            }
+        }
+        for field in pkg.all_inherited_package_fields() {
+            if !wiring.workspace_package.has_field(field) {
+                issues.push((
+                    member_manifest.clone(),
+                    format!(
+                        "{member_manifest} inherits [package].{field}.workspace = true, but {ws_cargo} [workspace.package] lacks '{field}'"
+                    ),
+                ));
+            }
+        }
+        if pkg.lints_workspace && !wiring.has_workspace_lints {
+            issues.push((
+                member_manifest.clone(),
+                format!(
+                    "{member_manifest} inherits [lints] workspace = true, but {ws_cargo} lacks [workspace.lints]"
+                ),
+            ));
+        }
+    }
+    issues
+}
+
 /// Validates that no planned directory (including every intermediate ancestor directory created
 /// under `ws_root`, e.g. `crates/shared`) will match a `[workspace].members` glob (honoring
 /// Cargo's exact literal-member-overrides-exclude precedence across existing AND planned literal
@@ -1286,14 +1625,22 @@ pub(crate) fn extract_planned_dirs_and_files(
     (planned_dirs, planned_files)
 }
 
+const MAX_DEFAULT_MEMBER_ISSUES: usize = 16;
+const MAX_DEFAULT_MEMBER_DIAG_BYTES: usize = 4 * 1024;
+const DEFAULT_MEMBER_NOTICE_RESERVE: usize = 112;
+const DEFAULT_MEMBER_BODY_BUDGET: usize =
+    MAX_DEFAULT_MEMBER_DIAG_BYTES - DEFAULT_MEMBER_NOTICE_RESERVE;
+const MAX_DEFAULT_MEMBER_TOKEN_BYTES: usize = 128;
+
 /// Validates `[workspace].default-members` (literals & globs) against BOTH existing and planned
-/// directories/members using Cargo-exact semantics:
-/// - Every literal `default-members` entry and every existing or planned directory matched by a
-///   `default-members` glob MUST be either `"."`, an effective workspace member (existing,
-///   implicit path-dep, or planned), OR excluded via `[workspace].exclude` while ALSO matched by
-///   at least one `[workspace].members` glob (exact Cargo `default-members` + `exclude` parity).
-/// - Any `default-members` glob matching zero existing AND zero planned filesystem paths fails
-///   closed (Cargo treats unmatched `default-members` globs as literal non-member paths).
+/// directories/members:
+/// - Every literal `default-members` entry (other than `"."` on a workspace root) and every
+///   existing or planned directory matched by a `default-members` glob MUST be an effective
+///   workspace member (existing, implicit path-dep, or planned — never an absent or excluded
+///   non-member).
+/// - Every `default-members` glob MUST match at least one existing or planned filesystem path.
+/// - Diagnostics are deduplicated per non-member path and strictly count- and byte-bounded
+///   (`<= 4 KiB` per workspace).
 pub(crate) fn validate_workspace_default_members(
     ws_root: &str,
     wiring: &WorkspaceWiringSnapshot,
@@ -1307,6 +1654,8 @@ pub(crate) fn validate_workspace_default_members(
     }
 
     let ws_cargo_path = ws_cargo_manifest_path(ws_root);
+    let ws_cargo_tok = truncate_overlap_token(&ws_cargo_path, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+    let ws_root_tok = truncate_overlap_token(ws_root, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
     let mut effective_members: BTreeSet<&str> = BTreeSet::new();
     effective_members.insert(".");
     for m in &wiring.workspace_members {
@@ -1316,108 +1665,118 @@ pub(crate) fn validate_workspace_default_members(
         effective_members.insert(m.as_str());
     }
 
-    let mut effective_literal_members = wiring.workspace_literal_members.clone();
-    for m in planned_new_members {
-        if !effective_literal_members.iter().any(|x| x == m) {
-            effective_literal_members.push(m.clone());
-        }
-    }
-
-    let member_globs: Vec<CargoGlob> = wiring
-        .workspace_member_globs
-        .iter()
-        .filter_map(|p| CargoGlob::parse(p).ok())
-        .collect();
-
-    let is_allowed_default_member_dir = |dir_rel: &str| -> bool {
-        if effective_members.contains(dir_rel) {
-            return true;
-        }
-        if is_excluded_path_with_literals(
-            dir_rel,
-            &wiring.workspace_excludes,
-            &effective_literal_members,
-        ) {
-            let segs: Vec<&str> = dir_rel.split('/').collect();
-            return member_globs.iter().any(|g| g.matches_entry(&segs, true));
-        }
-        false
-    };
-
     let (planned_dirs, planned_files) =
         extract_planned_dirs_and_files(ws_root, planned_repo_paths, planned_new_members);
 
-    let mut issues = Vec::new();
-    let mut reported: BTreeSet<String> = BTreeSet::new();
+    let mut issues: Vec<(String, String)> = Vec::new();
+    let mut reported_non_member_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut reported_unmatched_globs: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_bytes = 0usize;
+    let mut omitted = 0usize;
+
+    let mut push_bounded = |msg: String| {
+        if issues.len() >= MAX_DEFAULT_MEMBER_ISSUES
+            || emitted_bytes.saturating_add(msg.len()) > DEFAULT_MEMBER_BODY_BUDGET
+        {
+            omitted = omitted.saturating_add(1);
+            return;
+        }
+        emitted_bytes = emitted_bytes.saturating_add(msg.len());
+        issues.push((ws_cargo_path.clone(), msg));
+    };
 
     for lit in &wiring.workspace_default_member_literals {
-        if !is_allowed_default_member_dir(lit) && reported.insert(format!("lit:{lit}")) {
-            issues.push((
-                ws_cargo_path.clone(),
-                format!(
-                    "{ws_cargo_path} [workspace].default-members entry '{lit}' is not a workspace member (Cargo rejects non-member default-members)"
-                ),
+        if !effective_members.contains(lit.as_str()) && reported_non_member_dirs.insert(lit.clone())
+        {
+            let lit_tok = truncate_overlap_token(lit, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+            push_bounded(format!(
+                "{ws_cargo_tok} [workspace].default-members entry '{lit_tok}' is not a workspace member (Cargo rejects non-member default-members)"
             ));
         }
     }
 
-    for raw_glob in &wiring.workspace_default_member_globs {
-        let Ok(glob) = CargoGlob::parse(raw_glob) else {
-            continue;
-        };
+    for (dir_rel, first_glob) in &wiring.workspace_default_member_matched_dirs {
+        if !effective_members.contains(dir_rel.as_str())
+            && reported_non_member_dirs.insert(dir_rel.clone())
+        {
+            let glob_tok = truncate_overlap_token(first_glob, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+            let dir_tok = truncate_overlap_token(dir_rel, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+            push_bounded(format!(
+                "{ws_cargo_tok} [workspace].default-members glob '{glob_tok}' matched '{dir_tok}' which is not a workspace member (Cargo rejects non-member default-members)"
+            ));
+        }
+    }
+    if wiring.workspace_default_member_matched_dirs_overflow > 0 {
+        push_bounded(format!(
+            "{ws_cargo_tok} [workspace].default-members glob expansion exceeded directory recording limit ({} additional matched directories omitted)",
+            wiring.workspace_default_member_matched_dirs_overflow
+        ));
+    }
+
+    let parsed_globs: Vec<(&str, CargoGlob)> = wiring
+        .workspace_default_member_globs
+        .iter()
+        .filter_map(|raw| CargoGlob::parse(raw).ok().map(|g| (raw.as_str(), g)))
+        .collect();
+
+    let mut planned_hits_by_glob = vec![0usize; parsed_globs.len()];
+    for dir_rel in &planned_dirs {
+        let segs: Vec<&str> = dir_rel.split('/').collect();
+        let mut first_matching_glob: Option<&str> = None;
+        for (idx, (raw_glob, glob)) in parsed_globs.iter().enumerate() {
+            if glob.matches_entry(&segs, true) {
+                planned_hits_by_glob[idx] += 1;
+                if first_matching_glob.is_none() {
+                    first_matching_glob = Some(*raw_glob);
+                }
+            }
+        }
+        if let Some(raw_glob) = first_matching_glob
+            && !effective_members.contains(dir_rel.as_str())
+            && reported_non_member_dirs.insert(dir_rel.clone())
+        {
+            let glob_tok = truncate_overlap_token(raw_glob, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+            let dir_tok = truncate_overlap_token(dir_rel, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+            push_bounded(format!(
+                "planned directory '{dir_tok}' under '{ws_root_tok}' matches [workspace].default-members glob '{glob_tok}' but is not a workspace member (which breaks Cargo)"
+            ));
+        }
+    }
+    for file_rel in &planned_files {
+        let segs: Vec<&str> = file_rel.split('/').collect();
+        for (idx, (_, glob)) in parsed_globs.iter().enumerate() {
+            if glob.matches_entry(&segs, false) {
+                planned_hits_by_glob[idx] += 1;
+            }
+        }
+    }
+
+    for (idx, &(raw_glob, _)) in parsed_globs.iter().enumerate() {
         let existing_raw_hits = wiring
             .workspace_default_member_glob_raw_hits
             .get(raw_glob)
             .copied()
             .unwrap_or(0);
-        let mut planned_hits = 0usize;
-
-        if let Some(existing_dirs) = wiring.workspace_default_member_glob_dirs.get(raw_glob) {
-            for dir_rel in existing_dirs {
-                if !is_allowed_default_member_dir(dir_rel)
-                    && reported.insert(format!("glob:{raw_glob}:{dir_rel}"))
-                {
-                    issues.push((
-                        ws_cargo_path.clone(),
-                        format!(
-                            "{ws_cargo_path} [workspace].default-members glob '{raw_glob}' matched '{dir_rel}' which is not a workspace member (Cargo rejects non-member default-members)"
-                        ),
-                    ));
-                }
-            }
-        }
-
-        for dir_rel in &planned_dirs {
-            let segs: Vec<&str> = dir_rel.split('/').collect();
-            if glob.matches_entry(&segs, true) {
-                planned_hits += 1;
-                if !is_allowed_default_member_dir(dir_rel)
-                    && reported.insert(format!("glob:{raw_glob}:{dir_rel}"))
-                {
-                    issues.push((
-                        ws_cargo_path.clone(),
-                        format!(
-                            "planned directory '{dir_rel}' under '{ws_root}' matches [workspace].default-members glob '{raw_glob}' but is not a workspace member (which breaks Cargo)"
-                        ),
-                    ));
-                }
-            }
-        }
-        for file_rel in &planned_files {
-            let segs: Vec<&str> = file_rel.split('/').collect();
-            if glob.matches_entry(&segs, false) {
-                planned_hits += 1;
-            }
-        }
-
-        if existing_raw_hits == 0 && planned_hits == 0 {
-            issues.push((
-                ws_cargo_path.clone(),
-                format!(
-                    "{ws_cargo_path} [workspace].default-members glob '{raw_glob}' matched zero paths (Cargo rejects unmatched default-members globs)"
-                ),
+        if existing_raw_hits == 0
+            && planned_hits_by_glob[idx] == 0
+            && reported_unmatched_globs.insert(raw_glob.to_string())
+        {
+            let glob_tok = truncate_overlap_token(raw_glob, MAX_DEFAULT_MEMBER_TOKEN_BYTES);
+            push_bounded(format!(
+                "{ws_cargo_tok} [workspace].default-members glob '{glob_tok}' matched zero paths (Cargo rejects unmatched default-members globs)"
             ));
         }
+    }
+
+    if omitted > 0 {
+        let notice = format!(
+            "{ws_cargo_tok}: additional [workspace].default-members diagnostics omitted: {omitted}"
+        );
+        let remaining = MAX_DEFAULT_MEMBER_DIAG_BYTES.saturating_sub(emitted_bytes);
+        issues.push((
+            ws_cargo_path,
+            truncate_overlap_token(&notice, remaining).into_owned(),
+        ));
     }
 
     issues
@@ -1426,14 +1785,16 @@ pub(crate) fn validate_workspace_default_members(
 /// Validates that NO planned or managed directory/crate under independent child `ws_root` would
 /// be matched/captured by any enclosing ancestor `[workspace]`'s `[workspace].members` or
 /// `[workspace].default-members` globs or literals (honoring ancestor `[workspace].exclude` and
-/// literal-member-overrides-exclude precedence).
+/// literal-member-overrides-exclude precedence), AND fails closed when an unexcluded enclosing
+/// ancestor workspace contains unsupported/unparsed patterns (e.g. `..`) or symlink aliases into
+/// `ws_root`.
 pub(crate) fn validate_enclosing_ancestor_workspace_captures(
     ws_root: &str,
     wiring: &WorkspaceWiringSnapshot,
     candidate_dirs_in_ws: &BTreeSet<String>,
     block_id: &str,
 ) -> Vec<(String, String)> {
-    if wiring.ancestor_workspaces.is_empty() || candidate_dirs_in_ws.is_empty() {
+    if wiring.ancestor_workspaces.is_empty() {
         return Vec::new();
     }
 
@@ -1442,6 +1803,61 @@ pub(crate) fn validate_enclosing_ancestor_workspace_captures(
 
     for anc in &wiring.ancestor_workspaces {
         let anc_cargo = ws_cargo_manifest_path(&anc.ancestor_root);
+        let child_excluded_in_anc = is_excluded_path_with_literals(
+            &anc.child_rel_in_ancestor,
+            &anc.excludes,
+            &anc.literal_members,
+        );
+
+        if !child_excluded_in_anc {
+            for pat in &anc.unparsed_member_patterns {
+                if reported.insert((anc.ancestor_root.clone(), pat.clone(), "unparsed-members")) {
+                    issues.push((
+                        anc_cargo.clone(),
+                        format!(
+                            "{anc_cargo}: unexcluded enclosing ancestor workspace '{}' contains unsupported [workspace].members pattern '{pat}' (exclude '{}' in '{anc_cargo}' before installing '{block_id}')",
+                            anc.ancestor_root, anc.child_rel_in_ancestor
+                        ),
+                    ));
+                }
+            }
+            for pat in &anc.unparsed_default_member_patterns {
+                if reported.insert((
+                    anc.ancestor_root.clone(),
+                    pat.clone(),
+                    "unparsed-default-members",
+                )) {
+                    issues.push((
+                        anc_cargo.clone(),
+                        format!(
+                            "{anc_cargo}: unexcluded enclosing ancestor workspace '{}' contains unsupported [workspace].default-members pattern '{pat}' (exclude '{}' in '{anc_cargo}' before installing '{block_id}')",
+                            anc.ancestor_root, anc.child_rel_in_ancestor
+                        ),
+                    ));
+                }
+            }
+        }
+
+        for sym_conflict in &anc.symlink_alias_conflicts {
+            if reported.insert((
+                anc.ancestor_root.clone(),
+                sym_conflict.clone(),
+                "symlink-alias",
+            )) {
+                issues.push((
+                    anc_cargo.clone(),
+                    format!(
+                        "{anc_cargo}: enclosing ancestor workspace '{}' {sym_conflict} (exclude the symlink path in '{anc_cargo}' before installing '{block_id}')",
+                        anc.ancestor_root
+                    ),
+                ));
+            }
+        }
+
+        if candidate_dirs_in_ws.is_empty() {
+            continue;
+        }
+
         let anc_member_globs: Vec<CargoGlob> = anc
             .member_globs
             .iter()
@@ -1771,8 +2187,27 @@ const MAX_OVERLAP_DETAILED_PER_KEY: usize = 4;
 const MAX_OVERLAP_TOTAL_BYTES: usize = 24 * 1024;
 const MAX_OVERLAP_DETAILED_BYTES: usize = 16 * 1024;
 const MAX_OVERLAP_TOKEN_BYTES: usize = 64;
-const OVERLAP_SUMMARY_RESERVE_PER_KEY: usize = 160;
+const OVERLAP_GLOBAL_NOTICE_RESERVE: usize = 128;
 const SHORT_OVERLAP_SUMMARY: &str = "managed path overlap (omitted)";
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SharedFileIdentity<'a> {
+    Inode((u64, u64)),
+    CanonicalPath(&'a str),
+    NormalizedPath(&'a str),
+}
+
+/// Result of cross-lock managed-path overlap validation during `verify`.
+///
+/// `failed_keys` tracks EVERY colliding lock entry independently of rendered diagnostic text
+/// so `issues_by_key` stays strictly within the hard `24 KiB` aggregate byte cap even when
+/// hundreds or thousands of lock keys collide.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LockOverlapResult {
+    pub failed_keys: BTreeSet<String>,
+    pub issues_by_key: BTreeMap<String, Vec<String>>,
+    pub omitted_failed_keys: usize,
+}
 
 fn truncate_overlap_token(token: &str, max_bytes: usize) -> Cow<'_, str> {
     if token.len() <= max_bytes {
@@ -1794,28 +2229,26 @@ fn truncate_overlap_token(token: &str, max_bytes: usize) -> Cow<'_, str> {
 
 /// Detects ANY logical OR physical filesystem intersection of managed crate directories or
 /// managed file paths across DIFFERENT lock keys during `verify`, streaming directly over
-/// borrowed pre-normalized slices (never staging O(M*N) pair `Vec`/`BTreeSet` buffers),
-/// truncating oversize key/path tokens, and enforcing a strict hard aggregate byte cap
-/// (`<= MAX_OVERLAP_TOTAL_BYTES`) while STILL marking EVERY colliding lock entry failed.
+/// borrowed pre-normalized slices (never staging O(M*N) pair `Vec`/`BTreeSet` buffers or
+/// per-omission key `String` clones), truncating oversize key/path tokens, and enforcing a
+/// strict hard aggregate byte cap (`<= MAX_OVERLAP_TOTAL_BYTES`) completely independent of
+/// `failed_keys` so EVERY colliding lock entry is still marked failed.
 pub(crate) fn validate_lock_managed_path_overlaps(
     entries: &BTreeMap<String, LockOwnership>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut issues_by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut omitted_by_key: BTreeMap<String, usize> = BTreeMap::new();
+) -> LockOverlapResult {
+    let mut failed_keys_ref: BTreeSet<&str> = BTreeSet::new();
+    let mut issues_by_key_ref: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut omitted_by_key: BTreeMap<&str, usize> = BTreeMap::new();
     let mut total_emitted_bytes = 0usize;
-    let keys: Vec<&String> = entries.keys().collect();
+    let keys: Vec<&str> = entries.keys().map(String::as_str).collect();
 
-    // Reserve budget for one bounded summary per potentially colliding key so detailed
-    // diagnostics + summaries stay strictly under `MAX_OVERLAP_TOTAL_BYTES` even with dozens
-    // of colliding keys carrying 200+ byte names.
-    let summary_reserve = keys
-        .len()
-        .saturating_mul(OVERLAP_SUMMARY_RESERVE_PER_KEY)
-        .min(MAX_OVERLAP_TOTAL_BYTES);
-    let detailed_budget =
-        MAX_OVERLAP_DETAILED_BYTES.min(MAX_OVERLAP_TOTAL_BYTES.saturating_sub(summary_reserve));
+    let summary_budget = MAX_OVERLAP_TOTAL_BYTES.saturating_sub(OVERLAP_GLOBAL_NOTICE_RESERVE);
+    // Reserve detailed budget up to `MAX_OVERLAP_DETAILED_BYTES` (16 KiB) without penalizing
+    // non-colliding lock rows; the remaining 8 KiB accommodates per-key summaries and a global
+    // truncation notice while keeping total bytes strictly `<= MAX_OVERLAP_TOTAL_BYTES`.
+    let detailed_budget = MAX_OVERLAP_DETAILED_BYTES.min(summary_budget);
 
-    let can_emit = |key: &String, map: &BTreeMap<String, Vec<String>>, used_bytes: usize| -> bool {
+    let can_emit = |key: &str, map: &BTreeMap<&str, Vec<String>>, used_bytes: usize| -> bool {
         used_bytes < detailed_budget
             && map.get(key).map_or(0, Vec::len) < MAX_OVERLAP_DETAILED_PER_KEY
     };
@@ -1824,21 +2257,24 @@ pub(crate) fn validate_lock_managed_path_overlaps(
         let key_a = keys[i];
         let own_a = &entries[key_a];
         let tok_a = truncate_overlap_token(key_a, MAX_OVERLAP_TOKEN_BYTES);
-        for key_b in keys.iter().skip(i + 1) {
-            let own_b = &entries[*key_b];
+        for &key_b in keys.iter().skip(i + 1) {
+            let own_b = &entries[key_b];
             let mut tok_b: Option<Cow<'_, str>> = None;
 
-            // Stream crate directory overlaps directly over borrowed slices (zero pair Vec/Set).
+            // Stream crate directory overlaps directly over borrowed slices (zero pair Vec/Set,
+            // zero per-omission key String clones).
             for ca in &own_a.crates {
                 for cb in &own_b.crates {
                     if !crate_entries_overlap(ca, cb) {
                         continue;
                     }
-                    let emit_a = can_emit(key_a, &issues_by_key, total_emitted_bytes);
-                    let emit_b = can_emit(key_b, &issues_by_key, total_emitted_bytes);
+                    failed_keys_ref.insert(key_a);
+                    failed_keys_ref.insert(key_b);
+                    let emit_a = can_emit(key_a, &issues_by_key_ref, total_emitted_bytes);
+                    let emit_b = can_emit(key_b, &issues_by_key_ref, total_emitted_bytes);
                     if !emit_a && !emit_b {
-                        *omitted_by_key.entry(key_a.clone()).or_default() += 1;
-                        *omitted_by_key.entry((*key_b).clone()).or_default() += 1;
+                        *omitted_by_key.entry(key_a).or_default() += 1;
+                        *omitted_by_key.entry(key_b).or_default() += 1;
                         continue;
                     }
                     let tb: &str = tok_b.get_or_insert_with(|| {
@@ -1852,8 +2288,8 @@ pub(crate) fn validate_lock_managed_path_overlaps(
                         92 + tok_a.len() + tb.len() + ca_tok.len() + cb_tok.len()
                     };
                     if total_emitted_bytes.saturating_add(est_len) > detailed_budget {
-                        *omitted_by_key.entry(key_a.clone()).or_default() += 1;
-                        *omitted_by_key.entry((*key_b).clone()).or_default() += 1;
+                        *omitted_by_key.entry(key_a).or_default() += 1;
+                        *omitted_by_key.entry(key_b).or_default() += 1;
                         continue;
                     }
                     let msg = if ca.normalized == cb.normalized {
@@ -1875,43 +2311,66 @@ pub(crate) fn validate_lock_managed_path_overlaps(
                         }) <= detailed_budget;
                     if can_fit_a && can_fit_b {
                         total_emitted_bytes = total_emitted_bytes.saturating_add(msg.len() * 2);
-                        issues_by_key
-                            .entry(key_a.clone())
+                        issues_by_key_ref
+                            .entry(key_a)
                             .or_default()
                             .push(msg.clone());
-                        issues_by_key.entry((*key_b).clone()).or_default().push(msg);
+                        issues_by_key_ref.entry(key_b).or_default().push(msg);
                     } else if can_fit_a {
                         total_emitted_bytes = total_emitted_bytes.saturating_add(msg.len());
-                        issues_by_key.entry(key_a.clone()).or_default().push(msg);
-                        *omitted_by_key.entry((*key_b).clone()).or_default() += 1;
+                        issues_by_key_ref.entry(key_a).or_default().push(msg);
+                        *omitted_by_key.entry(key_b).or_default() += 1;
                     } else if can_fit_b {
                         total_emitted_bytes = total_emitted_bytes.saturating_add(msg.len());
-                        issues_by_key.entry((*key_b).clone()).or_default().push(msg);
-                        *omitted_by_key.entry(key_a.clone()).or_default() += 1;
+                        issues_by_key_ref.entry(key_b).or_default().push(msg);
+                        *omitted_by_key.entry(key_a).or_default() += 1;
                     } else {
-                        *omitted_by_key.entry(key_a.clone()).or_default() += 1;
-                        *omitted_by_key.entry((*key_b).clone()).or_default() += 1;
+                        *omitted_by_key.entry(key_a).or_default() += 1;
+                        *omitted_by_key.entry(key_b).or_default() += 1;
                     }
                 }
             }
 
-            // Stream managed file overlaps without allocating a staging Vec.
-            let mut file_overlap_count = 0usize;
+            // Stream managed file overlaps using symmetric distinct shared-file identities
+            // (so hardlinks `a, b -> inode X` vs `c -> inode X` yield identical shared counts
+            // regardless of lock ordering, with zero String allocations).
+            let mut shared_file_ids: BTreeSet<SharedFileIdentity<'_>> = BTreeSet::new();
             let mut file_preview: [&str; 3] = [""; 3];
+            let mut preview_len = 0usize;
             for fa in &own_a.files {
-                if own_b.contains_overlapping_file(fa) {
-                    if file_overlap_count < file_preview.len() {
-                        file_preview[file_overlap_count] = fa.normalized.as_str();
-                    }
-                    file_overlap_count += 1;
+                let shared_id = if let Some(phys) = &fa.physical
+                    && let Some(id) = phys.file_id
+                    && own_b.file_id_set.contains(&id)
+                {
+                    Some(SharedFileIdentity::Inode(id))
+                } else if let Some(phys) = &fa.physical
+                    && own_b.file_phys_path_set.contains(&phys.canonical_path)
+                {
+                    Some(SharedFileIdentity::CanonicalPath(
+                        phys.canonical_path.as_str(),
+                    ))
+                } else if own_b.file_norm_set.contains(&fa.normalized) {
+                    Some(SharedFileIdentity::NormalizedPath(fa.normalized.as_str()))
+                } else {
+                    None
+                };
+                if let Some(id) = shared_id
+                    && shared_file_ids.insert(id)
+                    && preview_len < file_preview.len()
+                {
+                    file_preview[preview_len] = fa.normalized.as_str();
+                    preview_len += 1;
                 }
             }
+            let file_overlap_count = shared_file_ids.len();
             if file_overlap_count > 0 {
-                let emit_a = can_emit(key_a, &issues_by_key, total_emitted_bytes);
-                let emit_b = can_emit(key_b, &issues_by_key, total_emitted_bytes);
+                failed_keys_ref.insert(key_a);
+                failed_keys_ref.insert(key_b);
+                let emit_a = can_emit(key_a, &issues_by_key_ref, total_emitted_bytes);
+                let emit_b = can_emit(key_b, &issues_by_key_ref, total_emitted_bytes);
                 if !emit_a && !emit_b {
-                    *omitted_by_key.entry(key_a.clone()).or_default() += 1;
-                    *omitted_by_key.entry((*key_b).clone()).or_default() += 1;
+                    *omitted_by_key.entry(key_a).or_default() += 1;
+                    *omitted_by_key.entry(key_b).or_default() += 1;
                     continue;
                 }
                 let tb: &str = tok_b
@@ -1924,8 +2383,8 @@ pub(crate) fn validate_lock_managed_path_overlaps(
                 let preview_bytes: usize = preview_toks.iter().map(|t| t.len() + 2).sum();
                 let est_len = 88 + tok_a.len() + tb.len() + preview_bytes;
                 if total_emitted_bytes.saturating_add(est_len) > detailed_budget {
-                    *omitted_by_key.entry(key_a.clone()).or_default() += 1;
-                    *omitted_by_key.entry((*key_b).clone()).or_default() += 1;
+                    *omitted_by_key.entry(key_a).or_default() += 1;
+                    *omitted_by_key.entry(key_b).or_default() += 1;
                     continue;
                 }
                 let extra = file_overlap_count.saturating_sub(shown);
@@ -1944,35 +2403,37 @@ pub(crate) fn validate_lock_managed_path_overlaps(
                 );
                 if emit_a && total_emitted_bytes.saturating_add(msg.len()) <= detailed_budget {
                     total_emitted_bytes = total_emitted_bytes.saturating_add(msg.len());
-                    issues_by_key
-                        .entry(key_a.clone())
+                    issues_by_key_ref
+                        .entry(key_a)
                         .or_default()
                         .push(msg.clone());
                 } else {
-                    *omitted_by_key.entry(key_a.clone()).or_default() += 1;
+                    *omitted_by_key.entry(key_a).or_default() += 1;
                 }
                 if emit_b && total_emitted_bytes.saturating_add(msg.len()) <= detailed_budget {
                     total_emitted_bytes = total_emitted_bytes.saturating_add(msg.len());
-                    issues_by_key.entry((*key_b).clone()).or_default().push(msg);
+                    issues_by_key_ref.entry(key_b).or_default().push(msg);
                 } else {
-                    *omitted_by_key.entry((*key_b).clone()).or_default() += 1;
+                    *omitted_by_key.entry(key_b).or_default() += 1;
                 }
             }
         }
     }
 
-    // Guarantee EVERY colliding key receives a bounded summary diagnostic so every bad row
-    // is still marked failed (`wiring_ok = false`, `ok = false`) while keeping aggregate bytes
-    // strictly within `MAX_OVERLAP_TOTAL_BYTES` (even with oversize key names).
+    // Emit bounded summaries strictly within `summary_budget`, never exceeding
+    // `MAX_OVERLAP_TOTAL_BYTES` even with 820+ colliding lock keys (while `failed_keys`
+    // independently marks EVERY colliding lock row failed).
     let mut remaining_keys = omitted_by_key.values().filter(|&&c| c > 0).count();
+    let mut omitted_failed_keys = 0usize;
+    let mut last_rendered_key: Option<&str> = issues_by_key_ref.keys().next_back().copied();
     for (key, omitted) in omitted_by_key {
         if omitted == 0 {
             continue;
         }
         remaining_keys = remaining_keys.saturating_sub(1);
-        let slot = issues_by_key.entry(key.clone()).or_default();
-        let key_tok = truncate_overlap_token(&key, MAX_OVERLAP_TOKEN_BYTES);
-        let full_summary = if slot.is_empty() {
+        let slot_empty = issues_by_key_ref.get(key).is_none_or(Vec::is_empty);
+        let key_tok = truncate_overlap_token(key, MAX_OVERLAP_TOKEN_BYTES);
+        let full_summary = if slot_empty {
             format!(
                 "managed path overlap: '{key_tok}' collides with {omitted} overlap(s) (details omitted)"
             )
@@ -1983,20 +2444,48 @@ pub(crate) fn validate_lock_managed_path_overlaps(
         let summary = if total_emitted_bytes
             .saturating_add(full_summary.len())
             .saturating_add(min_future_reserve)
-            <= MAX_OVERLAP_TOTAL_BYTES
+            <= summary_budget
         {
             full_summary
-        } else if slot.is_empty() {
+        } else if slot_empty
+            && total_emitted_bytes.saturating_add(SHORT_OVERLAP_SUMMARY.len()) <= summary_budget
+        {
             SHORT_OVERLAP_SUMMARY.to_string()
         } else {
-            // Key already has at least one detailed failure diagnostic and budget is full.
+            if slot_empty {
+                omitted_failed_keys = omitted_failed_keys.saturating_add(1);
+            }
             continue;
         };
         total_emitted_bytes = total_emitted_bytes.saturating_add(summary.len());
-        slot.push(summary);
+        issues_by_key_ref.entry(key).or_default().push(summary);
+        last_rendered_key = Some(key);
     }
 
-    issues_by_key
+    if omitted_failed_keys > 0 {
+        let notice = format!(
+            "managed path overlap: diagnostics capped at {MAX_OVERLAP_TOTAL_BYTES} bytes ({omitted_failed_keys} additional colliding lock key(s) omitted)"
+        );
+        let remaining = MAX_OVERLAP_TOTAL_BYTES.saturating_sub(total_emitted_bytes);
+        if remaining > 0
+            && let Some(target_key) = last_rendered_key.or_else(|| failed_keys_ref.first().copied())
+        {
+            let bounded = truncate_overlap_token(&notice, remaining).into_owned();
+            issues_by_key_ref
+                .entry(target_key)
+                .or_default()
+                .push(bounded);
+        }
+    }
+
+    LockOverlapResult {
+        failed_keys: failed_keys_ref.into_iter().map(str::to_string).collect(),
+        issues_by_key: issues_by_key_ref
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        omitted_failed_keys,
+    }
 }
 
 #[cfg(test)]
@@ -2065,23 +2554,25 @@ mod tests {
             );
         }
 
-        let overlaps = validate_lock_managed_path_overlaps(&entries);
+        let res = validate_lock_managed_path_overlaps(&entries);
         assert_eq!(
-            overlaps.len(),
+            res.failed_keys.len(),
             total_keys,
             "every single colliding lock key must be marked failed"
         );
-        let total_bytes: usize = overlaps
+        assert_eq!(res.issues_by_key.len(), total_keys);
+        let total_bytes: usize = res
+            .issues_by_key
             .values()
             .flat_map(|msgs| msgs.iter())
             .map(String::len)
             .sum();
         assert!(
-            overlaps.values().all(|msgs| !msgs.is_empty()),
+            res.issues_by_key.values().all(|msgs| !msgs.is_empty()),
             "every colliding lock row must have at least one diagnostic"
         );
         assert!(
-            overlaps
+            res.issues_by_key
                 .values()
                 .all(|msgs| msgs.len() <= MAX_OVERLAP_DETAILED_PER_KEY + 1),
             "per-key diagnostic count must stay bounded"
@@ -2089,6 +2580,52 @@ mod tests {
         assert!(
             total_bytes <= MAX_OVERLAP_TOTAL_BYTES,
             "aggregate overlap diagnostic bytes must stay strictly <= {MAX_OVERLAP_TOTAL_BYTES} (got {total_bytes})"
+        );
+    }
+
+    #[test]
+    fn overlap_validator_enforces_hard_24kib_cap_across_820_isolated_colliding_keys() {
+        let mut entries = BTreeMap::new();
+        let pair_count = 410usize;
+        let total_keys = pair_count * 2;
+        for pair in 0..pair_count {
+            let crate_path = format!("ws-{pair:03}/crates/shared/observability/domain");
+            let file_path = format!("{crate_path}/src/lib.rs");
+            entries.insert(
+                format!("target-a-{pair:03}::rust-observability"),
+                ownership_from_normalized(
+                    &[(crate_path.as_str(), None)],
+                    &[(file_path.as_str(), None)],
+                ),
+            );
+            entries.insert(
+                format!("target-b-{pair:03}::rust-observability"),
+                ownership_from_normalized(
+                    &[(crate_path.as_str(), None)],
+                    &[(file_path.as_str(), None)],
+                ),
+            );
+        }
+
+        let res = validate_lock_managed_path_overlaps(&entries);
+        assert_eq!(
+            res.failed_keys.len(),
+            total_keys,
+            "ALL 820 colliding lock keys must be marked failed"
+        );
+        let total_bytes: usize = res
+            .issues_by_key
+            .values()
+            .flat_map(|msgs| msgs.iter())
+            .map(String::len)
+            .sum();
+        assert!(
+            total_bytes <= MAX_OVERLAP_TOTAL_BYTES,
+            "820 colliding keys must stay strictly <= {MAX_OVERLAP_TOTAL_BYTES} bytes (got {total_bytes})"
+        );
+        assert!(
+            res.omitted_failed_keys > 0,
+            "820 colliding keys must omit excess per-key strings to honor hard byte cap"
         );
     }
 
@@ -2112,9 +2649,10 @@ mod tests {
             ownership_from_normalized(&crate_refs, &[]),
         );
 
-        let overlaps = validate_lock_managed_path_overlaps(&entries);
-        assert_eq!(overlaps.len(), 2);
-        for (key, msgs) in &overlaps {
+        let res = validate_lock_managed_path_overlaps(&entries);
+        assert_eq!(res.failed_keys.len(), 2);
+        assert_eq!(res.issues_by_key.len(), 2);
+        for (key, msgs) in &res.issues_by_key {
             assert_eq!(
                 msgs.len(),
                 MAX_OVERLAP_DETAILED_PER_KEY + 1,
@@ -2129,7 +2667,8 @@ mod tests {
                 msgs.last()
             );
         }
-        let total_bytes: usize = overlaps
+        let total_bytes: usize = res
+            .issues_by_key
             .values()
             .flat_map(|msgs| msgs.iter())
             .map(String::len)
@@ -2158,14 +2697,15 @@ mod tests {
             );
         }
 
-        let overlaps = validate_lock_managed_path_overlaps(&entries);
+        let res = validate_lock_managed_path_overlaps(&entries);
         assert_eq!(
-            overlaps.len(),
+            res.failed_keys.len(),
             total_keys,
             "all 32 colliding oversize keys must be marked failed"
         );
-        assert!(overlaps.values().all(|msgs| !msgs.is_empty()));
-        let total_bytes: usize = overlaps
+        assert!(res.issues_by_key.values().all(|msgs| !msgs.is_empty()));
+        let total_bytes: usize = res
+            .issues_by_key
             .values()
             .flat_map(|msgs| msgs.iter())
             .map(String::len)
@@ -2204,7 +2744,11 @@ mod tests {
                 &[],
             ),
         );
-        assert!(validate_lock_managed_path_overlaps(&distinct).is_empty());
+        assert!(
+            validate_lock_managed_path_overlaps(&distinct)
+                .failed_keys
+                .is_empty()
+        );
 
         // Distinct logical casing (`sdk` vs `SDK`) sharing the same physical path key MUST overlap!
         let mut alias_entries = BTreeMap::new();
@@ -2241,7 +2785,7 @@ mod tests {
             ),
         );
         let alias_overlaps = validate_lock_managed_path_overlaps(&alias_entries);
-        assert_eq!(alias_overlaps.len(), 2);
+        assert_eq!(alias_overlaps.failed_keys.len(), 2);
     }
 
     #[test]
@@ -2256,7 +2800,18 @@ mod tests {
             "file:///C:/repo",
             "file://localhost/abs/path",
             "file:///abs/path%20with%20space",
+            "https://192.0.2.1/org/repo.git",
+            "https://192.0.2.1./org/repo.git",
+            "https://127.1/org/repo.git",
+            "https://0x7f.0.0.1/org/repo.git",
+            "https://0177.0.0.1/org/repo.git",
+            "https://[2001:db8::1]/org/repo.git",
+            "https://[2001:db8::1]:8443/org/repo.git",
+            "https://[::ffff:192.0.2.1]/org/repo.git",
             "https://[::1]:8080/repo.git",
+            "https://git.example/org/repo.git",
+            "https://git.example./org/repo.git",
+            "https://git.0xzz/org/repo.git",
             "https://user:pass@example.com:443/repo.git?ref=main#frag",
         ] {
             assert!(
@@ -2286,10 +2841,144 @@ mod tests {
             "file:///",
             "file://relative/path",
             "https://[::1/repo.git",
+            "https://192.0.2.999/org/repo.git",
+            "https://192.0.2.999./org/repo.git",
+            "https://[2001:db8]/org/repo.git",
+            "https://[2001:db8::1%25eth0]/org/repo.git",
+            "https://git.123/org/repo.git",
+            "https://git.123./org/repo.git",
+            "https://git.0x1/org/repo.git",
+            "https://git.08/org/repo.git",
+            "https://08.0.0.1/org/repo.git",
+            "https://0x100.0.0.1/org/repo.git",
+            "https://1.2.3.4.5/org/repo.git",
+            "https://99999999999999/org/repo.git",
+            "https://example..com/org/repo.git",
+            "https://.example.com/org/repo.git",
+            "https://-bad.example/org/repo.git",
+            "https://bad-.example/org/repo.git",
         ] {
             assert!(
                 validate_cargo_git_url(invalid).is_err(),
                 "expected invalid git URL {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn default_members_diagnostics_stay_strictly_bounded_for_32_dirs_and_32_globs() {
+        let mut wiring = WorkspaceWiringSnapshot::default();
+        wiring.workspace_members.push("app".into());
+        for g in 0..32 {
+            let pat = format!("dirs/d*{g:02}*");
+            wiring.workspace_default_member_globs.push(pat.clone());
+            wiring
+                .workspace_default_member_glob_raw_hits
+                .insert(pat, 32);
+        }
+        for d in 0..32 {
+            wiring.workspace_default_member_matched_dirs.insert(
+                format!("dirs/dir_{d:02}"),
+                wiring.workspace_default_member_globs[0].clone(),
+            );
+        }
+
+        let issues = validate_workspace_default_members("sdk", &wiring, &[], &[]);
+        assert!(
+            issues.len() <= MAX_DEFAULT_MEMBER_ISSUES + 1,
+            "too many default-members diagnostics: {}",
+            issues.len()
+        );
+        let total_bytes: usize = issues.iter().map(|(_, m)| m.len()).sum();
+        assert!(
+            total_bytes <= MAX_DEFAULT_MEMBER_DIAG_BYTES,
+            "default-members diagnostics exceeded {MAX_DEFAULT_MEMBER_DIAG_BYTES} bytes: {total_bytes}"
+        );
+        assert!(
+            issues
+                .last()
+                .unwrap()
+                .1
+                .contains("additional [workspace].default-members diagnostics omitted"),
+            "expected omitted count summary: {:?}",
+            issues.last()
+        );
+    }
+
+    #[test]
+    fn overlap_hardlink_count_is_symmetric_and_non_colliding_rows_do_not_starve_detailed_messages()
+    {
+        // 1. Hardlink symmetry: key A owns two hardlinks `x/a`, `x/b` to inode (7, 99) and key B
+        //    owns one hardlink `y/c` to inode (7, 99). Both key orderings MUST report the exact
+        //    same shared file count (1 distinct shared physical file).
+        let own_two = ownership_from_normalized(
+            &[],
+            &[
+                ("x/a.rs", Some(("/repo/x/a.rs", Some((7, 99))))),
+                ("x/b.rs", Some(("/repo/x/b.rs", Some((7, 99))))),
+            ],
+        );
+        let own_one =
+            ownership_from_normalized(&[], &[("y/c.rs", Some(("/repo/y/c.rs", Some((7, 99)))))]);
+
+        let mut forward = BTreeMap::new();
+        forward.insert("a-key::block".into(), own_two.clone());
+        forward.insert("b-key::block".into(), own_one.clone());
+        let res_fwd = validate_lock_managed_path_overlaps(&forward);
+
+        let mut reverse = BTreeMap::new();
+        reverse.insert("a-key::block".into(), own_one);
+        reverse.insert("b-key::block".into(), own_two);
+        let res_rev = validate_lock_managed_path_overlaps(&reverse);
+
+        for (label, res) in [("forward", &res_fwd), ("reverse", &res_rev)] {
+            assert_eq!(res.failed_keys.len(), 2, "{label}");
+            let msg = &res.issues_by_key["a-key::block"][0];
+            assert!(
+                msg.contains("both own 1 managed file(s)"),
+                "{label}: expected symmetric count 1, got: {msg}"
+            );
+        }
+
+        // 2. Two colliding rows inside 200 total lock rows (198 clean non-colliding rows) MUST
+        //    still receive their full detailed overlap messages (never starved by reserving
+        //    summary budget for non-colliding rows!).
+        let mut sparse = BTreeMap::new();
+        for i in 0..198usize {
+            let dir = format!("ws-{i:03}/crates/shared/clock/domain");
+            let file = format!("{dir}/src/lib.rs");
+            sparse.insert(
+                format!("clean-{i:03}::rust-clock"),
+                ownership_from_normalized(&[(dir.as_str(), None)], &[(file.as_str(), None)]),
+            );
+        }
+        sparse.insert(
+            "z-conflict-1::rust-observability".into(),
+            ownership_from_normalized(
+                &[("shared-ws/crates/shared/observability/domain", None)],
+                &[],
+            ),
+        );
+        sparse.insert(
+            "z-conflict-2::rust-observability".into(),
+            ownership_from_normalized(
+                &[("shared-ws/crates/shared/observability/domain", None)],
+                &[],
+            ),
+        );
+
+        let sparse_res = validate_lock_managed_path_overlaps(&sparse);
+        assert_eq!(sparse_res.failed_keys.len(), 2);
+        for key in [
+            "z-conflict-1::rust-observability",
+            "z-conflict-2::rust-observability",
+        ] {
+            let msgs = &sparse_res.issues_by_key[key];
+            assert_eq!(msgs.len(), 1, "{key}: {msgs:?}");
+            assert!(
+                msgs[0].contains("both claim managed crate path"),
+                "{key}: expected full detailed message, not omitted summary: {:?}",
+                msgs
             );
         }
     }

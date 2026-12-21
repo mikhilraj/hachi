@@ -62,6 +62,7 @@ mod tests {
             schema_version: 1,
             id: id.to_string(),
             version: "0.1.0".to_string(),
+            manifest_sha256: String::new(),
             title: id.to_string(),
             summary: String::new(),
             category: "test".to_string(),

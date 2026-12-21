@@ -4,7 +4,7 @@ use blocks_application::ports::CatalogStore;
 use blocks_domain::model::{
     BlockAvailability, BlockManifest, BlockProvenance, BlockRole, CatalogIndexEntry,
     CatalogSnapshot, CatalogSourceKind, CopyMapping, CopySource, FileDigest, InstallMode,
-    ReferenceSpec, UpdatePolicy, check_path_component_hygiene,
+    ReferenceSpec, UpdatePolicy, check_path_component_hygiene, normalize_notice_path,
 };
 use blocks_domain::plan::canonical_tree_manifest;
 use blocks_domain::semver::compare_versions;
@@ -16,8 +16,31 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 const MAX_CATALOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+type DistributionRootCacheKey = (String, String, String);
+
+/// Checks whether a regular file exists relative to an opened [`Dir`] lease without following
+/// symlinks on any component and without reading the file's payload bytes.
+fn has_regular_file(root: &Dir, rel: &str) -> Result<bool> {
+    let clean = sanitize_relative_path(rel)?;
+    let parts: Vec<&str> = clean
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let Some((file_name, parents)) = parts.split_last() else {
+        return Ok(false);
+    };
+    let Some(dir) = root.walk(parents)? else {
+        return Ok(false);
+    };
+    Ok(dir.open_file(file_name)?.is_some())
+}
 
 /// Reads a regular file relative to an opened [`Dir`] lease without following symlinks on any component.
 fn read_dir_bytes_optional(root: &Dir, rel: &str) -> Result<Option<Vec<u8>>> {
@@ -71,6 +94,7 @@ pub struct LeasedCatalogStore<'a> {
     extra_catalog_dirs: Vec<PathBuf>,
     project_catalog_dir: Option<PathBuf>,
     distribution_cache_dirs: Vec<PathBuf>,
+    distribution_root_cache: Mutex<BTreeMap<DistributionRootCacheKey, PathBuf>>,
 }
 
 impl<'a> LeasedCatalogStore<'a> {
@@ -101,6 +125,7 @@ impl<'a> LeasedCatalogStore<'a> {
             extra_catalog_dirs,
             project_catalog_dir,
             distribution_cache_dirs: cache_dirs,
+            distribution_root_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -211,7 +236,8 @@ impl<'a> LeasedCatalogStore<'a> {
             })?;
             let parsed: RawBlockManifest = toml::from_str(&raw)
                 .map_err(|e| HachiError::InvalidManifest(format!("{}: {e}", path.display())))?;
-            let manifest = parsed.into_domain(kind, Some(root_str.clone()), &path)?;
+            let manifest =
+                parsed.into_domain(kind, Some(root_str.clone()), manifest_sha.clone(), &path)?;
             entries.push(CatalogIndexEntry {
                 source_kind: kind,
                 source_root: Some(root_str.clone()),
@@ -243,12 +269,60 @@ impl<'a> LeasedCatalogStore<'a> {
         Ok(entries)
     }
 
-    fn find_distribution_root(&self, block: &BlockManifest) -> Result<Option<PathBuf>> {
+    fn distribution_cache_key(block: &BlockManifest) -> DistributionRootCacheKey {
         let rev_key = if block.provenance.rev.is_empty() {
             block.provenance.tag.as_str()
         } else {
             block.provenance.rev.as_str()
         };
+        (
+            block.id.clone(),
+            rev_key.to_string(),
+            block.provenance.distribution_tree_sha256.clone(),
+        )
+    }
+
+    fn invalidate_distribution_root_cache(&self, key: &DistributionRootCacheKey) {
+        if let Ok(mut guard) = self.distribution_root_cache.lock() {
+            guard.remove(key);
+        }
+    }
+
+    fn validate_cache_dir_no_symlink(path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(HachiError::io(path.display().to_string(), e)),
+            Ok(meta) if meta.file_type().is_symlink() => Err(HachiError::PathEscape(format!(
+                "symlink refused at catalog cache root '{}'",
+                path.display()
+            ))),
+            Ok(meta) if !meta.is_dir() => Err(HachiError::InvalidManifest(format!(
+                "catalog cache root '{}' is not a directory",
+                path.display()
+            ))),
+            Ok(_) => Ok(true),
+        }
+    }
+
+    fn find_distribution_root(&self, block: &BlockManifest) -> Result<Option<PathBuf>> {
+        let cache_key = Self::distribution_cache_key(block);
+        if let Ok(guard) = self.distribution_root_cache.lock()
+            && let Some(cached) = guard.get(&cache_key).cloned()
+        {
+            drop(guard);
+            match Self::validate_cache_dir_no_symlink(&cached) {
+                Ok(true) => return Ok(Some(cached)),
+                Ok(false) => {
+                    self.invalidate_distribution_root_cache(&cache_key);
+                }
+                Err(err) => {
+                    self.invalidate_distribution_root_cache(&cache_key);
+                    return Err(err);
+                }
+            }
+        }
+
+        let rev_key = cache_key.1.as_str();
         let short_sha = &block.provenance.distribution_tree_sha256
             [..block.provenance.distribution_tree_sha256.len().min(16)];
         let candidates_names = [
@@ -259,49 +333,47 @@ impl<'a> LeasedCatalogStore<'a> {
             format!("hachi-{}", block.capability),
         ];
         let mut fallback_direct: Option<PathBuf> = None;
+        let mut resolved: Option<PathBuf> = None;
         for cache_root in &self.distribution_cache_dirs {
-            match fs::symlink_metadata(cache_root) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(HachiError::io(cache_root.display().to_string(), e)),
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(HachiError::PathEscape(format!(
-                        "symlink refused at catalog cache root '{}'",
-                        cache_root.display()
-                    )));
-                }
-                Ok(meta) if !meta.is_dir() => {
-                    return Err(HachiError::InvalidManifest(format!(
-                        "catalog cache root '{}' is not a directory",
-                        cache_root.display()
-                    )));
-                }
-                Ok(_) => {}
+            if !Self::validate_cache_dir_no_symlink(cache_root)? {
+                continue;
             }
             let opened = Dir::open(cache_root)?;
             for name in &candidates_names {
                 if let Some(_sub) = opened.open_dir(name)? {
-                    return Ok(Some(cache_root.join(name)));
+                    resolved = Some(cache_root.join(name));
+                    break;
                 }
+            }
+            if resolved.is_some() {
+                break;
             }
             if !block.distribution_files.is_empty() {
                 let mut all_paths_present = true;
                 let mut any_path_present = false;
                 for file in &block.distribution_files {
-                    if read_dir_bytes_optional(&opened, &file.path)?.is_some() {
+                    if has_regular_file(&opened, &file.path)? {
                         any_path_present = true;
                     } else {
                         all_paths_present = false;
                     }
                 }
                 if all_paths_present {
-                    return Ok(Some(cache_root.clone()));
+                    resolved = Some(cache_root.clone());
+                    break;
                 }
                 if any_path_present && fallback_direct.is_none() {
                     fallback_direct = Some(cache_root.clone());
                 }
             }
         }
-        Ok(fallback_direct)
+        let chosen = resolved.or(fallback_direct);
+        if let Some(root) = &chosen
+            && let Ok(mut guard) = self.distribution_root_cache.lock()
+        {
+            guard.insert(cache_key, root.clone());
+        }
+        Ok(chosen)
     }
 
     fn resolve_distribution_root(&self, block: &BlockManifest) -> Result<PathBuf> {
@@ -460,7 +532,12 @@ impl CatalogStore for LeasedCatalogStore<'_> {
         }
         let parsed: RawBlockManifest = toml::from_str(&raw)
             .map_err(|e| HachiError::InvalidManifest(format!("{}: {e}", display_path.display())))?;
-        let manifest = parsed.into_domain(entry.source_kind, entry.source_root, &display_path)?;
+        let manifest = parsed.into_domain(
+            entry.source_kind,
+            entry.source_root,
+            actual_sha,
+            &display_path,
+        )?;
         if manifest.id != entry.id || manifest.version != entry.version {
             return Err(HachiError::InvalidManifest(format!(
                 "manifest identity mismatch for '{}': index says '{}@{}', file declares '{}@{}'",
@@ -510,15 +587,37 @@ impl CatalogStore for LeasedCatalogStore<'_> {
 
     fn read_distribution_file(&self, block: &BlockManifest, rel_path: &str) -> Result<Vec<u8>> {
         let safe_file = sanitize_relative_path(rel_path)?;
+        let cache_key = Self::distribution_cache_key(block);
         let root = self.resolve_distribution_root(block)?;
-        let dir = Dir::open(&root)?;
-        let rel_str = safe_file.to_string_lossy().replace('\\', "/");
-        read_dir_bytes_optional(&dir, &rel_str)?.ok_or_else(|| {
-            HachiError::InvalidManifest(format!(
-                "missing distribution file '{rel_str}' in '{}'",
+        if !Self::validate_cache_dir_no_symlink(&root)? {
+            self.invalidate_distribution_root_cache(&cache_key);
+            return Err(HachiError::InvalidManifest(format!(
+                "distribution cache root '{}' disappeared while reading '{rel_path}'",
                 root.display()
-            ))
-        })
+            )));
+        }
+        let dir = match Dir::open(&root) {
+            Ok(d) => d,
+            Err(err) => {
+                self.invalidate_distribution_root_cache(&cache_key);
+                return Err(err);
+            }
+        };
+        let rel_str = safe_file.to_string_lossy().replace('\\', "/");
+        match read_dir_bytes_optional(&dir, &rel_str) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => {
+                self.invalidate_distribution_root_cache(&cache_key);
+                Err(HachiError::InvalidManifest(format!(
+                    "missing distribution file '{rel_str}' in '{}'",
+                    root.display()
+                )))
+            }
+            Err(err) => {
+                self.invalidate_distribution_root_cache(&cache_key);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -810,6 +909,7 @@ impl RawBlockManifest {
         self,
         layer_kind: CatalogSourceKind,
         source_root: Option<String>,
+        manifest_sha256: String,
         path: &Path,
     ) -> Result<BlockManifest> {
         if self.schema_version != 1 {
@@ -881,7 +981,14 @@ impl RawBlockManifest {
         }
         validate_manifest_rel("provenance.subdir", &self.provenance.subdir)?;
         validate_manifest_rel("provenance.templates_dir", &self.provenance.templates_dir)?;
-        validate_manifest_rel("provenance.notice_path", &self.provenance.notice_path)?;
+        let normalized_notice_path =
+            normalize_notice_path(&self.provenance.notice_path).map_err(|reason| {
+                HachiError::InvalidManifest(format!(
+                    "{}: invalid provenance.notice_path '{}': {reason}",
+                    path.display(),
+                    self.provenance.notice_path
+                ))
+            })?;
 
         let map_copy = |field: &str, items: Vec<RawCopyMapping>| -> Result<Vec<CopyMapping>> {
             items
@@ -954,6 +1061,7 @@ impl RawBlockManifest {
             schema_version: self.schema_version,
             id: self.id,
             version: self.version,
+            manifest_sha256,
             title: self.title,
             summary: self.summary,
             category: if self.category.is_empty() {
@@ -989,7 +1097,7 @@ impl RawBlockManifest {
                 distribution_tree_sha256: self.provenance.distribution_tree_sha256,
                 templates_dir: self.provenance.templates_dir,
                 templates_tree_sha256: self.provenance.templates_tree_sha256,
-                notice_path: self.provenance.notice_path,
+                notice_path: normalized_notice_path,
                 update_policy,
             },
             reference,
@@ -999,5 +1107,200 @@ impl RawBlockManifest {
             template_files,
             distribution_files,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_block(id: &str, rev: &str, dist_files: Vec<FileDigest>) -> BlockManifest {
+        let tree_sha = sha256_hex(
+            canonical_tree_manifest(
+                dist_files
+                    .iter()
+                    .map(|f| (f.path.clone(), f.sha256.clone()))
+                    .collect(),
+            )
+            .as_bytes(),
+        );
+        BlockManifest {
+            schema_version: 1,
+            id: id.into(),
+            version: "0.1.0".into(),
+            manifest_sha256: "0".repeat(64),
+            title: id.into(),
+            summary: String::new(),
+            category: "test".into(),
+            capability: "test".into(),
+            language: "rust".into(),
+            layer: "infrastructure".into(),
+            role: BlockRole::Adapter,
+            provider: "test".into(),
+            targets: vec!["rust-sdk".into()],
+            msrv: "1.89".into(),
+            license: "Apache-2.0".into(),
+            availability: BlockAvailability::Installable,
+            features: vec![],
+            tags: vec![],
+            requires_blocks: vec![],
+            wraps_external: vec![],
+            incompatible_external_owners: vec![],
+            supported_modes: vec![InstallMode::Copy],
+            default_mode: InstallMode::Copy,
+            reuse_kernel_port: false,
+            target_slots: BTreeMap::new(),
+            provenance: BlockProvenance {
+                source_kind: CatalogSourceKind::External,
+                source_root: None,
+                repo: "https://example.invalid/repo.git".into(),
+                subdir: ".".into(),
+                tag: "v0.1.0".into(),
+                rev: rev.into(),
+                distribution_tree_sha256: tree_sha,
+                templates_dir: "templates".into(),
+                templates_tree_sha256: String::new(),
+                notice_path: "NOTICE".into(),
+                update_policy: UpdatePolicy::Pinned,
+            },
+            reference: None,
+            port_copy_files: vec![],
+            copy_files: vec![],
+            kernel_copy_files: vec![],
+            template_files: vec![],
+            distribution_files: dist_files,
+        }
+    }
+
+    #[test]
+    fn distribution_root_cache_handles_named_and_direct_layouts_and_fails_closed_on_drift() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "hachi-dist-root-cache-{}-{nanos}",
+            std::process::id()
+        ));
+        let stack_root = tmp.join("stack");
+        fs::create_dir_all(&stack_root).unwrap();
+        let stack_dir = Dir::open(&stack_root).unwrap();
+
+        let rev = "1111111111111111111111111111111111111111";
+        let notice_bytes = b"Apache-2.0\n";
+        let lib_bytes = b"pub fn ok() {}\n";
+        let dist_files = vec![
+            FileDigest {
+                path: "NOTICE".into(),
+                sha256: sha256_hex(notice_bytes),
+            },
+            FileDigest {
+                path: "src/lib.rs".into(),
+                sha256: sha256_hex(lib_bytes),
+            },
+        ];
+        let block = sample_block("rust-sample", rev, dist_files);
+        let short_sha = &block.provenance.distribution_tree_sha256[..16];
+
+        // 1. Named `<block-id>-<rev>-<short_sha>` cache layout.
+        let named_cache = tmp.join("named-cache");
+        let named_bundle = named_cache.join(format!("rust-sample-{rev}-{short_sha}"));
+        fs::create_dir_all(named_bundle.join("src")).unwrap();
+        fs::write(named_bundle.join("NOTICE"), notice_bytes).unwrap();
+        fs::write(named_bundle.join("src/lib.rs"), lib_bytes).unwrap();
+
+        let named_store = LeasedCatalogStore::new(&stack_dir, vec![], None, vec![named_cache]);
+        assert!(named_store.has_distribution_bundle(&block).unwrap());
+        assert_eq!(
+            named_store
+                .distribution_root_cache
+                .lock()
+                .unwrap()
+                .get(&LeasedCatalogStore::distribution_cache_key(&block)),
+            Some(&named_bundle)
+        );
+        assert_eq!(
+            named_store
+                .read_distribution_file(&block, "NOTICE")
+                .unwrap(),
+            notice_bytes
+        );
+        assert_eq!(
+            named_store
+                .read_distribution_file(&block, "src/lib.rs")
+                .unwrap(),
+            lib_bytes
+        );
+
+        // Modifying a file on disk is immediately observed (file bytes are never stale-cached).
+        fs::write(named_bundle.join("src/lib.rs"), b"pub fn tampered() {}\n").unwrap();
+        assert_eq!(
+            named_store
+                .read_distribution_file(&block, "src/lib.rs")
+                .unwrap(),
+            b"pub fn tampered() {}\n"
+        );
+
+        // Removing a file invalidates the cached root and fails closed.
+        fs::remove_file(named_bundle.join("src/lib.rs")).unwrap();
+        assert!(
+            named_store
+                .read_distribution_file(&block, "src/lib.rs")
+                .is_err()
+        );
+        assert!(
+            !named_store
+                .distribution_root_cache
+                .lock()
+                .unwrap()
+                .contains_key(&LeasedCatalogStore::distribution_cache_key(&block))
+        );
+
+        // 2. Direct export root cache layout (`--cache-dir <export-root>`).
+        let direct_cache = tmp.join("direct-export");
+        fs::create_dir_all(direct_cache.join("src")).unwrap();
+        fs::write(direct_cache.join("NOTICE"), notice_bytes).unwrap();
+        fs::write(direct_cache.join("src/lib.rs"), lib_bytes).unwrap();
+
+        let direct_store =
+            LeasedCatalogStore::new(&stack_dir, vec![], None, vec![direct_cache.clone()]);
+        assert!(direct_store.has_distribution_bundle(&block).unwrap());
+        assert_eq!(
+            direct_store
+                .distribution_root_cache
+                .lock()
+                .unwrap()
+                .get(&LeasedCatalogStore::distribution_cache_key(&block)),
+            Some(&direct_cache)
+        );
+        assert_eq!(
+            direct_store
+                .read_distribution_file(&block, "NOTICE")
+                .unwrap(),
+            notice_bytes
+        );
+        assert_eq!(
+            direct_store
+                .read_distribution_file(&block, "src/lib.rs")
+                .unwrap(),
+            lib_bytes
+        );
+
+        // Missing file in direct root fails closed & clears cache entry.
+        fs::remove_file(direct_cache.join("NOTICE")).unwrap();
+        assert!(
+            direct_store
+                .read_distribution_file(&block, "NOTICE")
+                .is_err()
+        );
+        assert!(
+            !direct_store
+                .distribution_root_cache
+                .lock()
+                .unwrap()
+                .contains_key(&LeasedCatalogStore::distribution_cache_key(&block))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

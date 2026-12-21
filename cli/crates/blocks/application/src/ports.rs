@@ -2,7 +2,28 @@
 
 use blocks_domain::model::{BlockManifest, BlocksLock, CatalogSnapshot, WorkspaceLocalView};
 use shared_kernel_domain::error::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// All Cargo `[package]` fields that support `<field>.workspace = true` inheritance from
+/// `[workspace.package]`.
+pub const CARGO_INHERITABLE_PACKAGE_FIELDS: &[&str] = &[
+    "authors",
+    "categories",
+    "description",
+    "documentation",
+    "edition",
+    "exclude",
+    "homepage",
+    "include",
+    "keywords",
+    "license",
+    "license-file",
+    "publish",
+    "readme",
+    "repository",
+    "rust-version",
+    "version",
+];
 
 /// Workspace-level `[workspace.dependencies]` upsert specification (non-destructive).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,6 +72,25 @@ pub struct WorkspacePackageFields {
     pub has_rust_version: bool,
     pub rust_version: Option<String>,
     pub has_license: bool,
+    /// All field keys defined in `[workspace.package]` (used to validate every inheritable
+    /// `[package].<field>.workspace = true` across all workspace members).
+    pub defined_fields: BTreeSet<String>,
+}
+
+impl WorkspacePackageFields {
+    /// Returns `true` when `[workspace.package]` defines `field` for member inheritance.
+    pub fn has_field(&self, field: &str) -> bool {
+        if self.defined_fields.contains(field) {
+            return true;
+        }
+        match field {
+            "version" => self.has_version,
+            "edition" => self.has_edition,
+            "rust-version" => self.has_rust_version,
+            "license" => self.has_license,
+            _ => false,
+        }
+    }
 }
 
 /// Observed `[package]` metadata and workspace inheritance flags on one workspace member crate.
@@ -65,6 +105,37 @@ pub struct CratePackageObserved {
     pub edition_workspace: bool,
     pub rust_version_workspace: bool,
     pub license_workspace: bool,
+    /// All Cargo inheritable `[package]` fields declaring `<field>.workspace = true`.
+    pub inherited_package_fields: BTreeSet<String>,
+    /// Inheritable `[package]` fields (or `"lints"`) with invalid `workspace = false` /
+    /// non-boolean / extra-key inheritance tables.
+    pub invalid_workspace_fields: Vec<String>,
+    /// True when `[lints] workspace = true` is declared.
+    pub lints_workspace: bool,
+}
+
+impl CratePackageObserved {
+    /// Returns every `[package]` field name inherited via `.workspace = true`.
+    pub fn all_inherited_package_fields(&self) -> BTreeSet<&str> {
+        let mut fields: BTreeSet<&str> = self
+            .inherited_package_fields
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if self.version_workspace {
+            fields.insert("version");
+        }
+        if self.edition_workspace {
+            fields.insert("edition");
+        }
+        if self.rust_version_workspace {
+            fields.insert("rust-version");
+        }
+        if self.license_workspace {
+            fields.insert("license");
+        }
+        fields
+    }
 }
 
 /// Cargo dependency section kind observed in a crate `Cargo.toml`.
@@ -268,6 +339,14 @@ pub struct AncestorWorkspaceObserved {
     pub member_globs: Vec<String>,
     pub default_member_literals: Vec<String>,
     pub default_member_globs: Vec<String>,
+    /// Unparsed/unsupported `[workspace].members` entries (e.g. containing `..` or invalid globs)
+    /// preserved fail-closed rather than silently discarded.
+    pub unparsed_member_patterns: Vec<String>,
+    /// Unparsed/unsupported `[workspace].default-members` entries preserved fail-closed.
+    pub unparsed_default_member_patterns: Vec<String>,
+    /// Symlinks along non-excluded ancestor `members`/`default-members` prefixes that resolve
+    /// into, alias, or contain the inspected child `workspace_root`.
+    pub symlink_alias_conflicts: Vec<String>,
 }
 
 /// Observed live Cargo & owner wiring for one installed block (used by `verify` and install).
@@ -288,13 +367,19 @@ pub struct WorkspaceWiringSnapshot {
     pub workspace_default_member_globs: Vec<String>,
     /// Raw filesystem hit count per `[workspace].default-members` glob (matches Cargo semantics).
     pub workspace_default_member_glob_raw_hits: BTreeMap<String, usize>,
-    /// Existing filesystem directories matched by each `[workspace].default-members` glob.
-    pub workspace_default_member_glob_dirs: BTreeMap<String, Vec<String>>,
+    /// Deduplicated existing filesystem directories matched by `[workspace].default-members`
+    /// globs, mapping each unique directory path to the first matching raw glob pattern.
+    pub workspace_default_member_matched_dirs: BTreeMap<String, String>,
+    /// Count of unique `[workspace].default-members` glob-matched directories omitted after
+    /// hitting the recorded directory cap.
+    pub workspace_default_member_matched_dirs_overflow: usize,
     /// Enclosing ancestor `[workspace]` definitions inside the repository root.
     pub ancestor_workspaces: Vec<AncestorWorkspaceObserved>,
     /// Validated literal normalized `[workspace].exclude` directory paths.
     pub workspace_excludes: Vec<String>,
     pub workspace_package: WorkspacePackageFields,
+    /// True when `[workspace.lints]` is defined as a TOML table in the workspace manifest.
+    pub has_workspace_lints: bool,
     pub workspace_dep_keys: BTreeMap<String, WorkspaceDepObserved>,
     pub crate_packages: BTreeMap<String, CratePackageObserved>,
     pub crate_dep_edges: BTreeMap<String, Vec<CrateDepObserved>>,

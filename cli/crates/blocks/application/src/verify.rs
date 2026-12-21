@@ -17,8 +17,10 @@ use crate::ports::{
 use crate::validation::{
     ExpectedReferencePin, LockOwnership, canonical_infra_dep_edges, extract_planned_dirs_and_files,
     format_dep_edge, is_canonical_local_workspace_dep, is_supported_generated_edition,
-    validate_cargo_git_url, validate_copy_mode_no_stale_external_pin,
-    validate_effective_workspace_msrv, validate_enclosing_ancestor_workspace_captures,
+    resolve_expected_notice_sha256, validate_all_workspace_inheritance,
+    validate_all_workspace_package_collisions, validate_cargo_git_url,
+    validate_copy_mode_no_stale_external_pin, validate_effective_workspace_msrv,
+    validate_enclosing_ancestor_workspace_captures, validate_generated_crate_file_mappings,
     validate_incompatible_external_owners, validate_kernel_reuse_no_duplicate_local_domain,
     validate_local_workspace_dep, validate_lock_managed_path_overlaps,
     validate_managed_package_name_collisions, validate_missing_workspace_dependencies,
@@ -118,7 +120,7 @@ pub fn verify_workspace_with_options(
     let mut lock_ownership_map: BTreeMap<String, LockOwnership> = BTreeMap::new();
     let mut wiring_cache: BTreeMap<PhysicalPathKey, (String, WorkspaceWiringSnapshot)> =
         BTreeMap::new();
-    let mut malformed_emitted_roots: BTreeSet<PhysicalPathKey> = BTreeSet::new();
+    let mut shared_ws_emitted_roots: BTreeSet<PhysicalPathKey> = BTreeSet::new();
     let mut local_owners_cache: BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView> =
         BTreeMap::new();
     let mut ok = true;
@@ -129,6 +131,8 @@ pub fn verify_workspace_with_options(
         let mut owned_files = locked.normalized_file_paths();
 
         // Fail closed on ambiguous whitespace / control characters / traversal in ANY locked path!
+        // Validate `workspace_root` BEFORE resolving `PhysicalPathKey` or touching `wiring_cache`
+        // so an invalid empty root `""` NEVER poisons the cache slot for valid root `"."`.
         let mut ws_root_valid = true;
         if locked.workspace_root.is_empty() {
             ws_root_valid = false;
@@ -198,21 +202,29 @@ pub fn verify_workspace_with_options(
             Err(err) => (false, Some(err.to_string()), None),
         };
 
-        // Reuse ONE scanned workspace snapshot per physical workspace root instead of rescanning
-        // the same workspace on disk for every lock row.
-        let ws_root = normalize_workspace_root(&locked.workspace_root);
-        let ws_phys = workspace.resolve_physical_path_key(&ws_root)?;
-        if !wiring_cache.contains_key(&ws_phys) {
-            let scanned = if ws_root_valid {
-                workspace.inspect_workspace_wiring(&ws_root)?
-            } else {
-                WorkspaceWiringSnapshot::default()
-            };
-            wiring_cache.insert(ws_phys.clone(), (ws_root.clone(), scanned));
-        }
-        let (scanned_ws_root, wiring) = wiring_cache
-            .get(&ws_phys)
-            .expect("workspace snapshot inserted above");
+        // Reuse ONE scanned workspace snapshot per valid physical workspace root.
+        // Never resolve or cache an invalid `workspace_root` (e.g. `""`) into `wiring_cache`.
+        let valid_ws_info: Option<(String, PhysicalPathKey)> = if ws_root_valid {
+            let ws_root = normalize_workspace_root(&locked.workspace_root);
+            let ws_phys = workspace.resolve_physical_path_key(&ws_root)?;
+            if !wiring_cache.contains_key(&ws_phys) {
+                let scanned = workspace.inspect_workspace_wiring(&ws_root)?;
+                wiring_cache.insert(ws_phys.clone(), (ws_root.clone(), scanned));
+            }
+            Some((ws_root, ws_phys))
+        } else {
+            None
+        };
+        let empty_wiring = WorkspaceWiringSnapshot::default();
+        let (scanned_ws_root, wiring) = match &valid_ws_info {
+            Some((_, ws_phys)) => {
+                let (sr, w) = wiring_cache
+                    .get(ws_phys)
+                    .expect("workspace snapshot inserted above");
+                (sr.as_str(), w)
+            }
+            None => ("", &empty_wiring),
+        };
 
         // 2. Independently derive expected managed file inventory & verify every locked file.
         let mut file_reports = Vec::new();
@@ -235,9 +247,9 @@ pub fn verify_workspace_with_options(
             }
         }
 
-        if let Some(manifest) = &manifest_opt {
+        if let (Some(manifest), Some((ws_root, _))) = (&manifest_opt, &valid_ws_info) {
             for member in derive_expected_members(locked, manifest) {
-                owned_crates.insert(join_workspace_rel_path(&ws_root, &member));
+                owned_crates.insert(join_workspace_rel_path(ws_root, &member));
             }
             let expected_files = derive_expected_managed_files(
                 catalog,
@@ -325,7 +337,7 @@ pub fn verify_workspace_with_options(
                 }
             }
         } else {
-            // Manifest unavailable: still verify every recorded lock file on disk.
+            // Manifest unavailable or invalid workspace_root: still verify every recorded lock file on disk.
             for (path, locked_sha) in &locked_by_path {
                 check_locked_file_on_disk(
                     workspace,
@@ -343,18 +355,21 @@ pub fn verify_workspace_with_options(
 
         // 3. Strict independently-derived live Cargo.toml (workspace, local/kernel/external deps,
         //    build-dependencies, cycle graph, package inheritance, crate edges) &
-        //    dependency-owners.toml verification!
-        verify_live_workspace_wiring(
-            locked,
-            manifest_opt.as_ref(),
-            workspace,
-            scanned_ws_root,
-            &ws_phys,
-            wiring,
-            &mut malformed_emitted_roots,
-            &mut local_owners_cache,
-            &mut wiring_issues,
-        )?;
+        //    dependency-owners.toml verification (strictly for valid workspace roots)!
+        if let Some((_, ws_phys)) = &valid_ws_info {
+            verify_live_workspace_wiring(
+                locked,
+                manifest_opt.as_ref(),
+                workspace,
+                scanned_ws_root,
+                ws_phys,
+                wiring,
+                &owned_files,
+                &mut shared_ws_emitted_roots,
+                &mut local_owners_cache,
+                &mut wiring_issues,
+            )?;
+        }
 
         let wiring_ok = wiring_issues.is_empty();
         if !wiring_ok {
@@ -365,9 +380,11 @@ pub fn verify_workspace_with_options(
             ok = false;
         }
 
-        let lock_ownership =
-            LockOwnership::from_raw_with_workspace(&owned_crates, &owned_files, workspace)?;
-        lock_ownership_map.insert(lock_key.clone(), lock_ownership);
+        if valid_ws_info.is_some() {
+            let lock_ownership =
+                LockOwnership::from_raw_with_workspace(&owned_crates, &owned_files, workspace)?;
+            lock_ownership_map.insert(lock_key.clone(), lock_ownership);
+        }
         block_keys.push(lock_key.clone());
         blocks.push(VerifyBlockReport {
             id: locked.id.clone(),
@@ -386,15 +403,19 @@ pub fn verify_workspace_with_options(
     }
 
     // Fail closed if ANY two distinct lock keys claim overlapping logical OR physical managed
-    // crates or managed files (including case-insensitive/symlink aliases), moving diagnostics
-    // instead of cloning them.
-    let mut overlap_by_key = validate_lock_managed_path_overlaps(&lock_ownership_map);
+    // crates or managed files (including case-insensitive/symlink aliases), keeping every
+    // colliding row marked failed independently of the hard 24 KiB diagnostic byte cap.
+    let mut overlap_result = validate_lock_managed_path_overlaps(&lock_ownership_map);
     for (idx, lock_key) in block_keys.iter().enumerate() {
-        if let Some(overlap_issues) = overlap_by_key.remove(lock_key)
-            && !overlap_issues.is_empty()
-        {
-            wiring_drift_count += overlap_issues.len();
-            blocks[idx].wiring_issues.extend(overlap_issues);
+        if overlap_result.failed_keys.contains(lock_key) {
+            if let Some(overlap_issues) = overlap_result.issues_by_key.remove(lock_key)
+                && !overlap_issues.is_empty()
+            {
+                wiring_drift_count += overlap_issues.len();
+                blocks[idx].wiring_issues.extend(overlap_issues);
+            } else {
+                wiring_drift_count += 1;
+            }
             blocks[idx].wiring_ok = false;
             ok = false;
         }
@@ -490,6 +511,19 @@ fn verify_lock_identity_against_manifest(
             locked.version, manifest.version, manifest.id
         ));
     }
+    if !locked.manifest_sha256.is_empty() {
+        if !is_valid_sha256_hex(&locked.manifest_sha256) {
+            errs.push(format!(
+                "lock manifest_sha256 '{}' for '{}' is not a valid SHA-256 hex digest",
+                locked.manifest_sha256, manifest.id
+            ));
+        } else if locked.manifest_sha256 != manifest.manifest_sha256 {
+            errs.push(format!(
+                "lock manifest_sha256 '{}' != catalog manifest_sha256 '{}' for '{}' (catalog manifest changed or mismatched overlay)",
+                locked.manifest_sha256, manifest.manifest_sha256, manifest.id
+            ));
+        }
+    }
     if locked.capability != manifest.capability {
         errs.push(format!(
             "lock capability '{}' != catalog capability '{}' for '{}'",
@@ -546,21 +580,17 @@ fn verify_lock_identity_against_manifest(
         ));
     }
 
-    // Independently derive expected NOTICE digest from manifest distribution files.
-    let expected_notice_sha = if manifest.provenance.notice_path.is_empty() {
-        None
-    } else {
-        manifest
-            .distribution_files
-            .iter()
-            .find(|f| f.path == manifest.provenance.notice_path)
-            .map(|f| f.sha256.clone())
-    };
-    if locked.notice_sha256 != expected_notice_sha {
-        errs.push(format!(
-            "lock notice_sha256 '{:?}' != catalog NOTICE digest '{:?}' for '{}'",
-            locked.notice_sha256, expected_notice_sha, manifest.id
-        ));
+    // Independently derive expected normalized NOTICE digest from manifest distribution files.
+    match resolve_expected_notice_sha256(manifest) {
+        Ok(expected_notice_sha) => {
+            if locked.notice_sha256 != expected_notice_sha {
+                errs.push(format!(
+                    "lock notice_sha256 '{:?}' != catalog NOTICE digest '{:?}' for '{}'",
+                    locked.notice_sha256, expected_notice_sha, manifest.id
+                ));
+            }
+        }
+        Err(reason) => errs.push(reason),
     }
 
     if !manifest.targets.iter().any(|t| t == &locked.target) {
@@ -779,12 +809,16 @@ fn derive_expected_managed_files(
             .map(|rendered| digest.sha256_hex(rendered.as_bytes()));
         expected.insert(format!("{domain_dir}/Cargo.toml"), expected_dom_cargo);
         for mapping in &manifest.port_copy_files {
+            let norm_dest = normalize_repo_rel_path(&mapping.dest);
+            if norm_dest == "." || norm_dest.eq_ignore_ascii_case("Cargo.toml") {
+                continue;
+            }
             let expected_sha = manifest
                 .distribution_files
                 .iter()
                 .find(|f| f.path == mapping.source)
                 .map(|f| f.sha256.clone());
-            expected.insert(format!("{domain_dir}/{}", mapping.dest), expected_sha);
+            expected.insert(format!("{domain_dir}/{norm_dest}"), expected_sha);
         }
     }
 
@@ -834,9 +868,13 @@ fn derive_expected_managed_files(
     };
 
     for mapping in mappings {
+        let norm_dest = normalize_repo_rel_path(&mapping.dest);
+        if norm_dest == "." || norm_dest.eq_ignore_ascii_case("Cargo.toml") {
+            continue;
+        }
         let expected_sha =
             expected_rendered_mapping_sha(catalog, digest, manifest, mapping, &domain_crate_ident);
-        expected.insert(format!("{infra_dir}/{}", mapping.dest), expected_sha);
+        expected.insert(format!("{infra_dir}/{norm_dest}"), expected_sha);
     }
 
     expected
@@ -887,7 +925,8 @@ fn verify_live_workspace_wiring(
     scanned_ws_root: &str,
     ws_phys: &PhysicalPathKey,
     wiring: &WorkspaceWiringSnapshot,
-    malformed_emitted_roots: &mut BTreeSet<PhysicalPathKey>,
+    owned_files: &BTreeSet<String>,
+    shared_ws_emitted_roots: &mut BTreeSet<PhysicalPathKey>,
     local_owners_cache: &mut BTreeMap<(PhysicalPathKey, String), WorkspaceLocalView>,
     wiring_issues: &mut Vec<String>,
 ) -> Result<()> {
@@ -901,8 +940,10 @@ fn verify_live_workspace_wiring(
         .map(|m| m.layer.as_str())
         .unwrap_or("infrastructure");
 
+    let first_row_for_ws = shared_ws_emitted_roots.insert(ws_phys.clone());
+
     if !wiring.malformed_manifests.is_empty() {
-        if malformed_emitted_roots.insert(ws_phys.clone()) {
+        if first_row_for_ws {
             for malformed in &wiring.malformed_manifests {
                 wiring_issues.push(format!("malformed Cargo manifest: {malformed}"));
             }
@@ -923,8 +964,61 @@ fn verify_live_workspace_wiring(
     for (_, message) in validate_unmatched_workspace_member_globs(ws_root, wiring, &[]) {
         wiring_issues.push(message);
     }
-    for (_, message) in validate_workspace_default_members(ws_root, wiring, &[], &[]) {
-        wiring_issues.push(message);
+
+    // Shared workspace-wide validators emitted in full ONCE per physical workspace root,
+    // with concise single-line references on additional rows sharing that physical root.
+    let dm_issues = validate_workspace_default_members(ws_root, wiring, &[], &[]);
+    if !dm_issues.is_empty() {
+        if first_row_for_ws {
+            for (_, message) in dm_issues {
+                wiring_issues.push(message);
+            }
+        } else {
+            wiring_issues.push(format!(
+                "[workspace].default-members invalid in shared workspace '{ws_root}' ({} diagnostic(s) reported above)",
+                dm_issues.len()
+            ));
+        }
+    }
+
+    let pkg_collisions = validate_all_workspace_package_collisions(ws_root, wiring);
+    if !pkg_collisions.is_empty() {
+        if first_row_for_ws {
+            for (_, message) in pkg_collisions {
+                wiring_issues.push(message);
+            }
+        } else {
+            wiring_issues.push(format!(
+                "duplicate workspace package name(s) in shared workspace '{ws_root}' ({} diagnostic(s) reported above)",
+                pkg_collisions.len()
+            ));
+        }
+    }
+
+    let inh_issues = validate_all_workspace_inheritance(ws_root, wiring);
+    if !inh_issues.is_empty() {
+        if first_row_for_ws {
+            for (_, message) in inh_issues {
+                wiring_issues.push(message);
+            }
+        } else {
+            wiring_issues.push(format!(
+                "invalid workspace inheritance in shared workspace '{ws_root}' ({} diagnostic(s) reported above)",
+                inh_issues.len()
+            ));
+        }
+    }
+
+    if let Some(manifest) = manifest_opt {
+        for (_, _, message) in validate_generated_crate_file_mappings(
+            ws_root,
+            manifest,
+            &slot,
+            locked.mode,
+            locked.used_kernel_port,
+        ) {
+            wiring_issues.push(message);
+        }
     }
 
     let has_generated_domain = manifest_opt
@@ -947,8 +1041,10 @@ fn verify_live_workspace_wiring(
         vec![(owner_path.clone(), owner_pkg.clone())]
     };
 
-    // Fail closed if any managed directory or generated crate under independent child `ws_root`
-    // is captured by an enclosing ancestor `[workspace].members` or `[workspace].default-members`.
+    // Fail closed if any managed directory, managed file parent (e.g. `.../src`), or generated
+    // crate under independent child `ws_root` is captured by an enclosing ancestor
+    // `[workspace].members` or `[workspace].default-members` (or unparsed ancestor patterns /
+    // symlink aliases).
     if !wiring.ancestor_workspaces.is_empty() {
         let mut managed_member_paths: Vec<String> = expected_members
             .iter()
@@ -958,8 +1054,9 @@ fn verify_live_workspace_wiring(
         if !locked.owner_crate_path.is_empty() {
             managed_member_paths.push(locked.owner_crate_path.clone());
         }
+        let managed_file_paths: Vec<&str> = owned_files.iter().map(String::as_str).collect();
         let (managed_dirs_in_ws, _) =
-            extract_planned_dirs_and_files(ws_root, &[], &managed_member_paths);
+            extract_planned_dirs_and_files(ws_root, &managed_file_paths, &managed_member_paths);
         for (_, message) in validate_enclosing_ancestor_workspace_captures(
             ws_root,
             wiring,
@@ -971,7 +1068,7 @@ fn verify_live_workspace_wiring(
     }
 
     // 1. Verify `[workspace].members`, local `[workspace.dependencies]` keys & exact paths,
-    //    and `[package]` name + workspace inheritance validity for every generated crate!
+    //    and `[package]` name + explicit edition validity for every generated crate!
     for (member, pkg_name) in &expected_members {
         let member_cargo = join_workspace_rel_path(ws_root, &format!("{member}/Cargo.toml"));
         if !wiring.workspace_members.iter().any(|m| m == member) {
@@ -994,7 +1091,8 @@ fn verify_live_workspace_wiring(
             }
         }
 
-        // Verify generated crate `[package]` name and workspace inheritance flags.
+        // Verify generated crate `[package]` name and non-inherited edition validity
+        // (workspace inheritance across all fields & `[lints]` is checked uniformly above).
         match wiring.crate_packages.get(member) {
             None => {
                 wiring_issues.push(format!(
@@ -1007,36 +1105,16 @@ fn verify_live_workspace_wiring(
                         "{member_cargo} [package].name 'None' != expected '{pkg_name}'"
                     ));
                 }
-                if pkg.version_workspace && !wiring.workspace_package.has_version {
-                    wiring_issues.push(format!(
-                        "{member_cargo} inherits version.workspace=true but {ws_cargo} [workspace.package] lacks version"
-                    ));
-                }
-                if pkg.edition_workspace {
-                    if !wiring.workspace_package.has_edition {
-                        wiring_issues.push(format!(
-                            "{member_cargo} inherits edition.workspace=true but {ws_cargo} [workspace.package] lacks edition"
-                        ));
-                    }
-                } else if pkg.invalid_edition
-                    || !pkg
-                        .edition
-                        .as_deref()
-                        .is_some_and(is_supported_generated_edition)
+                if !pkg.edition_workspace
+                    && (pkg.invalid_edition
+                        || !pkg
+                            .edition
+                            .as_deref()
+                            .is_some_and(is_supported_generated_edition))
                 {
                     wiring_issues.push(format!(
                         "{member_cargo} [package].edition '{:?}' is missing or unsupported for generated crate (expected '2018', '2021', or '2024')",
                         pkg.edition
-                    ));
-                }
-                if pkg.rust_version_workspace && !wiring.workspace_package.has_rust_version {
-                    wiring_issues.push(format!(
-                        "{member_cargo} inherits rust-version.workspace=true but {ws_cargo} [workspace.package] lacks rust-version"
-                    ));
-                }
-                if pkg.license_workspace && !wiring.workspace_package.has_license {
-                    wiring_issues.push(format!(
-                        "{member_cargo} inherits license.workspace=true but {ws_cargo} [workspace.package] lacks license"
                     ));
                 }
             }
@@ -1353,16 +1431,7 @@ fn verify_live_workspace_wiring(
         None
     };
     let expected_notice_sha: Option<String> = manifest_opt
-        .map(|m| {
-            if m.provenance.notice_path.is_empty() {
-                None
-            } else {
-                m.distribution_files
-                    .iter()
-                    .find(|f| f.path == m.provenance.notice_path)
-                    .map(|f| f.sha256.clone())
-            }
-        })
+        .map(|m| resolve_expected_notice_sha256(m).ok().flatten())
         .unwrap_or_else(|| locked.notice_sha256.clone());
     for (_, _, message) in validate_owner_registry_conflicts(
         ws_root,

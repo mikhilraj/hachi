@@ -242,6 +242,8 @@ pub struct BlockManifest {
     pub schema_version: u32,
     pub id: String,
     pub version: String,
+    /// Exact SHA-256 hex digest of the loaded manifest TOML bytes.
+    pub manifest_sha256: String,
     pub title: String,
     pub summary: String,
     pub category: String,
@@ -364,6 +366,8 @@ pub struct LockedFile {
 pub struct LockedBlock {
     pub id: String,
     pub version: String,
+    /// Exact SHA-256 hex digest of the catalog block manifest TOML bytes locked on install.
+    pub manifest_sha256: String,
     pub target: String,
     pub workspace_root: String,
     pub slot: String,
@@ -558,6 +562,27 @@ pub fn managed_crate_paths_overlap(a: &str, b: &str) -> bool {
     managed_crate_paths_overlap_normalized(&na, &nb)
 }
 
+/// Normalize and validate a manifest `provenance.notice_path` value.
+///
+/// Empty string means no NOTICE file is pinned and returns `Ok("")`. Non-empty paths are
+/// checked for control/whitespace hygiene, backslashes, absolute roots, `..` traversal, and
+/// degenerate directory-only paths (`"."`, `"./"`), then normalized into canonical slash form
+/// (e.g. `"./NOTICE"` -> `"NOTICE"`).
+pub fn normalize_notice_path(raw: &str) -> std::result::Result<String, &'static str> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    check_path_component_hygiene(raw)?;
+    if raw.contains('\\') || raw.starts_with('/') || raw.split('/').any(|s| s == "..") {
+        return Err("disallowed backslash, absolute root, or '..' traversal");
+    }
+    let norm = normalize_repo_rel_path(raw);
+    if norm == "." {
+        return Err("notice_path must point to a file, not '.'");
+    }
+    Ok(norm)
+}
+
 /// Normalize a repo-relative workspace root path (`""`, `"."`, `"./"`, `"./sdk/"`, `"sdk/."`)
 /// into a canonical form (`"."` for repository root, or `"sdk"` / `"a/b"` without leading `./`
 /// or trailing `/`).
@@ -702,5 +727,34 @@ mod tests {
         assert!(once.len() <= pathological.len());
         assert!(check_path_component_hygiene(&pathological).is_err());
         assert!(check_path_component_hygiene(&once).is_err());
+    }
+
+    #[test]
+    fn notice_path_normalization_handles_dot_prefix_empty_and_rejects_malformed() {
+        assert_eq!(normalize_notice_path("").unwrap(), "");
+        assert_eq!(normalize_notice_path("NOTICE").unwrap(), "NOTICE");
+        assert_eq!(normalize_notice_path("./NOTICE").unwrap(), "NOTICE");
+        assert_eq!(
+            normalize_notice_path("./legal/./NOTICE.txt").unwrap(),
+            "legal/NOTICE.txt"
+        );
+        for bad in [
+            ".",
+            "./",
+            " ",
+            " NOTICE",
+            "NOTICE ",
+            "./ NOTICE",
+            "../NOTICE",
+            "a/../NOTICE",
+            "/NOTICE",
+            "dir\\NOTICE",
+            "NOTICE\n",
+        ] {
+            assert!(
+                normalize_notice_path(bad).is_err(),
+                "expected malformed notice_path {bad:?} to fail"
+            );
+        }
     }
 }

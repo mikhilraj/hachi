@@ -8,14 +8,15 @@ use blocks_application::glob::{
 };
 use blocks_application::install::LOCK_REL_PATH;
 use blocks_application::ports::{
-    AncestorWorkspaceObserved, CrateDepEdgeSpec, CrateDepKind, CrateDepObserved,
-    CratePackageObserved, KernelCrateApi, KernelManifestObserved, LocalCrateObserved,
-    OwnerEntryObserved, OwnerEntrySpec, PhysicalPathKey, WorkspaceDepObserved, WorkspaceDepSpec,
-    WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
+    AncestorWorkspaceObserved, CARGO_INHERITABLE_PACKAGE_FIELDS, CrateDepEdgeSpec, CrateDepKind,
+    CrateDepObserved, CratePackageObserved, KernelCrateApi, KernelManifestObserved,
+    LocalCrateObserved, OwnerEntryObserved, OwnerEntrySpec, PhysicalPathKey, WorkspaceDepObserved,
+    WorkspaceDepSpec, WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
 use blocks_domain::model::{
     BlocksLock, CatalogSourceKind, InstallMode, LocalOwner, LockedBlock, LockedFile, UpdatePolicy,
-    WorkspaceLocalView, join_workspace_rel_path, normalize_repo_rel_path, normalize_workspace_root,
+    WorkspaceLocalView, join_workspace_rel_path, managed_crate_paths_overlap_normalized,
+    normalize_repo_rel_path, normalize_workspace_root,
 };
 use shared_kernel_domain::error::{HachiError, Result};
 use shared_platform_infrastructure::dir::Dir;
@@ -158,8 +159,9 @@ impl VisitBudget {
         if self.attempted >= self.cap {
             if !self.cap_reported {
                 self.cap_reported = true;
+                let path_preview = truncate_diag_utf8(ws_cargo_rel, 256);
                 malformed.push_priority(format!(
-                    "{ws_cargo_rel}: workspace manifest inspection exceeded global attempted-visit cap ({})",
+                    "workspace manifest visit limit ({}) exceeded while inspecting '{path_preview}'",
                     self.cap
                 ));
             }
@@ -198,24 +200,30 @@ struct GlobExpansion {
 
 #[derive(Debug)]
 struct DefaultMembersGlobExpansion {
-    matched_dirs_by_glob: Vec<Vec<String>>,
+    matched_dir_first_glob: BTreeMap<String, usize>,
+    matched_dirs_overflow: usize,
     symlink_conflicts: Vec<String>,
     raw_hits: Vec<usize>,
+}
+
+struct ExternalWorkspaceData {
+    excludes: Vec<String>,
+    literal_members: Vec<String>,
+    member_globs: Vec<CargoGlob>,
+    member_glob_raws: Vec<String>,
+    default_member_literals: Vec<String>,
+    default_member_globs: Vec<CargoGlob>,
+    default_member_glob_raws: Vec<String>,
+    unparsed_member_patterns: Vec<String>,
+    unparsed_default_member_patterns: Vec<String>,
+    deps: BTreeMap<String, WorkspaceDepObserved>,
 }
 
 enum ExternalWorkspaceCacheEntry {
     Missing,
     NotWorkspace,
     Invalid(String),
-    Workspace {
-        excludes: Vec<String>,
-        literal_members: Vec<String>,
-        member_globs: Vec<CargoGlob>,
-        member_glob_raws: Vec<String>,
-        default_member_literals: Vec<String>,
-        default_member_glob_raws: Vec<String>,
-        deps: BTreeMap<String, WorkspaceDepObserved>,
-    },
+    Workspace(Box<ExternalWorkspaceData>),
 }
 
 enum PackageSection<'a> {
@@ -416,10 +424,12 @@ impl FsWorkspaceStore {
     ) -> Result<&'a ExternalWorkspaceCacheEntry> {
         if !cache.contains_key(ws_norm_dir) {
             if !visit_budget.try_claim(ws_cargo_rel, malformed) {
+                let raw_path = format!("{ws_norm_dir}/Cargo.toml");
+                let path_preview = truncate_diag_utf8(&raw_path, 256);
                 cache.insert(
                     ws_norm_dir.to_string(),
                     ExternalWorkspaceCacheEntry::Invalid(format!(
-                        "global manifest visit cap ({}) exceeded before loading '{ws_norm_dir}/Cargo.toml'",
+                        "workspace manifest visit limit ({}) exceeded while inspecting '{path_preview}'",
                         visit_budget.cap
                     )),
                 );
@@ -455,39 +465,128 @@ impl FsWorkspaceStore {
                                 let mut literal_members = Vec::new();
                                 let mut member_globs = Vec::new();
                                 let mut member_glob_raws = Vec::new();
-                                if let Some(arr) = ws.get("members").and_then(toml::Value::as_array)
-                                {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            if contains_glob_meta(s) {
-                                                if let Ok(parsed) = CargoGlob::parse(s) {
-                                                    member_globs.push(parsed);
-                                                    member_glob_raws.push(s.to_string());
+                                let mut unparsed_member_patterns = Vec::new();
+                                if let Some(members_val) = ws.get("members") {
+                                    match members_val.as_array() {
+                                        Some(arr) => {
+                                            for item in arr {
+                                                match item.as_str() {
+                                                    Some(s) => {
+                                                        if contains_glob_meta(s) {
+                                                            match CargoGlob::parse(s) {
+                                                                Ok(parsed) => {
+                                                                    member_globs.push(parsed);
+                                                                    member_glob_raws
+                                                                        .push(s.to_string());
+                                                                }
+                                                                Err(_) => {
+                                                                    if unparsed_member_patterns
+                                                                        .len()
+                                                                        < MAX_WORKSPACE_DIAGNOSTICS
+                                                                    {
+                                                                        unparsed_member_patterns
+                                                                            .push(s.to_string());
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else {
+                                                            match normalize_workspace_member_literal(
+                                                                s,
+                                                            ) {
+                                                                Ok(norm) => {
+                                                                    literal_members.push(norm);
+                                                                }
+                                                                Err(_) => {
+                                                                    if unparsed_member_patterns
+                                                                        .len()
+                                                                        < MAX_WORKSPACE_DIAGNOSTICS
+                                                                    {
+                                                                        unparsed_member_patterns
+                                                                            .push(s.to_string());
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    None => {
+                                                        if unparsed_member_patterns.len()
+                                                            < MAX_WORKSPACE_DIAGNOSTICS
+                                                        {
+                                                            unparsed_member_patterns
+                                                                .push("<non-string>".to_string());
+                                                        }
+                                                    }
                                                 }
-                                            } else if let Ok(norm) =
-                                                normalize_workspace_member_literal(s)
-                                            {
-                                                literal_members.push(norm);
                                             }
+                                        }
+                                        None => {
+                                            unparsed_member_patterns
+                                                .push("<non-array members>".to_string());
                                         }
                                     }
                                 }
                                 let mut default_member_literals = Vec::new();
+                                let mut default_member_globs = Vec::new();
                                 let mut default_member_glob_raws = Vec::new();
-                                if let Some(arr) =
-                                    ws.get("default-members").and_then(toml::Value::as_array)
-                                {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            if contains_glob_meta(s) {
-                                                if CargoGlob::parse(s).is_ok() {
-                                                    default_member_glob_raws.push(s.to_string());
+                                let mut unparsed_default_member_patterns = Vec::new();
+                                if let Some(def_val) = ws.get("default-members") {
+                                    match def_val.as_array() {
+                                        Some(arr) => {
+                                            for item in arr {
+                                                match item.as_str() {
+                                                    Some(s) => {
+                                                        if contains_glob_meta(s) {
+                                                            match CargoGlob::parse(s) {
+                                                                Ok(parsed) => {
+                                                                    default_member_globs
+                                                                        .push(parsed);
+                                                                    default_member_glob_raws
+                                                                        .push(s.to_string());
+                                                                }
+                                                                Err(_) => {
+                                                                    if unparsed_default_member_patterns
+                                                                        .len()
+                                                                        < MAX_WORKSPACE_DIAGNOSTICS
+                                                                    {
+                                                                        unparsed_default_member_patterns
+                                                                            .push(s.to_string());
+                                                                    }
+                                                                }
+                                                            }
+                                                        } else {
+                                                            match normalize_workspace_member_literal(
+                                                                s,
+                                                            ) {
+                                                                Ok(norm) => {
+                                                                    default_member_literals
+                                                                        .push(norm);
+                                                                }
+                                                                Err(_) => {
+                                                                    if unparsed_default_member_patterns
+                                                                        .len()
+                                                                        < MAX_WORKSPACE_DIAGNOSTICS
+                                                                    {
+                                                                        unparsed_default_member_patterns
+                                                                            .push(s.to_string());
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    None => {
+                                                        if unparsed_default_member_patterns.len()
+                                                            < MAX_WORKSPACE_DIAGNOSTICS
+                                                        {
+                                                            unparsed_default_member_patterns
+                                                                .push("<non-string>".to_string());
+                                                        }
+                                                    }
                                                 }
-                                            } else if let Ok(norm) =
-                                                normalize_workspace_member_literal(s)
-                                            {
-                                                default_member_literals.push(norm);
                                             }
+                                        }
+                                        None => {
+                                            unparsed_default_member_patterns
+                                                .push("<non-array default-members>".to_string());
                                         }
                                     }
                                 }
@@ -499,15 +598,20 @@ impl FsWorkspaceStore {
                                         deps.insert(k.clone(), parse_workspace_dep_observed(v));
                                     }
                                 }
-                                ExternalWorkspaceCacheEntry::Workspace {
-                                    excludes,
-                                    literal_members,
-                                    member_globs,
-                                    member_glob_raws,
-                                    default_member_literals,
-                                    default_member_glob_raws,
-                                    deps,
-                                }
+                                ExternalWorkspaceCacheEntry::Workspace(Box::new(
+                                    ExternalWorkspaceData {
+                                        excludes,
+                                        literal_members,
+                                        member_globs,
+                                        member_glob_raws,
+                                        default_member_literals,
+                                        default_member_globs,
+                                        default_member_glob_raws,
+                                        unparsed_member_patterns,
+                                        unparsed_default_member_patterns,
+                                        deps,
+                                    },
+                                ))
                             }
                         },
                     },
@@ -537,7 +641,7 @@ impl FsWorkspaceStore {
                 malformed,
                 cache,
             )? {
-                ExternalWorkspaceCacheEntry::Workspace { .. } => {
+                ExternalWorkspaceCacheEntry::Workspace(_) => {
                     return Ok(Ok(src_dir.to_string()));
                 }
                 ExternalWorkspaceCacheEntry::Invalid(err) => return Ok(Err(err.clone())),
@@ -561,7 +665,7 @@ impl FsWorkspaceStore {
                 malformed,
                 cache,
             )? {
-                ExternalWorkspaceCacheEntry::Workspace { .. } => Ok(Ok(target)),
+                ExternalWorkspaceCacheEntry::Workspace(_) => Ok(Ok(target)),
                 ExternalWorkspaceCacheEntry::Missing => Ok(Err(format!(
                     "[package].workspace '{raw_ws}' points to missing manifest"
                 ))),
@@ -592,15 +696,15 @@ impl FsWorkspaceStore {
                 ExternalWorkspaceCacheEntry::Missing
                 | ExternalWorkspaceCacheEntry::NotWorkspace => {}
                 ExternalWorkspaceCacheEntry::Invalid(err) => return Ok(Err(err.clone())),
-                ExternalWorkspaceCacheEntry::Workspace {
-                    excludes,
-                    literal_members,
-                    ..
-                } => {
+                ExternalWorkspaceCacheEntry::Workspace(ws_data) => {
                     let parent_ws_root = if parent.is_empty() { "." } else { parent };
                     if let Some(rel_in_parent) = relative_to_workspace(parent_ws_root, src_dir)
                         && rel_in_parent != "."
-                        && is_excluded_path_with_literals(&rel_in_parent, excludes, literal_members)
+                        && is_excluded_path_with_literals(
+                            &rel_in_parent,
+                            &ws_data.excludes,
+                            &ws_data.literal_members,
+                        )
                     {
                         return Ok(Err(format!(
                             "crate '{src_dir}' is excluded by enclosing workspace '{parent_ws_root}' and cannot inherit via workspace = true"
@@ -802,7 +906,7 @@ impl FsWorkspaceStore {
                         diag,
                         ext_ws_cache,
                     )? {
-                        ExternalWorkspaceCacheEntry::Workspace { .. } => {
+                        ExternalWorkspaceCacheEntry::Workspace(_) => {
                             has_wrong_workspace_for_member = true;
                         }
                         ExternalWorkspaceCacheEntry::Missing => {
@@ -1257,6 +1361,8 @@ impl WorkspaceStore for FsWorkspaceStore {
             set_str_field_preserving_decor(tbl, "mode", &entry.mode);
             if let Some(notice) = &entry.notice_sha256 {
                 set_str_field_preserving_decor(tbl, "notice_sha256", notice);
+            } else {
+                tbl.remove("notice_sha256");
             }
 
             // Preserve multiline `owns_external` comments verbatim whenever existing entries
@@ -1419,28 +1525,46 @@ impl WorkspaceStore for FsWorkspaceStore {
                                         }
                                     }
                                 }
-                                if let Some(pkg) = ws.get("package").and_then(toml::Value::as_table)
-                                {
-                                    let (has_edition, edition, invalid_edition) =
-                                        match pkg.get("edition") {
-                                            None => (false, None, false),
-                                            Some(toml::Value::String(s)) => {
-                                                (true, Some(s.clone()), false)
-                                            }
-                                            Some(_) => (true, None, true),
-                                        };
-                                    snap.workspace_package = WorkspacePackageFields {
-                                        has_version: pkg.contains_key("version"),
-                                        has_edition,
-                                        edition,
-                                        invalid_edition,
-                                        has_rust_version: pkg.contains_key("rust-version"),
-                                        rust_version: pkg
-                                            .get("rust-version")
-                                            .and_then(toml::Value::as_str)
-                                            .map(str::to_string),
-                                        has_license: pkg.contains_key("license"),
-                                    };
+                                if let Some(pkg_val) = ws.get("package") {
+                                    match pkg_val.as_table() {
+                                        Some(pkg) => {
+                                            let (has_edition, edition, invalid_edition) =
+                                                match pkg.get("edition") {
+                                                    None => (false, None, false),
+                                                    Some(toml::Value::String(s)) => {
+                                                        (true, Some(s.clone()), false)
+                                                    }
+                                                    Some(_) => (true, None, true),
+                                                };
+                                            snap.workspace_package = WorkspacePackageFields {
+                                                has_version: pkg.contains_key("version"),
+                                                has_edition,
+                                                edition,
+                                                invalid_edition,
+                                                has_rust_version: pkg.contains_key("rust-version"),
+                                                rust_version: pkg
+                                                    .get("rust-version")
+                                                    .and_then(toml::Value::as_str)
+                                                    .map(str::to_string),
+                                                has_license: pkg.contains_key("license"),
+                                                defined_fields: pkg.keys().cloned().collect(),
+                                            };
+                                        }
+                                        None => {
+                                            diag.push(format!(
+                                                "{ws_cargo_rel}: [workspace.package] is not a TOML table"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(lints_val) = ws.get("lints") {
+                                    if lints_val.is_table() {
+                                        snap.has_workspace_lints = true;
+                                    } else {
+                                        diag.push(format!(
+                                            "{ws_cargo_rel}: [workspace.lints] is not a TOML table"
+                                        ));
+                                    }
                                 }
                                 if let Some(deps) =
                                     ws.get("dependencies").and_then(toml::Value::as_table)
@@ -1460,10 +1584,12 @@ impl WorkspaceStore for FsWorkspaceStore {
                     if root_has_pkg {
                         has_root_package = true;
                         let root_pkg_workspace = pkg.workspace.clone();
-                        let root_inherits_workspace_pkg = pkg.version_workspace
+                        let root_inherits_workspace_pkg = !pkg.inherited_package_fields.is_empty()
+                            || pkg.version_workspace
                             || pkg.edition_workspace
                             || pkg.rust_version_workspace
-                            || pkg.license_workspace;
+                            || pkg.license_workspace
+                            || pkg.lints_workspace;
                         if ws_has_workspace && root_pkg_workspace.is_some() {
                             diag.push(format!(
                                 "{ws_cargo_rel}: cannot configure both [workspace] and [package].workspace"
@@ -1505,6 +1631,7 @@ impl WorkspaceStore for FsWorkspaceStore {
         // - Record every enclosing ancestor `[workspace]` so callers can test planned and
         //   managed child directories/crates against ancestor `members` & `default-members`.
         if ws_cargo_exists && !norm_ws_root.is_empty() {
+            let child_ws_phys = resolve_physical_path_key_under(&self.repo_root, workspace_root);
             let mut cursor = norm_ws_root.as_str();
             let mut found_nearest_enclosing_ws = false;
             loop {
@@ -1530,16 +1657,25 @@ impl WorkspaceStore for FsWorkspaceStore {
                             break;
                         }
                     }
-                    ExternalWorkspaceCacheEntry::Workspace {
-                        excludes,
-                        literal_members,
-                        member_globs,
-                        member_glob_raws,
-                        default_member_literals,
-                        default_member_glob_raws,
-                        ..
-                    } => {
+                    ExternalWorkspaceCacheEntry::Workspace(ws_data) => {
+                        let ExternalWorkspaceData {
+                            excludes,
+                            literal_members,
+                            member_globs,
+                            member_glob_raws,
+                            default_member_literals,
+                            default_member_globs,
+                            default_member_glob_raws,
+                            unparsed_member_patterns,
+                            unparsed_default_member_patterns,
+                            ..
+                        } = ws_data.as_ref();
                         let anc_ws_root = if parent.is_empty() { "." } else { parent };
+                        let anc_dir = if parent.is_empty() {
+                            self.repo_root.clone()
+                        } else {
+                            self.repo_root.join(parent)
+                        };
                         if let Some(rel_in_anc) = relative_to_workspace(anc_ws_root, &norm_ws_root)
                             && rel_in_anc != "."
                         {
@@ -1567,6 +1703,20 @@ impl WorkspaceStore for FsWorkspaceStore {
                                     "{ws_cargo_rel}: package '{workspace_root}' belongs to enclosing parent workspace '{anc_ws_root}' (not excluded in '{anc_cargo}'); refusing to create a conflicting nested [workspace]"
                                 ));
                             }
+                            let symlink_alias_conflicts = detect_ancestor_symlink_aliases(
+                                &anc_dir,
+                                workspace_root,
+                                &child_ws_phys,
+                                excluded_by_anc,
+                                excludes,
+                                literal_members,
+                                member_globs,
+                                default_member_literals,
+                                default_member_globs,
+                                &ws_cargo_rel,
+                                &mut visit_budget,
+                                &mut diag,
+                            );
                             snap.ancestor_workspaces.push(AncestorWorkspaceObserved {
                                 ancestor_root: anc_ws_root.to_string(),
                                 child_rel_in_ancestor: rel_in_anc,
@@ -1575,6 +1725,10 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 member_globs: member_glob_raws.clone(),
                                 default_member_literals: default_member_literals.clone(),
                                 default_member_globs: default_member_glob_raws.clone(),
+                                unparsed_member_patterns: unparsed_member_patterns.clone(),
+                                unparsed_default_member_patterns: unparsed_default_member_patterns
+                                    .clone(),
+                                symlink_alias_conflicts,
                             });
                         }
                         found_nearest_enclosing_ws = true;
@@ -1752,17 +1906,22 @@ impl WorkspaceStore for FsWorkspaceStore {
                 &literal_members,
             ) {
                 Ok(expansion) => {
-                    for ((raw_pat, hits), dirs) in snap
+                    for (raw_pat, hits) in snap
                         .workspace_default_member_globs
                         .iter()
                         .zip(expansion.raw_hits.iter().copied())
-                        .zip(expansion.matched_dirs_by_glob)
                     {
                         snap.workspace_default_member_glob_raw_hits
                             .insert(raw_pat.clone(), hits);
-                        snap.workspace_default_member_glob_dirs
-                            .insert(raw_pat.clone(), dirs);
                     }
+                    for (dir_rel, glob_idx) in expansion.matched_dir_first_glob {
+                        if let Some(raw_pat) = snap.workspace_default_member_globs.get(glob_idx) {
+                            snap.workspace_default_member_matched_dirs
+                                .insert(dir_rel, raw_pat.clone());
+                        }
+                    }
+                    snap.workspace_default_member_matched_dirs_overflow =
+                        expansion.matched_dirs_overflow;
                     for sym_path in expansion.symlink_conflicts {
                         diag.push(format!(
                             "{ws_cargo_rel}: unsupported symlink '{sym_path}' matching [workspace].default-members glob (Cargo follows symlinks in default-members globs, which Hachi refuses fail-closed)"
@@ -1925,10 +2084,12 @@ impl WorkspaceStore for FsWorkspaceStore {
                     let mut needs_pkg_ws_inherit = false;
                     if let Some(local) = snap.path_dep_crates.get(src_dir) {
                         pkg_workspace = local.package.workspace.clone();
-                        needs_pkg_ws_inherit = local.package.version_workspace
+                        needs_pkg_ws_inherit = !local.package.inherited_package_fields.is_empty()
+                            || local.package.version_workspace
                             || local.package.edition_workspace
                             || local.package.rust_version_workspace
-                            || local.package.license_workspace;
+                            || local.package.license_workspace
+                            || local.package.lints_workspace;
                         for edge in &local.edges {
                             // Cargo ignores dev-dependencies (including target-specific
                             // dev-dependencies) of external non-member path dependencies.
@@ -1970,10 +2131,10 @@ impl WorkspaceStore for FsWorkspaceStore {
                                 };
                                 let mut resolved_inherited: BTreeMap<String, String> =
                                     BTreeMap::new();
-                                if let Some(ExternalWorkspaceCacheEntry::Workspace {
-                                    deps, ..
-                                }) = ext_ws_cache.get(&ext_ws_root)
+                                if let Some(ExternalWorkspaceCacheEntry::Workspace(ws_data)) =
+                                    ext_ws_cache.get(&ext_ws_root)
                                 {
+                                    let deps = &ws_data.deps;
                                     for key in inherited_ws_keys {
                                         match deps.get(&key) {
                                             None => {
@@ -2201,6 +2362,9 @@ fn has_observed_package_fields(pkg: &CratePackageObserved) -> bool {
         || pkg.edition_workspace
         || pkg.rust_version_workspace
         || pkg.license_workspace
+        || !pkg.inherited_package_fields.is_empty()
+        || !pkg.invalid_workspace_fields.is_empty()
+        || pkg.lints_workspace
 }
 
 fn table_like_matches_external_pinned(
@@ -3028,9 +3192,266 @@ fn expand_workspace_member_globs(
     })
 }
 
+/// Resolves a filesystem symlink to its canonical, mount-case-aware target path string.
+///
+/// Works BOTH when the symlink target already exists (via `fs::canonicalize`) AND when it points
+/// to a not-yet-created path underneath an existing directory (via `fs::read_link` + lexical
+/// normalization + canonicalizing the deepest existing ancestor).
+fn resolve_symlink_target_canonical_path(symlink_path: &Path) -> Option<String> {
+    if let Ok(canon) = fs::canonicalize(symlink_path) {
+        let case_insensitive = is_case_insensitive_mount(&canon);
+        let mut s = canon.to_string_lossy().replace('\\', "/");
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        if case_insensitive {
+            s = s.to_lowercase();
+        }
+        return Some(s);
+    }
+
+    let raw_target = fs::read_link(symlink_path).ok()?;
+    let combined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        symlink_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(raw_target)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in combined.components() {
+        match comp {
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(Path::new("/")),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+
+    let mut cur = normalized.as_path();
+    let mut tail_rev: Vec<String> = Vec::new();
+    let canon_anc = loop {
+        match fs::canonicalize(cur) {
+            Ok(canon) => break canon,
+            Err(_) => {
+                let Some(parent) = cur.parent() else {
+                    break cur.to_path_buf();
+                };
+                if parent == cur {
+                    break cur.to_path_buf();
+                }
+                if let Some(name) = cur.file_name() {
+                    tail_rev.push(name.to_string_lossy().into_owned());
+                }
+                cur = parent;
+            }
+        }
+    };
+    let case_insensitive = is_case_insensitive_mount(&canon_anc);
+    let mut joined = canon_anc;
+    for seg in tail_rev.into_iter().rev() {
+        joined.push(seg);
+    }
+    let mut s = joined.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if case_insensitive {
+        s = s.to_lowercase();
+    }
+    Some(s)
+}
+
+/// Walks an enclosing ancestor workspace's non-excluded `members` / `default-members` literal
+/// entries and glob prefixes (bounded by `VisitBudget` and walk limits) to detect any in-repo
+/// symlink along a pattern prefix that resolves into, aliases, or contains `child_ws_phys`.
+#[allow(clippy::too_many_arguments)]
+fn detect_ancestor_symlink_aliases(
+    anc_dir: &Path,
+    child_ws_root: &str,
+    child_ws_phys: &PhysicalPathKey,
+    child_excluded_by_anc: bool,
+    anc_excludes: &[String],
+    anc_literal_members: &[String],
+    anc_member_globs: &[CargoGlob],
+    anc_default_member_literals: &[String],
+    anc_default_member_globs: &[CargoGlob],
+    ws_cargo_rel: &str,
+    visit_budget: &mut VisitBudget,
+    diag: &mut MalformedDiagnostics,
+) -> Vec<String> {
+    if !anc_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut conflicts: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Check literal `[workspace].members` and `[workspace].default-members` entries for
+    //    any symlink component resolving into/aliasing/containing `child_ws_phys`.
+    for lit in anc_literal_members
+        .iter()
+        .chain(anc_default_member_literals.iter())
+    {
+        if lit == "." {
+            continue;
+        }
+        if let Some(sym_rel) = first_symlink_component_in_dir(anc_dir, lit, false) {
+            let sym_path = anc_dir.join(&sym_rel);
+            if let Some(sym_canon) = resolve_symlink_target_canonical_path(&sym_path)
+                && managed_crate_paths_overlap_normalized(&sym_canon, &child_ws_phys.canonical_path)
+            {
+                conflicts.insert(format!(
+                    "symlink '{sym_rel}' along literal pattern '{lit}' aliases child workspace '{child_ws_root}'"
+                ));
+            }
+        }
+    }
+
+    if anc_member_globs.is_empty() && anc_default_member_globs.is_empty() {
+        return conflicts.into_iter().collect();
+    }
+
+    // 2. Bounded prefix walk across non-excluded ancestor `members` and `default-members` globs.
+    let mut stack: Vec<(PathBuf, Vec<String>, usize)> =
+        vec![(anc_dir.to_path_buf(), Vec::new(), 0)];
+    let mut visited_dirs = 0usize;
+    let mut visited_entries = 0usize;
+
+    while let Some((dir_path, rel_segs, depth)) = stack.pop() {
+        if depth > MAX_GLOB_DEPTH {
+            if !child_excluded_by_anc {
+                conflicts.insert(format!(
+                    "ancestor glob symlink prefix walk exceeded maximum depth ({MAX_GLOB_DEPTH})"
+                ));
+            }
+            break;
+        }
+        visited_dirs += 1;
+        if visited_dirs > MAX_GLOB_WALK_DIRS {
+            if !child_excluded_by_anc {
+                conflicts.insert(format!(
+                    "ancestor glob symlink prefix walk exceeded maximum visited directories ({MAX_GLOB_WALK_DIRS})"
+                ));
+            }
+            break;
+        }
+        if !visit_budget.try_claim(ws_cargo_rel, diag) {
+            if !child_excluded_by_anc {
+                conflicts.insert(
+                    "ancestor glob symlink prefix walk exceeded global manifest visit limit"
+                        .to_string(),
+                );
+            }
+            break;
+        }
+        let Ok(read_dir) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+        for entry_res in read_dir {
+            visited_entries += 1;
+            if visited_entries > MAX_GLOB_ENTRIES {
+                if !child_excluded_by_anc {
+                    conflicts.insert(format!(
+                        "ancestor glob symlink prefix walk exceeded maximum visited entries ({MAX_GLOB_ENTRIES})"
+                    ));
+                }
+                return conflicts.into_iter().collect();
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == ".git" {
+                continue;
+            }
+            entries.push((name, entry.path(), file_type));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, child_path, file_type) in entries.into_iter().rev() {
+            let mut child_segs = rel_segs.clone();
+            child_segs.push(name);
+            let seg_refs: Vec<&str> = child_segs.iter().map(String::as_str).collect();
+            let child_rel = child_segs.join("/");
+
+            let excluded_in_anc =
+                is_excluded_path_with_literals(&child_rel, anc_excludes, anc_literal_members);
+            let member_glob_hits_or_prefixes = anc_member_globs
+                .iter()
+                .any(|g| g.matches_entry(&seg_refs, true) || g.can_match_descendant(&seg_refs));
+            let default_glob_hits_or_prefixes = anc_default_member_globs
+                .iter()
+                .any(|g| g.matches_entry(&seg_refs, true) || g.can_match_descendant(&seg_refs));
+
+            if file_type.is_symlink() {
+                let active_member_sym = !excluded_in_anc && member_glob_hits_or_prefixes;
+                let active_default_sym = default_glob_hits_or_prefixes
+                    && !(excluded_in_anc && member_glob_hits_or_prefixes);
+                if (active_member_sym || active_default_sym)
+                    && let Some(sym_canon) = resolve_symlink_target_canonical_path(&child_path)
+                    && managed_crate_paths_overlap_normalized(
+                        &sym_canon,
+                        &child_ws_phys.canonical_path,
+                    )
+                {
+                    conflicts.insert(format!(
+                        "symlink '{child_rel}' aliases child workspace '{child_ws_root}' along ancestor glob prefix"
+                    ));
+                }
+                continue;
+            }
+
+            if !file_type.is_dir() {
+                continue;
+            }
+
+            // Never descend into the child workspace directory itself here; direct child
+            // captures are validated directly against `child_rel_in_ancestor` paths.
+            if let Ok(canon_child) = fs::canonicalize(&child_path) {
+                let case_insensitive = is_case_insensitive_mount(&canon_child);
+                let mut child_str = canon_child.to_string_lossy().replace('\\', "/");
+                while child_str.len() > 1 && child_str.ends_with('/') {
+                    child_str.pop();
+                }
+                if case_insensitive {
+                    child_str = child_str.to_lowercase();
+                }
+                if child_str == child_ws_phys.canonical_path {
+                    continue;
+                }
+            }
+
+            let has_literal_descendant = anc_literal_members
+                .iter()
+                .any(|lit| lit != &child_rel && path_starts_with_rel(lit, &child_rel));
+            let can_descend_member = (!excluded_in_anc || has_literal_descendant)
+                && anc_member_globs
+                    .iter()
+                    .any(|g| g.can_match_descendant(&seg_refs));
+            let can_descend_default = anc_default_member_globs
+                .iter()
+                .any(|g| g.can_match_descendant(&seg_refs));
+            if can_descend_member || can_descend_default {
+                stack.push((child_path, child_segs, depth + 1));
+            }
+        }
+    }
+
+    conflicts.into_iter().collect()
+}
+
 /// Deterministically expands `[workspace].default-members` globs using the same bounded walk
-/// limits, recording raw filesystem hits and matched directories per glob while explicitly
-/// refusing matching or prefix symlinks fail-closed.
+/// limits, counting raw filesystem hits per glob and deduplicating matched directories across
+/// all globs (zero per-glob path clones) while refusing matching or prefix symlinks fail-closed.
 fn expand_workspace_default_member_globs(
     ws_dir: &Path,
     default_member_globs: &[CargoGlob],
@@ -3041,13 +3462,14 @@ fn expand_workspace_default_member_globs(
     let mut raw_hits = vec![0usize; default_member_globs.len()];
     if !ws_dir.is_dir() {
         return Ok(DefaultMembersGlobExpansion {
-            matched_dirs_by_glob: vec![Vec::new(); default_member_globs.len()],
+            matched_dir_first_glob: BTreeMap::new(),
+            matched_dirs_overflow: 0,
             symlink_conflicts: Vec::new(),
             raw_hits,
         });
     }
-    let mut matched_dirs_sets: Vec<BTreeSet<String>> =
-        vec![BTreeSet::new(); default_member_globs.len()];
+    let mut matched_dir_first_glob: BTreeMap<String, usize> = BTreeMap::new();
+    let mut matched_dirs_overflow = 0usize;
     let mut symlink_conflicts = BTreeSet::new();
     let mut stack: Vec<(PathBuf, Vec<String>, usize)> = vec![(ws_dir.to_path_buf(), Vec::new(), 0)];
     let mut visited_dirs = 0usize;
@@ -3116,12 +3538,22 @@ fn expand_workspace_default_member_globs(
             }
 
             let is_dir = file_type.is_dir();
+            let mut first_matching_glob: Option<usize> = None;
             for (idx, g) in default_member_globs.iter().enumerate() {
                 if g.matches_entry(&seg_refs, is_dir) {
                     raw_hits[idx] += 1;
-                    if is_dir {
-                        matched_dirs_sets[idx].insert(child_rel.clone());
+                    if is_dir && first_matching_glob.is_none() {
+                        first_matching_glob = Some(idx);
                     }
+                }
+            }
+            if let Some(first_idx) = first_matching_glob
+                && !matched_dir_first_glob.contains_key(&child_rel)
+            {
+                if matched_dir_first_glob.len() < MAX_IMPLICIT_MEMBERS {
+                    matched_dir_first_glob.insert(child_rel, first_idx);
+                } else {
+                    matched_dirs_overflow = matched_dirs_overflow.saturating_add(1);
                 }
             }
             if is_dir
@@ -3135,10 +3567,8 @@ fn expand_workspace_default_member_globs(
     }
 
     Ok(DefaultMembersGlobExpansion {
-        matched_dirs_by_glob: matched_dirs_sets
-            .into_iter()
-            .map(|s| s.into_iter().collect())
-            .collect(),
+        matched_dir_first_glob,
+        matched_dirs_overflow,
         symlink_conflicts: symlink_conflicts.into_iter().collect(),
         raw_hits,
     })
@@ -3154,7 +3584,7 @@ fn parse_crate_package_and_edges_checked(
     Vec<String>,
 ) {
     let mut errors = Vec::new();
-    let (has_package, pkg_obs) = match manifest_package_section(table) {
+    let (has_package, mut pkg_obs) = match manifest_package_section(table) {
         PackageSection::None => (false, CratePackageObserved::default()),
         PackageSection::DuplicateBoth => {
             errors.push(format!(
@@ -3167,14 +3597,20 @@ fn parse_crate_package_and_edges_checked(
             (false, CratePackageObserved::default())
         }
         PackageSection::Valid(pkg) => {
-            let inherits = |key: &str| {
-                pkg.get(key)
-                    .and_then(toml::Value::as_table)
-                    .and_then(|t| t.get("workspace"))
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false)
-            };
-            let edition_workspace = inherits("edition");
+            let mut inherited_package_fields = BTreeSet::new();
+            let mut invalid_workspace_fields = Vec::new();
+            for &field in CARGO_INHERITABLE_PACKAGE_FIELDS {
+                if let Some(tbl) = pkg.get(field).and_then(toml::Value::as_table)
+                    && let Some(ws_flag) = tbl.get("workspace")
+                {
+                    if ws_flag == &toml::Value::Boolean(true) && tbl.len() == 1 {
+                        inherited_package_fields.insert(field.to_string());
+                    } else {
+                        invalid_workspace_fields.push(field.to_string());
+                    }
+                }
+            }
+            let edition_workspace = inherited_package_fields.contains("edition");
             let (edition, invalid_edition) = if edition_workspace {
                 (None, false)
             } else {
@@ -3194,6 +3630,9 @@ fn parse_crate_package_and_edges_checked(
                     None
                 }
             };
+            let version_workspace = inherited_package_fields.contains("version");
+            let rust_version_workspace = inherited_package_fields.contains("rust-version");
+            let license_workspace = inherited_package_fields.contains("license");
             (
                 true,
                 CratePackageObserved {
@@ -3208,14 +3647,34 @@ fn parse_crate_package_and_edges_checked(
                         .and_then(toml::Value::as_str)
                         .map(str::to_string),
                     workspace,
-                    version_workspace: inherits("version"),
+                    version_workspace,
                     edition_workspace,
-                    rust_version_workspace: inherits("rust-version"),
-                    license_workspace: inherits("license"),
+                    rust_version_workspace,
+                    license_workspace,
+                    inherited_package_fields,
+                    invalid_workspace_fields,
+                    lints_workspace: false,
                 },
             )
         }
     };
+
+    if has_package && let Some(lints_val) = table.get("lints") {
+        match lints_val.as_table() {
+            Some(lints_tbl) => {
+                if let Some(ws_flag) = lints_tbl.get("workspace") {
+                    if ws_flag == &toml::Value::Boolean(true) {
+                        pkg_obs.lints_workspace = true;
+                    } else {
+                        pkg_obs.invalid_workspace_fields.push("lints".to_string());
+                    }
+                }
+            }
+            None => {
+                errors.push(format!("{cargo_rel}: [lints] must be a TOML table"));
+            }
+        }
+    }
 
     let mut edges = Vec::new();
     collect_dep_sections(table, None, &mut edges);
@@ -3468,6 +3927,8 @@ struct RawBlocksLock {
 struct RawLockedBlock {
     id: String,
     version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    manifest_sha256: String,
     target: String,
     workspace_root: String,
     slot: String,
@@ -3532,6 +3993,7 @@ impl RawBlocksLock {
                 RawLockedBlock {
                     id: v.id.clone(),
                     version: v.version.clone(),
+                    manifest_sha256: v.manifest_sha256.clone(),
                     target: v.target.clone(),
                     workspace_root: v.workspace_root.clone(),
                     slot: v.slot.clone(),
@@ -3612,6 +4074,7 @@ impl RawBlocksLock {
                 LockedBlock {
                     id: v.id,
                     version: v.version,
+                    manifest_sha256: v.manifest_sha256,
                     target: v.target,
                     workspace_root: v.workspace_root,
                     slot: v.slot,
@@ -4458,16 +4921,37 @@ owns_external = [
         let store = FsWorkspaceStore::new(&repo);
         let snap = store.inspect_workspace_wiring("sdk").unwrap();
         assert!(
+            snap.malformed_manifests.iter().any(|m| m
+                .starts_with("workspace manifest visit limit (4096) exceeded while inspecting '")),
+            "failed visits must trip global visit limit with reason before path: {:?}",
             snap.malformed_manifests
-                .iter()
-                .any(|m| m.contains("global attempted-visit cap")),
-            "failed visits must trip global attempted-visit cap: len={}",
-            snap.malformed_manifests.len()
         );
         assert!(
             snap.malformed_manifests.len() <= MAX_TOTAL_MANIFEST_VISITS + 2,
             "diagnostics must stay bounded by global visit cap, got {}",
             snap.malformed_manifests.len()
+        );
+
+        // Long workspace path (>512 bytes) MUST keep the visit-limit reason prefix intact before
+        // any path truncation!
+        let mut long_budget = VisitBudget::new(MAX_TOTAL_MANIFEST_VISITS);
+        long_budget.attempted = MAX_TOTAL_MANIFEST_VISITS;
+        let mut long_diag = MalformedDiagnostics::default();
+        let long_path = format!("{}/Cargo.toml", "deep_segment/".repeat(50));
+        assert!(long_path.len() > MAX_SINGLE_WORKSPACE_DIAG_BYTES);
+        assert!(!long_budget.try_claim(&long_path, &mut long_diag));
+        let msgs = long_diag.into_vec();
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            msgs[0]
+                .starts_with("workspace manifest visit limit (4096) exceeded while inspecting '"),
+            "visit-limit reason must precede truncated path, got: {}",
+            msgs[0]
+        );
+        assert!(
+            msgs[0].len() <= MAX_SINGLE_WORKSPACE_DIAG_BYTES,
+            "diagnostic must remain within single-diag cap: {}",
+            msgs[0].len()
         );
 
         let _ = std::fs::remove_dir_all(&repo);
