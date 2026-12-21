@@ -378,7 +378,7 @@ pub fn tool_definitions(offline: bool) -> Value {
         },
         {
             "name": "hachi_blocks_install",
-            "description": "Preview-only building-block installer returning a verified hachi.change_plan/v1 bound to live snapshot_id and contract_fingerprint. Apply exclusively through transactional hachi_apply_plan.",
+            "description": "Preview-only building-block installer returning a verified hachi.change_plan/v1 bound to live snapshot_id, contract_fingerprint, and plan_sha256. Apply exclusively through transactional hachi_apply_plan.",
             "annotations": local,
             "inputSchema": {
                 "type": "object",
@@ -393,12 +393,30 @@ pub fn tool_definitions(offline: bool) -> Value {
                     "reference_source": {
                         "type": "string",
                         "enum": ["git-rev", "version"],
-                        "description": "Reference pin source style ('git-rev' or 'version'). Omit to preserve the locked source on reapply (defaults to 'git-rev' on fresh install); pass explicitly to select or migrate the source."
+                        "description": "Reference pin source style ('git-rev' or 'version'). Applies to the requested block and any newly installed transitive reference dependencies; already-installed transitive dependencies and coordinated sibling rows preserve their locked source. Omit to preserve the locked source on reapply (defaults to 'git-rev' on fresh install); pass explicitly to select or migrate the source."
                     },
-                    "reference_git_url": {"type": "string", "minLength": 1},
-                    "features": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "reference_git_url": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Alternate Cargo Git URL override scoped strictly to the requested block (never propagated to transitive dependencies or coordinated sibling rows)."
+                    },
+                    "features": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Cargo optional features declared in [reference] enabled strictly on the requested block in reference mode (never propagated to transitive dependencies or coordinated sibling rows)."
+                    },
                     "msrv": {"type": "string", "minLength": 1},
                     "licenses": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                    "coordinate_upgrades": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt into atomically upgrading stale retained lock rows across all workspace roots whose active catalog manifest has a strictly newer SemVer version (new > locked), preserving each coordinated row's target, workspace_root, mode, features, and source pin."
+                    },
+                    "plan_sha256": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional expected plan_sha256 digest; fails closed with plan_sha256_mismatch if the computed plan differs or widened."
+                    },
                     "extra_catalogs": {"type": "array", "items": {"type": "string", "minLength": 1}},
                     "cache_dirs": {"type": "array", "items": {"type": "string", "minLength": 1}}
                 }
@@ -546,13 +564,16 @@ fn blocks_output_schema(name: &str) -> Value {
                 "expected_contract_fingerprint": {"type": "string"},
                 "replayable": {"type": "boolean"},
                 "catalog_snapshot": {"type": "string"},
+                "plan_sha256": {"type": "string"},
                 "target": {"type": "string"},
                 "workspace_root": {"type": "string"},
                 "requested_block": {"type": "string"},
+                "coordinated_lock_keys": {"type": "array"},
                 "resolved_packages": {"type": "array"},
                 "summary": {"type": "object"},
                 "conflicts": {"type": "array"},
                 "warnings": {"type": "array"},
+                "read_preconditions": {"type": "array"},
                 "operations": {"type": "array"},
             }),
             &[
@@ -563,9 +584,11 @@ fn blocks_output_schema(name: &str) -> Value {
                 "expected_contract_fingerprint",
                 "replayable",
                 "catalog_snapshot",
+                "plan_sha256",
                 "target",
                 "workspace_root",
                 "requested_block",
+                "coordinated_lock_keys",
                 "resolved_packages",
                 "summary",
                 "conflicts",

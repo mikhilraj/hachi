@@ -6,7 +6,9 @@ use std::io::Read;
 use std::sync::atomic::AtomicBool;
 
 use catalog_application::apply::{self as application, Journal, Repository, Request};
-use catalog_domain::changes::{Action, Constraint, Edit, Operation, Revision};
+use catalog_domain::changes::{
+    Action, Constraint, Edit, Operation, ReadPrecondition, ReadPreconditionKind, Revision,
+};
 
 fn read(dir: &Dir, name: &str) -> Result<Option<Vec<u8>>> {
     match dir.kind(name)? {
@@ -48,6 +50,216 @@ fn operation(op: &Value) -> Operation<'_> {
     }
 }
 
+fn read_precondition(entry: &Value) -> ReadPrecondition<'_> {
+    if !entry.is_object() {
+        return ReadPrecondition {
+            raw_path: None,
+            kind: ReadPreconditionKind::Invalid,
+        };
+    }
+    let raw_path = entry.get("path").and_then(Value::as_str);
+    let kind = match entry.get("kind").and_then(Value::as_str) {
+        Some("exact_sha256") => ReadPreconditionKind::ExactSha256(constraint(entry.get("sha256"))),
+        Some("exists_regular_file") => {
+            if entry.get("sha256").is_some_and(|v| !v.is_null()) {
+                ReadPreconditionKind::Invalid
+            } else {
+                ReadPreconditionKind::ExistsRegularFile
+            }
+        }
+        _ => ReadPreconditionKind::Invalid,
+    };
+    ReadPrecondition { raw_path, kind }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn push_len_prefixed(out: &mut String, value: &str) {
+    out.push_str(&value.len().to_string());
+    out.push(':');
+    out.push_str(value);
+    out.push('\n');
+}
+
+fn is_blocks_plan(plan: &Value) -> bool {
+    plan.get("plan_sha256").is_some()
+        || plan.get("catalog_snapshot").is_some()
+        || plan.get("requested_block").is_some()
+        || plan.get("resolved_packages").is_some()
+        || plan.get("coordinated_lock_keys").is_some()
+}
+
+fn verify_blocks_plan_sha256(plan: &Value) -> std::result::Result<(), String> {
+    let expected = plan
+        .get("plan_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing or invalid plan_sha256 on blocks change plan".to_string())?;
+    if !is_sha256_hex(expected) {
+        return Err(format!("invalid plan_sha256 digest '{expected}'"));
+    }
+    if let Some(conflicts) = plan.get("conflicts") {
+        let Some(arr) = conflicts.as_array() else {
+            return Err("plan.conflicts must be an array".into());
+        };
+        if !arr.is_empty() {
+            return Err(format!(
+                "refusing to apply blocks plan containing {} unresolved conflict(s)",
+                arr.len()
+            ));
+        }
+    }
+
+    fn req_str<'a>(obj: &'a Value, key: &str, ctx: &str) -> std::result::Result<&'a str, String> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing or non-string field '{key}' in {ctx}"))
+    }
+    fn opt_str<'a>(
+        obj: &'a Value,
+        key: &str,
+        ctx: &str,
+    ) -> std::result::Result<Option<&'a str>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(format!("field '{key}' in {ctx} must be string or null")),
+        }
+    }
+
+    let mut out = String::from("hachi.blocks.plan/v1\n");
+    push_len_prefixed(&mut out, req_str(plan, "target", "plan")?);
+    push_len_prefixed(&mut out, req_str(plan, "workspace_root", "plan")?);
+    push_len_prefixed(&mut out, req_str(plan, "requested_block", "plan")?);
+    push_len_prefixed(&mut out, req_str(plan, "catalog_snapshot", "plan")?);
+
+    let coords = plan
+        .get("coordinated_lock_keys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing or non-array field 'coordinated_lock_keys' in plan".to_string())?;
+    out.push_str(&format!("coordinated:{}\n", coords.len()));
+    for item in coords {
+        let key = item
+            .as_str()
+            .ok_or_else(|| "non-string entry in plan.coordinated_lock_keys".to_string())?;
+        push_len_prefixed(&mut out, key);
+    }
+
+    let pkgs = plan
+        .get("resolved_packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing or non-array field 'resolved_packages' in plan".to_string())?;
+    out.push_str(&format!("packages:{}\n", pkgs.len()));
+    for pkg in pkgs {
+        push_len_prefixed(&mut out, req_str(pkg, "target", "resolved_packages[]")?);
+        push_len_prefixed(
+            &mut out,
+            req_str(pkg, "workspace_root", "resolved_packages[]")?,
+        );
+        push_len_prefixed(&mut out, req_str(pkg, "block_id", "resolved_packages[]")?);
+        push_len_prefixed(&mut out, req_str(pkg, "version", "resolved_packages[]")?);
+        push_len_prefixed(&mut out, req_str(pkg, "mode", "resolved_packages[]")?);
+        push_len_prefixed(&mut out, req_str(pkg, "slot", "resolved_packages[]")?);
+        let used_kernel = pkg
+            .get("used_kernel_port")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                "missing or non-boolean field 'used_kernel_port' in resolved_packages[]".to_string()
+            })?;
+        push_len_prefixed(&mut out, if used_kernel { "1" } else { "0" });
+        push_len_prefixed(&mut out, req_str(pkg, "repo", "resolved_packages[]")?);
+        push_len_prefixed(&mut out, req_str(pkg, "rev", "resolved_packages[]")?);
+        push_len_prefixed(
+            &mut out,
+            req_str(pkg, "distribution_tree_sha256", "resolved_packages[]")?,
+        );
+        push_len_prefixed(
+            &mut out,
+            opt_str(pkg, "package_name", "resolved_packages[]")?.unwrap_or(""),
+        );
+        let feats = pkg
+            .get("features")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                "missing or non-array field 'features' in resolved_packages[]".to_string()
+            })?;
+        out.push_str(&format!("features:{}\n", feats.len()));
+        for feat in feats {
+            let f = feat
+                .as_str()
+                .ok_or_else(|| "non-string entry in resolved_packages[].features".to_string())?;
+            push_len_prefixed(&mut out, f);
+        }
+    }
+
+    let ops = plan
+        .get("operations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing or non-array field 'operations' in plan".to_string())?;
+    out.push_str(&format!("operations:{}\n", ops.len()));
+    for op in ops {
+        push_len_prefixed(&mut out, req_str(op, "path", "operations[]")?);
+        push_len_prefixed(&mut out, req_str(op, "action", "operations[]")?);
+        push_len_prefixed(&mut out, req_str(op, "owner_target", "operations[]")?);
+        push_len_prefixed(
+            &mut out,
+            opt_str(op, "pre_sha256", "operations[]")?.unwrap_or("<none>"),
+        );
+        push_len_prefixed(
+            &mut out,
+            opt_str(op, "base_sha256", "operations[]")?.unwrap_or("<none>"),
+        );
+        push_len_prefixed(&mut out, req_str(op, "post_sha256", "operations[]")?);
+    }
+
+    let read_pre_slice: &[Value] = match plan.get("read_preconditions") {
+        None => &[],
+        Some(Value::Array(arr)) => arr.as_slice(),
+        Some(_) => return Err("plan.read_preconditions must be an array".into()),
+    };
+    out.push_str(&format!("read_preconditions:{}\n", read_pre_slice.len()));
+    for pre in read_pre_slice {
+        if !pre.is_object() {
+            return Err("entry in plan.read_preconditions must be an object".into());
+        }
+        push_len_prefixed(&mut out, req_str(pre, "path", "read_preconditions[]")?);
+        let kind = req_str(pre, "kind", "read_preconditions[]")?;
+        match kind {
+            "exact_sha256" => {
+                let sha = req_str(pre, "sha256", "read_preconditions[]")?;
+                if !is_sha256_hex(sha) {
+                    return Err(format!(
+                        "invalid sha256 '{sha}' in read_preconditions[] exact_sha256"
+                    ));
+                }
+                push_len_prefixed(&mut out, "exact_sha256");
+                push_len_prefixed(&mut out, sha);
+            }
+            "exists_regular_file" => {
+                if pre.get("sha256").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "read_preconditions[] exists_regular_file must not specify sha256".into(),
+                    );
+                }
+                push_len_prefixed(&mut out, "exists_regular_file");
+                push_len_prefixed(&mut out, "<none>");
+            }
+            other => {
+                return Err(format!("invalid read_preconditions[] kind '{other}'"));
+            }
+        }
+    }
+
+    let computed = sha256_hex(out.as_bytes());
+    if computed != expected {
+        return Err(format!(
+            "plan_sha256 mismatch: expected '{expected}', computed '{computed}' (saved plan integrity check failed)"
+        ));
+    }
+    Ok(())
+}
+
 struct Held<'a>(&'a Dir);
 impl Repository for Held<'_> {
     fn check_cancelled(&self) -> Result<()> {
@@ -75,6 +287,27 @@ impl Repository for Held<'_> {
             }
         }
         read(&parent, name)
+    }
+    fn exists_regular_file(&self, path: &str) -> Result<bool> {
+        let parts = path_components(path);
+        let (name, parents) = parts.split_last().unwrap();
+        let mut parent = self.0.try_clone()?;
+        for part in parents {
+            match parent.kind(part)? {
+                None => return Ok(false),
+                Some(EntryKind::Dir) => {
+                    parent = parent
+                        .open_dir(part)?
+                        .ok_or_else(|| invalid("parent changed"))?
+                }
+                _ => return Err(invalid("expected a directory without symlinks")),
+            }
+        }
+        match parent.kind(name)? {
+            None => Ok(false),
+            Some(EntryKind::File) => Ok(true),
+            _ => Err(invalid("expected a regular file")),
+        }
     }
 }
 
@@ -299,16 +532,30 @@ pub(super) fn run(
         expected_in_plan: constraint(plan.get(expected)),
         expected_by_caller: constraint(args.get(expected)),
     };
+    let (read_pre_values, mut plan_integrity_error): (&[Value], Option<String>) =
+        match plan.get("read_preconditions") {
+            None => (&[], None),
+            Some(Value::Array(arr)) => (arr.as_slice(), None),
+            Some(_) => (&[], Some("plan.read_preconditions must be an array".into())),
+        };
+    if plan_integrity_error.is_none()
+        && is_blocks_plan(plan)
+        && let Err(err) = verify_blocks_plan_sha256(plan)
+    {
+        plan_integrity_error = Some(err);
+    }
     let request = Request {
         approved,
         replayable: plan["idempotent"] == true || plan["replayable"] == true,
         snapshot: revision("snapshot_id", "expected_snapshot_id"),
         contract: revision("contract_fingerprint", "expected_contract_fingerprint"),
+        plan_integrity_error,
     };
     let prepared = application::preflight(
         &Held(&root),
         request,
         ops.iter().map(operation),
+        read_pre_values.iter().map(read_precondition),
         &graph.snapshot_id,
         &graph.contract_fingerprint,
     )?;
@@ -368,5 +615,97 @@ mod tests {
         assert!(prepare(&dir, std::slice::from_ref(&edit), false).is_err());
         edit["base_sha256"] = edit["expected_sha256"].clone();
         assert!(prepare(&dir, &[edit], false).is_ok());
+    }
+
+    #[test]
+    fn read_preconditions_check_exact_sha_regular_file_existence_and_symlinks() {
+        let dir = Dir::open(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let cargo_hash = hash(include_str!("../../Cargo.toml"));
+        let good = [
+            json!({"path":"Cargo.toml","kind":"exact_sha256","sha256":cargo_hash}),
+            json!({"path":"src/lib.rs","kind":"exists_regular_file"}),
+        ];
+        assert!(
+            application::verify_read_preconditions(&Held(&dir), good.iter().map(read_precondition))
+                .is_ok()
+        );
+
+        let wrong_sha =
+            [json!({"path":"Cargo.toml","kind":"exact_sha256","sha256":"0".repeat(64)})];
+        assert!(
+            application::verify_read_preconditions(
+                &Held(&dir),
+                wrong_sha.iter().map(read_precondition)
+            )
+            .is_err()
+        );
+
+        let missing = [json!({"path":"src/does-not-exist.rs","kind":"exists_regular_file"})];
+        assert!(
+            application::verify_read_preconditions(
+                &Held(&dir),
+                missing.iter().map(read_precondition)
+            )
+            .is_err()
+        );
+
+        let dir_target = [json!({"path":"src","kind":"exists_regular_file"})];
+        assert!(
+            application::verify_read_preconditions(
+                &Held(&dir),
+                dir_target.iter().map(read_precondition)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn blocks_plan_sha256_detects_tampered_read_preconditions_or_missing_digest() {
+        let mut payload = String::from("hachi.blocks.plan/v1\n");
+        for field in ["rust-sdk", "sdk", "test-obs", "snap"] {
+            push_len_prefixed(&mut payload, field);
+        }
+        payload.push_str("coordinated:0\npackages:0\noperations:0\nread_preconditions:1\n");
+        push_len_prefixed(&mut payload, "runtime/Cargo.toml");
+        push_len_prefixed(&mut payload, "exact_sha256");
+        let sha_a = "a".repeat(64);
+        push_len_prefixed(&mut payload, &sha_a);
+        let plan_sha = sha256_hex(payload.as_bytes());
+
+        let valid_plan = json!({
+            "schema_version": "hachi.change_plan/v1",
+            "target": "rust-sdk",
+            "workspace_root": "sdk",
+            "requested_block": "test-obs",
+            "catalog_snapshot": "snap",
+            "coordinated_lock_keys": [],
+            "resolved_packages": [],
+            "operations": [],
+            "conflicts": [],
+            "read_preconditions": [
+                {"path": "runtime/Cargo.toml", "kind": "exact_sha256", "sha256": sha_a}
+            ],
+            "plan_sha256": plan_sha,
+        });
+        assert!(verify_blocks_plan_sha256(&valid_plan).is_ok());
+
+        let mut stripped_pre = valid_plan.clone();
+        stripped_pre
+            .as_object_mut()
+            .unwrap()
+            .remove("read_preconditions");
+        assert!(verify_blocks_plan_sha256(&stripped_pre).is_err());
+
+        let mut mutated_sha = valid_plan.clone();
+        mutated_sha["read_preconditions"][0]["sha256"] = json!("b".repeat(64));
+        assert!(verify_blocks_plan_sha256(&mutated_sha).is_err());
+
+        let mut missing_digest = valid_plan;
+        missing_digest
+            .as_object_mut()
+            .unwrap()
+            .remove("plan_sha256");
+        assert!(is_blocks_plan(&missing_digest));
+        assert!(verify_blocks_plan_sha256(&missing_digest).is_err());
     }
 }

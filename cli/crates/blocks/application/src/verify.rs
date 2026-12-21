@@ -6,29 +6,21 @@
 //! authoritative catalog manifest.
 
 use crate::install::verify_block_integrity;
-use crate::kernel::{
-    CANONICAL_KERNEL_DIR, CANONICAL_KERNEL_PKG, KernelPortDecision, evaluate_kernel_port_for_block,
-    normalize_joined_rel_path,
-};
+use crate::kernel::normalize_joined_rel_path;
 use crate::ports::{
     CatalogStore, CrateDepKind, CrateDepObserved, DigestPort, PhysicalPathKey,
     WorkspacePackageFields, WorkspaceStore, WorkspaceWiringSnapshot,
 };
+use crate::validation::format_dep_edge;
 use crate::validation::{
-    ExpectedReferencePin, LockOwnership, canonical_infra_dep_edges, derive_expected_members,
-    extract_planned_dirs_and_files, format_dep_edge, is_canonical_local_workspace_dep,
-    is_supported_generated_edition, is_valid_sha256_hex, resolve_expected_notice_sha256,
-    validate_all_workspace_inheritance, validate_all_workspace_package_collisions,
-    validate_cargo_git_url, validate_copy_mode_no_stale_external_pin,
-    validate_effective_workspace_msrv, validate_enclosing_ancestor_workspace_captures_scoped,
-    validate_generated_crate_file_mappings, validate_incompatible_external_owners,
-    validate_kernel_reuse_no_duplicate_local_domain, validate_local_workspace_dep,
-    validate_lock_managed_path_overlaps, validate_lock_row_identity_against_manifest,
-    validate_managed_package_name_collisions, validate_missing_workspace_dependencies,
-    validate_owner_registry_conflicts, validate_reference_crate_edges,
-    validate_reference_workspace_dep, validate_row_transitive_requires,
-    validate_unmatched_workspace_member_globs, validate_workspace_default_members,
-    validate_workspace_package_edition,
+    LockOwnership, RowWiringScope, canonical_infra_dep_edges, derive_expected_members,
+    extract_planned_dirs_and_files, is_valid_sha256_hex, validate_all_workspace_inheritance,
+    validate_all_workspace_package_collisions,
+    validate_enclosing_ancestor_workspace_captures_scoped, validate_lock_managed_path_overlaps,
+    validate_lock_row_identity_against_manifest, validate_lock_row_mode_and_reference_structure,
+    validate_lock_row_structural_wiring, validate_missing_workspace_dependencies,
+    validate_row_transitive_requires, validate_unmatched_workspace_member_globs,
+    validate_workspace_default_members, validate_workspace_package_edition,
 };
 use blocks_domain::model::{
     BlockManifest, CopyMapping, CopySource, InstallMode, LockedBlock, WorkspaceLocalView,
@@ -224,6 +216,9 @@ pub fn verify_workspace_with_options(
                         "unbound_manifest_digest: blocks.lock.toml entry '{lock_key}' is missing manifest_sha256"
                     ));
                 }
+                for (_, msg) in validate_lock_row_mode_and_reference_structure(lock_key, locked) {
+                    wiring_issues.push(msg);
+                }
                 (false, Some(err), None)
             }
         };
@@ -262,13 +257,23 @@ pub fn verify_workspace_with_options(
                     f.path, locked.id, f.base_sha256
                 ));
             }
+            if let Some(actual) = f.actual_sha256.as_deref()
+                && !actual.is_empty()
+                && !is_valid_sha256_hex(actual)
+            {
+                wiring_issues.push(format!(
+                    "blocks.lock.toml file '{}' for '{}' has invalid actual_sha256 '{actual}'",
+                    f.path, locked.id
+                ));
+            }
+            let norm_path = normalize_repo_rel_path(&f.path);
             if locked_by_path
-                .insert(f.path.clone(), f.base_sha256.clone())
+                .insert(norm_path.clone(), f.base_sha256.clone())
                 .is_some()
             {
                 wiring_issues.push(format!(
-                    "blocks.lock.toml contains duplicate managed file entry '{}' for '{}'",
-                    f.path, locked.id
+                    "blocks.lock.toml contains duplicate managed file entry '{norm_path}' for '{}'",
+                    locked.id
                 ));
             }
         }
@@ -679,7 +684,7 @@ fn expected_rendered_mapping_sha(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_live_workspace_wiring(
+pub(crate) fn verify_live_workspace_wiring(
     locked: &LockedBlock,
     manifest_opt: Option<&BlockManifest>,
     workspace: &impl WorkspaceStore,
@@ -694,7 +699,6 @@ fn verify_live_workspace_wiring(
 ) -> Result<()> {
     let ws_root_owned = normalize_workspace_root(&locked.workspace_root);
     let ws_root = ws_root_owned.as_str();
-    let ws_cargo = join_workspace_rel_path(ws_root, "Cargo.toml");
     let slot = manifest_opt
         .map(|m| m.slot_for_target(&locked.target))
         .unwrap_or_else(|| locked.slot.clone());
@@ -791,18 +795,6 @@ fn verify_live_workspace_wiring(
         }
     }
 
-    if let Some(manifest) = manifest_opt {
-        for (_, _, message) in validate_generated_crate_file_mappings(
-            ws_root,
-            manifest,
-            &slot,
-            locked.mode,
-            locked.used_kernel_port,
-        ) {
-            wiring_issues.push(message);
-        }
-    }
-
     let has_generated_domain = manifest_opt
         .map(|m| !locked.used_kernel_port && !m.port_copy_files.is_empty())
         .unwrap_or(!locked.used_kernel_port);
@@ -810,9 +802,6 @@ fn verify_live_workspace_wiring(
     let domain_pkg = BlockManifest::rust_package_name(&slot, "domain");
     let owner_path = format!("crates/shared/{slot}/{layer}");
     let owner_pkg = BlockManifest::rust_package_name(&slot, layer);
-    let owner_key = format!("{slot}-{layer}");
-    let domain_cargo = join_workspace_rel_path(ws_root, &format!("{domain_member}/Cargo.toml"));
-    let owner_cargo = join_workspace_rel_path(ws_root, &format!("{owner_path}/Cargo.toml"));
 
     let expected_members: Vec<(String, String)> = if has_generated_domain {
         vec![
@@ -872,427 +861,24 @@ fn verify_live_workspace_wiring(
         }
     }
 
-    // 1. Verify `[workspace].members`, local `[workspace.dependencies]` keys & exact paths,
-    //    and `[package]` name + explicit edition validity for every generated crate!
-    for (member, pkg_name) in &expected_members {
-        let member_cargo = join_workspace_rel_path(ws_root, &format!("{member}/Cargo.toml"));
-        if !wiring.workspace_members.iter().any(|m| m == member) {
-            wiring_issues.push(format!(
-                "{ws_cargo} [workspace].members is missing '{member}'"
-            ));
-        }
-
-        // Exact local `[workspace.dependencies].<pkg_name>` check (catches wrong path, alias, git/version spoof, features = []).
-        match wiring.workspace_dep_keys.get(pkg_name) {
-            None => {
-                wiring_issues.push(format!(
-                    "{ws_cargo} [workspace.dependencies] is missing generated local crate '{pkg_name}'"
-                ));
-            }
-            Some(obs) => {
-                wiring_issues.extend(validate_local_workspace_dep(
-                    ws_root, pkg_name, member, &locked.id, obs,
-                ));
-            }
-        }
-
-        // Verify generated crate `[package]` name and non-inherited edition validity
-        // (workspace inheritance across all fields & `[lints]` is checked uniformly above).
-        match wiring.crate_packages.get(member) {
-            None => {
-                wiring_issues.push(format!(
-                    "{member_cargo} is missing or unreadable [package] metadata"
-                ));
-            }
-            Some(pkg) => {
-                if pkg.name.is_none() {
-                    wiring_issues.push(format!(
-                        "{member_cargo} [package].name 'None' != expected '{pkg_name}'"
-                    ));
-                }
-                if !pkg.edition_workspace
-                    && (pkg.invalid_edition
-                        || !pkg
-                            .edition
-                            .as_deref()
-                            .is_some_and(is_supported_generated_edition))
-                {
-                    wiring_issues.push(format!(
-                        "{member_cargo} [package].edition '{:?}' is missing or unsupported for generated crate (expected '2018', '2021', or '2024')",
-                        pkg.edition
-                    ));
-                }
-            }
-        }
-    }
-
-    // Reject duplicate managed package names across ALL effective workspace members (and
-    // wrong `[package].name` on the managed crates themselves).
-    let managed_refs: Vec<(&str, &str)> = expected_members
-        .iter()
-        .map(|(m, p)| (m.as_str(), p.as_str()))
-        .collect();
-    for (_, message) in validate_managed_package_name_collisions(
+    // Shared row-level structural wiring checks (members, local/kernel/external deps, crate
+    // metadata & edges, owner registry, effective MSRV, incompatible owners) + cycle graph check.
+    let scope = manifest_opt
+        .map(RowWiringScope::CurrentManifest)
+        .unwrap_or(RowWiringScope::LockOnly);
+    for (_, _, message) in validate_lock_row_structural_wiring(
+        locked,
+        scope,
+        workspace,
         ws_root,
-        &managed_refs,
-        locked.used_kernel_port,
-        &locked.id,
+        ws_phys,
         wiring,
-    ) {
+        None,
+        local_owners_cache,
+    )? {
         wiring_issues.push(message);
     }
-
-    // 2. Verify reused `shared-kernel-domain` wiring when `used_kernel_port == true`, OR pure
-    //    zero-dep domain crate (no dependencies, build-dependencies, target build-dependencies,
-    //    or dev-dependencies) when a local domain port was generated.
-    if locked.used_kernel_port {
-        for (_, message) in validate_kernel_reuse_no_duplicate_local_domain(
-            ws_root,
-            &domain_member,
-            &domain_pkg,
-            &locked.id,
-            wiring,
-        ) {
-            wiring_issues.push(message);
-        }
-        if !wiring.workspace_dep_keys.contains_key(CANONICAL_KERNEL_PKG) {
-            wiring_issues.push(format!(
-                "{ws_cargo} [workspace.dependencies] is missing reused '{CANONICAL_KERNEL_PKG}'"
-            ));
-        }
-        if let Some(manifest) = manifest_opt {
-            match evaluate_kernel_port_for_block(workspace, ws_root, wiring, manifest)? {
-                KernelPortDecision::Compatible => {}
-                KernelPortDecision::Absent => {
-                    wiring_issues.push(format!(
-                        "reused canonical '{CANONICAL_KERNEL_DIR}/Cargo.toml' is missing for '{}'",
-                        locked.id
-                    ));
-                }
-                KernelPortDecision::NotApplicable => {
-                    wiring_issues.push(format!(
-                        "lock claims used_kernel_port=true but catalog block '{}' does not support kernel reuse",
-                        locked.id
-                    ));
-                }
-                KernelPortDecision::InvalidConfig { message, .. }
-                | KernelPortDecision::IncompatiblePort { message, .. } => {
-                    wiring_issues.push(message);
-                }
-            }
-        } else {
-            // Manifest unavailable: still enforce canonical path, package name, and zero build-deps.
-            if let Some(obs) = wiring.workspace_dep_keys.get(CANONICAL_KERNEL_PKG) {
-                let resolved = obs
-                    .path
-                    .as_deref()
-                    .and_then(|p| normalize_joined_rel_path(ws_root, p));
-                if resolved.as_deref() != Some(CANONICAL_KERNEL_DIR) {
-                    wiring_issues.push(format!(
-                        "{ws_cargo} [workspace.dependencies].{CANONICAL_KERNEL_PKG} path '{:?}' does not resolve to '{CANONICAL_KERNEL_DIR}'",
-                        obs.path
-                    ));
-                }
-                let raw_path = obs.path.as_deref().unwrap_or_default();
-                if !is_canonical_local_workspace_dep(obs, raw_path) {
-                    wiring_issues.push(format!(
-                        "{ws_cargo} [workspace.dependencies].{CANONICAL_KERNEL_PKG} has unexpected source/alias/feature override ({obs:?})"
-                    ));
-                }
-            }
-            match workspace.inspect_canonical_kernel_manifest()? {
-                None => wiring_issues.push(format!(
-                    "reused '{CANONICAL_KERNEL_DIR}/Cargo.toml' is missing"
-                )),
-                Some(km) => {
-                    if let Some(err) = km.parse_error {
-                        wiring_issues.push(format!(
-                            "malformed canonical kernel manifest '{CANONICAL_KERNEL_DIR}/Cargo.toml': {err}"
-                        ));
-                    } else if km.package_name.as_deref() != Some(CANONICAL_KERNEL_PKG) {
-                        wiring_issues.push(format!(
-                            "'{CANONICAL_KERNEL_DIR}/Cargo.toml' [package].name '{:?}' != expected '{CANONICAL_KERNEL_PKG}'",
-                            km.package_name
-                        ));
-                    }
-                    if km.has_build_deps {
-                        wiring_issues.push(format!(
-                            "'{CANONICAL_KERNEL_DIR}/Cargo.toml' pure kernel domain crate has forbidden build-dependencies: {:?}",
-                            km.build_dep_labels
-                        ));
-                    }
-                }
-            }
-        }
-    } else if has_generated_domain {
-        let dom_edges = wiring
-            .crate_dep_edges
-            .get(&domain_member)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if !dom_edges.is_empty() {
-            wiring_issues.push(format!(
-                "{domain_cargo} pure domain crate has unexpected dependencies: {:?}",
-                dom_edges.iter().map(format_dep_edge).collect::<Vec<_>>()
-            ));
-        }
-    }
-
-    // 3. Verify owning crate has zero build-dependencies (including target-specific) and depends
-    //    strictly via `workspace = true` on its port crate (`shared-kernel-domain` or
-    //    `shared-<slot>-domain`).
-    let expected_port_pkg: Option<&str> = if locked.used_kernel_port {
-        Some("shared-kernel-domain")
-    } else if has_generated_domain {
-        Some(domain_pkg.as_str())
-    } else {
-        None
-    };
-    let owner_edges = wiring
-        .crate_dep_edges
-        .get(&owner_path)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let owner_build_edges: Vec<String> = owner_edges
-        .iter()
-        .filter(|e| e.kind == CrateDepKind::Build)
-        .map(format_dep_edge)
-        .collect();
-    if !owner_build_edges.is_empty() {
-        wiring_issues.push(format!(
-            "{owner_cargo} has unexpected build-dependencies: {owner_build_edges:?}"
-        ));
-    }
-    if let Some(port_pkg) = expected_port_pkg {
-        let port_edges: Vec<_> = owner_edges
-            .iter()
-            .filter(|e| e.kind == CrateDepKind::Normal && e.key == port_pkg)
-            .collect();
-        if port_edges.len() != 1 {
-            wiring_issues.push(format!(
-                "{owner_cargo} must declare exactly one dependency edge on '{port_pkg}' (found {})",
-                port_edges.len()
-            ));
-        } else {
-            let e = port_edges[0];
-            if !e.workspace
-                || e.target_cfg.is_some()
-                || e.optional == Some(true)
-                || e.version.is_some()
-                || e.git.is_some()
-                || e.rev.is_some()
-                || e.branch.is_some()
-                || e.tag.is_some()
-                || e.path.is_some()
-                || e.registry.is_some()
-                || e.registry_index.is_some()
-                || e.package_alias.is_some()
-                || e.default_features.is_some()
-                || !e.features.is_empty()
-                || !e.extra_keys.is_empty()
-                || !e.invalid_keys.is_empty()
-            {
-                wiring_issues.push(format!(
-                    "{owner_cargo} port dependency '{port_pkg}' must inherit cleanly via required `workspace = true` without optional/source/alias/default-features/extra overrides"
-                ));
-            }
-        }
-    }
-
-    // 4. Verify external reference pin & crate feature edges (Reference mode) OR absence of stale
-    //    external edges (Copy mode).
-    let manifest_ref_pkg = manifest_opt
-        .and_then(|m| m.reference.as_ref().map(|r| r.package_name.clone()))
-        .or_else(|| locked.reference_package.clone());
-
-    if locked.mode == InstallMode::Reference {
-        if let Some(lock_git) = locked.reference_git_url.as_deref()
-            && let Err(reason) = validate_cargo_git_url(lock_git)
-        {
-            wiring_issues.push(format!(
-                "blocks.lock.toml reference_git_url '{lock_git}' for '{}' is not a valid Cargo Git URL: {reason}",
-                locked.id
-            ));
-        }
-        if let Some(ref_pkg) = &manifest_ref_pkg {
-            match wiring.workspace_dep_keys.get(ref_pkg) {
-                None => {
-                    wiring_issues.push(format!(
-                        "{ws_cargo} [workspace.dependencies] is missing pinned package '{ref_pkg}'"
-                    ));
-                }
-                Some(obs) => {
-                    let expected_default_features = manifest_opt
-                        .and_then(|m| m.reference.as_ref().map(|r| r.default_features))
-                        .unwrap_or_else(|| locked.reference_default_features.unwrap_or(true));
-                    let expected_ver_owned: Option<String>;
-                    let expected_pin = match locked.reference_source_kind.as_deref() {
-                        Some("version") => {
-                            expected_ver_owned = manifest_opt
-                                .and_then(|m| {
-                                    m.reference
-                                        .as_ref()
-                                        .map(|r| format!("={}", r.package_version))
-                                })
-                                .or_else(|| {
-                                    locked.reference_version.as_deref().map(|v| format!("={v}"))
-                                });
-                            ExpectedReferencePin::Version {
-                                version: expected_ver_owned.as_deref().unwrap_or(""),
-                            }
-                        }
-                        _ => {
-                            let expected_git = locked.reference_git_url.as_deref().unwrap_or(
-                                manifest_opt
-                                    .map(|m| m.provenance.repo.as_str())
-                                    .unwrap_or(locked.repo.as_str()),
-                            );
-                            let expected_rev = manifest_opt
-                                .map(|m| m.provenance.rev.as_str())
-                                .unwrap_or(locked.rev.as_str());
-                            ExpectedReferencePin::GitRev {
-                                git: expected_git,
-                                rev: expected_rev,
-                            }
-                        }
-                    };
-                    wiring_issues.extend(validate_reference_workspace_dep(
-                        ws_root,
-                        ref_pkg,
-                        &locked.id,
-                        expected_pin,
-                        None,
-                        expected_default_features,
-                        None,
-                        obs,
-                    ));
-                }
-            }
-
-            let expected_normal: BTreeSet<String> = locked
-                .reference_features
-                .iter()
-                .filter(|f| !locked.target_gated_features.contains_key(*f))
-                .cloned()
-                .collect();
-            let mut expected_by_cfg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            for (feat, cfg) in &locked.target_gated_features {
-                expected_by_cfg
-                    .entry(cfg.clone())
-                    .or_default()
-                    .insert(feat.clone());
-            }
-
-            // Shared single-owner reference-edge validation across ALL effective workspace members
-            // (explicit, glob-expanded, and implicit local path-dep members).
-            for (_, message) in validate_reference_crate_edges(
-                ws_root,
-                &owner_path,
-                ref_pkg,
-                &expected_normal,
-                &expected_by_cfg,
-                true,
-                wiring,
-            ) {
-                wiring_issues.push(message);
-            }
-        }
-    } else if locked.mode == InstallMode::Copy
-        && let Some(ref_pkg) = &manifest_ref_pkg
-    {
-        for (_, message) in validate_copy_mode_no_stale_external_pin(
-            ws_root,
-            &owner_path,
-            ref_pkg,
-            &locked.id,
-            wiring,
-        ) {
-            wiring_issues.push(message);
-        }
-    }
-
-    // 5. Detect any Cargo dependency cycle across `[dependencies]`, `[build-dependencies]`,
-    //    `[target.<cfg>.dependencies]`, and `[target.<cfg>.build-dependencies]` across the
-    //    workspace members and referenced local path crates (including `shared-kernel-domain`).
     verify_workspace_dependency_cycles(scanned_ws_root, wiring, wiring_issues);
-
-    // 6. Verify exact `[owners.<owner_key>]` entry in `<ws_root>/dependency-owners.toml` with
-    //    exact normalized managed `owns_external`, matching crate_path/package/block_id/mode,
-    //    notice_sha256, no conflicting legacy `external` key, and no conflicting ownership in
-    //    other `[owners.*]`.
-    let mut expected_owns: BTreeSet<String> = manifest_opt
-        .map(|m| m.wraps_external.iter().cloned().collect())
-        .unwrap_or_default();
-    if locked.mode == InstallMode::Reference
-        && let Some(ref_pkg) = &manifest_ref_pkg
-    {
-        expected_owns.insert(ref_pkg.clone());
-    }
-    let incompatible_slice: &[String] = manifest_opt
-        .map(|m| m.incompatible_external_owners.as_slice())
-        .unwrap_or(&[]);
-    let owner_ref_pkg = if locked.mode == InstallMode::Reference {
-        manifest_ref_pkg.as_deref()
-    } else {
-        None
-    };
-    let expected_notice_sha: Option<String> = manifest_opt
-        .map(|m| resolve_expected_notice_sha256(m).ok().flatten())
-        .unwrap_or_else(|| locked.notice_sha256.clone());
-    for (_, _, message) in validate_owner_registry_conflicts(
-        ws_root,
-        &locked.id,
-        &owner_key,
-        &owner_path,
-        &owner_pkg,
-        locked.mode.as_str(),
-        &expected_owns,
-        incompatible_slice,
-        owner_ref_pkg,
-        expected_notice_sha.as_deref(),
-        wiring,
-        true,
-    ) {
-        wiring_issues.push(message);
-    }
-
-    // 7. Shared effective workspace MSRV compatibility (covering `[workspace.package]`, root
-    //    `[package]`, and EVERY effective workspace member) AND incompatible external owners
-    //    strictly scoped to `locked.workspace_root`!
-    let required_msrv = manifest_opt
-        .map(|m| m.msrv.as_str())
-        .unwrap_or(locked.msrv.as_str());
-    wiring_issues.extend(validate_effective_workspace_msrv(
-        ws_root,
-        &locked.id,
-        required_msrv,
-        wiring,
-    ));
-
-    if let Some(manifest) = manifest_opt
-        && !manifest.incompatible_external_owners.is_empty()
-    {
-        let cache_key = (ws_phys.clone(), locked.target.clone());
-        if !local_owners_cache.contains_key(&cache_key) {
-            let scanned = workspace.scan_local_owners_in_workspace(&locked.target, ws_root)?;
-            local_owners_cache.insert(cache_key.clone(), scanned);
-        }
-        let local_view = local_owners_cache
-            .get(&cache_key)
-            .expect("local owners inserted above");
-        for (_, message) in validate_incompatible_external_owners(
-            ws_root,
-            &locked.target,
-            &locked.slot,
-            &owner_path,
-            &locked.id,
-            &manifest.incompatible_external_owners,
-            &local_view.owners,
-            wiring,
-        ) {
-            wiring_issues.push(message);
-        }
-    }
 
     Ok(())
 }

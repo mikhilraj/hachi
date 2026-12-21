@@ -419,6 +419,15 @@ impl McpServer {
                             .map(std::path::PathBuf::from)
                             .collect())
                     };
+                let coordinate_upgrades = match args.get("coordinate_upgrades") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => {
+                        return Err(ToolCallError::InvalidParams(
+                            "coordinate_upgrades must be a boolean".into(),
+                        ));
+                    }
+                };
                 let ref_source = opt_str("reference_source")?
                     .map(crate::blocks::parse_ref_source)
                     .transpose()
@@ -433,6 +442,8 @@ impl McpServer {
                     requested_features: str_vec("features")?,
                     msrv: opt_str("msrv")?.map(str::to_owned),
                     license_allowlist: str_vec("licenses")?,
+                    coordinate_upgrades,
+                    expected_plan_sha256: opt_str("plan_sha256")?.map(str::to_owned),
                 };
                 let (val, ok) = crate::blocks::mcp_install_preview(
                     &self.graphs,

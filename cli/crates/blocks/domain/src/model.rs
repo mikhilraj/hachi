@@ -377,6 +377,9 @@ pub struct WorkspaceLocalView {
 pub struct LockedFile {
     pub path: String,
     pub base_sha256: String,
+    /// Optional digest field if present in a consumer lockfile; never written by Hachi,
+    /// but validated as 64-char lowercase hex whenever non-empty.
+    pub actual_sha256: Option<String>,
 }
 
 /// One installed building block recorded in `.hachi/blocks.lock.toml`.

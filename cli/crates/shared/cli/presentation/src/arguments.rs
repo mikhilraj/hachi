@@ -258,19 +258,34 @@ pub enum BlocksAction {
         workspace_root: Option<String>,
         #[arg(long, value_parser = ["reference", "copy"])]
         mode: Option<String>,
-        /// Reference pin source style (`git-rev` or `version`). Omit to preserve the locked source
-        /// on reapply (defaults to `git-rev` on fresh install); pass explicitly to select or migrate.
+        /// Reference pin source style (`git-rev` or `version`). Applies to the requested block and
+        /// any newly installed transitive reference dependencies; already-installed dependencies
+        /// and coordinated sibling rows preserve their locked source pin. Omit to preserve the
+        /// locked source on reapply (defaults to `git-rev` on fresh install); pass explicitly to
+        /// select or migrate.
         #[arg(long, value_parser = ["git-rev", "version"])]
         reference_source: Option<String>,
+        /// Local or alternate Cargo Git URL override scoped strictly to the requested block
+        /// (never propagated to transitive dependencies or coordinated sibling rows).
         #[arg(long)]
         reference_git_url: Option<String>,
-        /// Enable Cargo optional features declared in `[reference]` (reference mode only).
+        /// Enable Cargo optional features declared in `[reference]` strictly on the requested block
+        /// in `reference` mode (never propagated to transitive dependencies or coordinated rows).
         #[arg(long = "feature")]
         features: Vec<String>,
         #[arg(long)]
         msrv: Option<String>,
         #[arg(long = "license")]
         licenses: Vec<String>,
+        /// Opt into atomically upgrading stale retained lock rows across all workspace roots whose
+        /// active catalog manifest has a strictly newer SemVer version (`new > locked`), preserving
+        /// each coordinated row's target, workspace root, mode, features, and source pin.
+        #[arg(long)]
+        coordinate_upgrades: bool,
+        /// Bind preview/apply to an exact previewed `plan_sha256` digest; refuses with
+        /// `plan_sha256_mismatch` before any writes if the computed plan changed or widened.
+        #[arg(long, value_name = "SHA256")]
+        plan_sha256: Option<String>,
         /// Apply the previewed ChangePlan via Hachi's transactional journal (returns compact receipt).
         #[arg(long)]
         approve: bool,

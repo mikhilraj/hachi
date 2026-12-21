@@ -150,6 +150,20 @@ impl<'a> Operation<'a> {
     }
 }
 
+/// Read-only semantic precondition checked before publishing any edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPreconditionKind<'a> {
+    ExactSha256(Constraint<'a>),
+    ExistsRegularFile,
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadPrecondition<'a> {
+    pub raw_path: Option<&'a str>,
+    pub kind: ReadPreconditionKind<'a>,
+}
+
 #[derive(Default)]
 pub struct Revision<'a> {
     pub embedded: Constraint<'a>,

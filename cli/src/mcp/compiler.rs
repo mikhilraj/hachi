@@ -181,7 +181,10 @@ fn plan_input() -> Value {
     let s = json!({"type":"string"});
     let digest = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
     json!({"type":"object","required":["operations"],"properties":{
-        "idempotent":{"type":"boolean"},"replayable":{"type":"boolean"},"expected_snapshot_id":s,"expected_contract_fingerprint":s,"snapshot_id":s,"contract_fingerprint":s,
+        "idempotent":{"type":"boolean"},"replayable":{"type":"boolean"},"expected_snapshot_id":s,"expected_contract_fingerprint":s,"snapshot_id":s,"contract_fingerprint":s,"plan_sha256":digest,
+        "read_preconditions":{"type":"array","items":{"type":"object","required":["path","kind"],
+            "properties":{"path":s,"kind":{"enum":["exact_sha256","exists_regular_file"]},"sha256":digest},
+            "if":{"properties":{"kind":{"const":"exact_sha256"}}},"then":{"required":["sha256"]}}},
         "operations":{"type":"array","items":{"type":"object","required":["path","action"],
             "properties":{"path":s,"action":{"enum":["create","update","delete","noop"]},"content":s,"diff":s,
             "base_sha256":{"type":["string","null"]},"pre_sha256":{"type":["string","null"]},

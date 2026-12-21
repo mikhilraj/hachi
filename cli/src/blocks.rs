@@ -117,6 +117,8 @@ pub fn run_blocks_action(
             features,
             msrv,
             licenses,
+            coordinate_upgrades,
+            plan_sha256,
             approve,
             extra_catalogs,
             cache_dirs,
@@ -141,6 +143,8 @@ pub fn run_blocks_action(
                 requested_features: features,
                 msrv,
                 license_allowlist: licenses,
+                coordinate_upgrades,
+                expected_plan_sha256: plan_sha256,
             };
             let plan = plan_install(&catalog, &workspace, &Sha256Digest, &req)?;
 
@@ -157,7 +161,7 @@ pub fn run_blocks_action(
                         plan.conflicts.len(),
                         plan.conflicts
                             .iter()
-                            .map(|c| c.message.as_str())
+                            .map(|c| format!("[{}] {}", c.code, c.message))
                             .collect::<Vec<_>>()
                             .join("; ")
                     )));
@@ -175,7 +179,12 @@ pub fn run_blocks_action(
                 );
                 let report = graphs.apply_plan(&repo_root, &apply_args, &AtomicBool::new(false))?;
                 let reply = catalog_presentation::apply::Reply::from(report);
-                let (ok, receipt) = format_apply_receipt(reply, &plan.catalog_snapshot);
+                let (ok, receipt) = format_apply_receipt(
+                    reply,
+                    &plan.catalog_snapshot,
+                    &plan.plan_sha256,
+                    &plan.coordinated_lock_keys,
+                );
                 let rendered = if format == "text" {
                     render_apply_receipt_text(&receipt)
                 } else {
@@ -439,13 +448,24 @@ fn render_apply_receipt_text(receipt: &Value) -> String {
     }
     let applied = receipt["applied"].as_bool().unwrap_or(false);
     let snapshot_id = receipt["snapshot_id"].as_str().unwrap_or("");
+    let plan_sha256 = receipt["plan_sha256"].as_str().unwrap_or("");
     let create = receipt["summary"]["create"].as_u64().unwrap_or(0);
     let update = receipt["summary"]["update"].as_u64().unwrap_or(0);
     let delete = receipt["summary"]["delete"].as_u64().unwrap_or(0);
     let noop = receipt["summary"]["noop"].as_u64().unwrap_or(0);
     let mut out = format!(
-        "[APPLIED] status={status} applied={applied} create={create} update={update} delete={delete} noop={noop}\n  snapshot_id={snapshot_id}\n  catalog_snapshot={catalog_snapshot}\n"
+        "[APPLIED] status={status} applied={applied} create={create} update={update} delete={delete} noop={noop}\n  snapshot_id={snapshot_id}\n  catalog_snapshot={catalog_snapshot}\n  plan_sha256={plan_sha256}\n"
     );
+    if let Some(coords) = receipt["coordinated_lock_keys"].as_array()
+        && !coords.is_empty()
+    {
+        let joined = coords
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("  coordinated_lock_keys=[{joined}]\n"));
+    }
     if let Some(warnings) = receipt["warnings"].as_array() {
         for w in warnings {
             if let Some(msg) = w.as_str() {
@@ -485,6 +505,8 @@ pub(crate) fn parse_ref_source(raw: &str) -> Result<ReferenceSourceMode> {
 fn format_apply_receipt(
     reply: catalog_presentation::apply::Reply,
     catalog_snapshot: &str,
+    plan_sha256: &str,
+    coordinated_lock_keys: &[String],
 ) -> (bool, Value) {
     use catalog_presentation::apply::Reply;
     match reply {
@@ -500,6 +522,8 @@ fn format_apply_receipt(
                 "message": message,
                 "rollback": rollback,
                 "catalog_snapshot": catalog_snapshot,
+                "plan_sha256": plan_sha256,
+                "coordinated_lock_keys": coordinated_lock_keys,
             }),
         ),
         Reply::Success {
@@ -515,6 +539,8 @@ fn format_apply_receipt(
                 "snapshot_id": snapshot_id,
                 "contract_fingerprint": contract_fingerprint,
                 "catalog_snapshot": catalog_snapshot,
+                "plan_sha256": plan_sha256,
+                "coordinated_lock_keys": coordinated_lock_keys,
                 "summary": {
                     "create": summary.create,
                     "update": summary.update,

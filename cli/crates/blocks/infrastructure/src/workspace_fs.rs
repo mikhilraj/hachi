@@ -4474,6 +4474,8 @@ struct RawLockedBlock {
 struct RawLockedFile {
     path: String,
     base_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actual_sha256: Option<String>,
 }
 
 impl RawBlocksLock {
@@ -4519,6 +4521,7 @@ impl RawBlocksLock {
                         .map(|f| RawLockedFile {
                             path: f.path.clone(),
                             base_sha256: f.base_sha256.clone(),
+                            actual_sha256: f.actual_sha256.clone(),
                         })
                         .collect(),
                 },
@@ -4600,6 +4603,7 @@ impl RawBlocksLock {
                         .map(|f| LockedFile {
                             path: f.path,
                             base_sha256: f.base_sha256,
+                            actual_sha256: f.actual_sha256,
                         })
                         .collect(),
                 },

@@ -17,10 +17,17 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 const MAX_CATALOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 type DistributionRootCacheKey = (String, String, String);
+
+struct CachedCatalogIndex {
+    snapshot: CatalogSnapshot,
+    by_id: BTreeMap<String, usize>,
+}
 
 /// Checks whether a regular file exists relative to an opened [`Dir`] lease without following
 /// symlinks on any component and without reading the file's payload bytes.
@@ -95,6 +102,11 @@ pub struct LeasedCatalogStore<'a> {
     project_catalog_dir: Option<PathBuf>,
     distribution_cache_dirs: Vec<PathBuf>,
     distribution_root_cache: Mutex<BTreeMap<DistributionRootCacheKey, PathBuf>>,
+    /// Operation-scoped index cache populated once per `LeasedCatalogStore` instance
+    /// (dropped when the command/MCP call completes — zero cross-operation staleness).
+    index_cache: Mutex<Option<CachedCatalogIndex>>,
+    #[cfg(test)]
+    index_load_count: AtomicUsize,
 }
 
 impl<'a> LeasedCatalogStore<'a> {
@@ -126,7 +138,114 @@ impl<'a> LeasedCatalogStore<'a> {
             project_catalog_dir,
             distribution_cache_dirs: cache_dirs,
             distribution_root_cache: Mutex::new(BTreeMap::new()),
+            index_cache: Mutex::new(None),
+            #[cfg(test)]
+            index_load_count: AtomicUsize::new(0),
         }
+    }
+
+    fn load_index_uncached(&self) -> Result<CatalogSnapshot> {
+        #[cfg(test)]
+        self.index_load_count.fetch_add(1, AtomicOrdering::SeqCst);
+
+        let (meta, stack_entries) = self.load_stack_index()?;
+        let mut effective_by_id: BTreeMap<String, CatalogIndexEntry> = BTreeMap::new();
+        let mut warnings: Vec<String> = Vec::new();
+
+        let mut ingest = |entries: Vec<CatalogIndexEntry>| {
+            for entry in entries {
+                if let Some(prev) = effective_by_id.get(&entry.id) {
+                    let candidate_wins = entry_precedes(&entry, prev);
+                    let winner = if candidate_wins { &entry } else { prev };
+                    let loser = if candidate_wins { prev } else { &entry };
+                    warnings.push(format!(
+                        "ambiguous catalog block '{}': defined in both '{}@{}' and '{}@{}' (effective winner: '{}@{}')",
+                        entry.id,
+                        loser.source_kind.as_str(),
+                        loser.version,
+                        winner.source_kind.as_str(),
+                        winner.version,
+                        winner.source_kind.as_str(),
+                        winner.version
+                    ));
+                    if candidate_wins {
+                        effective_by_id.insert(entry.id.clone(), entry);
+                    }
+                } else {
+                    effective_by_id.insert(entry.id.clone(), entry);
+                }
+            }
+        };
+
+        ingest(stack_entries);
+        for extra in &self.extra_catalog_dirs {
+            if extra.is_dir() {
+                ingest(self.load_fs_layer_index(extra, CatalogSourceKind::External)?);
+            }
+        }
+        if let Some(local_dir) = &self.project_catalog_dir
+            && local_dir.is_dir()
+        {
+            ingest(self.load_fs_layer_index(local_dir, CatalogSourceKind::ProjectLocal)?);
+        }
+
+        let entries: Vec<CatalogIndexEntry> = effective_by_id.into_values().collect();
+        let combined_manifest = canonical_tree_manifest(
+            entries
+                .iter()
+                .map(|e| {
+                    (
+                        format!("{}:{}:{}", e.source_kind.as_str(), e.id, e.version),
+                        e.manifest_sha256.clone(),
+                    )
+                })
+                .collect(),
+        );
+        let combined_sha = if self.extra_catalog_dirs.is_empty()
+            && self
+                .project_catalog_dir
+                .as_ref()
+                .is_none_or(|p| !p.is_dir())
+            && !meta.index_sha256.is_empty()
+        {
+            meta.index_sha256
+        } else {
+            sha256_hex(combined_manifest.as_bytes())
+        };
+
+        Ok(CatalogSnapshot {
+            catalog_id: if meta.catalog_id.is_empty() {
+                "hachi-core".into()
+            } else {
+                meta.catalog_id
+            },
+            catalog_version: if meta.catalog_version.is_empty() {
+                "0.1.0".into()
+            } else {
+                meta.catalog_version
+            },
+            index_sha256: combined_sha,
+            entries,
+            warnings,
+        })
+    }
+
+    fn with_cached_index<R>(&self, f: impl FnOnce(&CachedCatalogIndex) -> R) -> Result<R> {
+        let mut guard = self
+            .index_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            let snapshot = self.load_index_uncached()?;
+            let by_id: BTreeMap<String, usize> = snapshot
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| (entry.id.clone(), idx))
+                .collect();
+            *guard = Some(CachedCatalogIndex { snapshot, by_id });
+        }
+        Ok(f(guard.as_ref().expect("index populated above")))
     }
 
     fn load_stack_index(&self) -> Result<(CatalogIndexMeta, Vec<CatalogIndexEntry>)> {
@@ -403,94 +522,17 @@ fn entry_precedes(candidate: &CatalogIndexEntry, current: &CatalogIndexEntry) ->
 
 impl CatalogStore for LeasedCatalogStore<'_> {
     fn load_index(&self) -> Result<CatalogSnapshot> {
-        let (meta, stack_entries) = self.load_stack_index()?;
-        let mut effective_by_id: BTreeMap<String, CatalogIndexEntry> = BTreeMap::new();
-        let mut warnings: Vec<String> = Vec::new();
-
-        let mut ingest = |entries: Vec<CatalogIndexEntry>| {
-            for entry in entries {
-                if let Some(prev) = effective_by_id.get(&entry.id) {
-                    let candidate_wins = entry_precedes(&entry, prev);
-                    let winner = if candidate_wins { &entry } else { prev };
-                    let loser = if candidate_wins { prev } else { &entry };
-                    warnings.push(format!(
-                        "ambiguous catalog block '{}': defined in both '{}@{}' and '{}@{}' (effective winner: '{}@{}')",
-                        entry.id,
-                        loser.source_kind.as_str(),
-                        loser.version,
-                        winner.source_kind.as_str(),
-                        winner.version,
-                        winner.source_kind.as_str(),
-                        winner.version
-                    ));
-                    if candidate_wins {
-                        effective_by_id.insert(entry.id.clone(), entry);
-                    }
-                } else {
-                    effective_by_id.insert(entry.id.clone(), entry);
-                }
-            }
-        };
-
-        ingest(stack_entries);
-        for extra in &self.extra_catalog_dirs {
-            if extra.is_dir() {
-                ingest(self.load_fs_layer_index(extra, CatalogSourceKind::External)?);
-            }
-        }
-        if let Some(local_dir) = &self.project_catalog_dir
-            && local_dir.is_dir()
-        {
-            ingest(self.load_fs_layer_index(local_dir, CatalogSourceKind::ProjectLocal)?);
-        }
-
-        let entries: Vec<CatalogIndexEntry> = effective_by_id.into_values().collect();
-        let combined_manifest = canonical_tree_manifest(
-            entries
-                .iter()
-                .map(|e| {
-                    (
-                        format!("{}:{}:{}", e.source_kind.as_str(), e.id, e.version),
-                        e.manifest_sha256.clone(),
-                    )
-                })
-                .collect(),
-        );
-        let combined_sha = if self.extra_catalog_dirs.is_empty()
-            && self
-                .project_catalog_dir
-                .as_ref()
-                .is_none_or(|p| !p.is_dir())
-            && !meta.index_sha256.is_empty()
-        {
-            meta.index_sha256
-        } else {
-            sha256_hex(combined_manifest.as_bytes())
-        };
-
-        Ok(CatalogSnapshot {
-            catalog_id: if meta.catalog_id.is_empty() {
-                "hachi-core".into()
-            } else {
-                meta.catalog_id
-            },
-            catalog_version: if meta.catalog_version.is_empty() {
-                "0.1.0".into()
-            } else {
-                meta.catalog_version
-            },
-            index_sha256: combined_sha,
-            entries,
-            warnings,
-        })
+        self.with_cached_index(|cached| cached.snapshot.clone())
     }
 
     fn load_manifest(&self, id: &str) -> Result<BlockManifest> {
-        let index = self.load_index()?;
-        let entry = index
-            .entries
-            .into_iter()
-            .find(|e| e.id == id)
+        let entry = self
+            .with_cached_index(|cached| {
+                cached
+                    .by_id
+                    .get(id)
+                    .map(|&idx| cached.snapshot.entries[idx].clone())
+            })?
             .ok_or_else(|| HachiError::InvalidArgument(format!("unknown catalog block '{id}'")))?;
 
         let safe_rel = sanitize_relative_path(&entry.manifest_path)?;
@@ -1346,6 +1388,102 @@ mod tests {
                 .unwrap()
                 .contains_key(&LeasedCatalogStore::distribution_cache_key(&block))
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn operation_scoped_index_cache_loads_once_per_store_without_cross_operation_staleness() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("hachi-index-cache-{}-{nanos}", std::process::id()));
+        let stack_path = tmp.join("stack");
+        let extra_cat = tmp.join("extra-catalog");
+        fs::create_dir_all(stack_path.join("catalog")).unwrap();
+        fs::create_dir_all(extra_cat.join("blocks")).unwrap();
+        fs::create_dir_all(extra_cat.join("templates/sample")).unwrap();
+        let tpl = "pub fn ready() -> bool { true }\n";
+        fs::write(extra_cat.join("templates/sample/lib.rs"), tpl).unwrap();
+        let tpl_sha = sha256_hex(tpl.as_bytes());
+        let tpl_tree = sha256_hex(format!("lib.rs:{tpl_sha}\n").as_bytes());
+        let dist_sha = sha256_hex(b"NOTICE\n");
+        let dist_tree = sha256_hex(format!("NOTICE:{dist_sha}\n").as_bytes());
+
+        let write_block = |id: &str, version: &str| {
+            let content = format!(
+                r#"schema_version = 1
+id = "{id}"
+version = "{version}"
+title = "Sample {id}"
+summary = "Sample block"
+category = "sample"
+capability = "{id}"
+language = "rust"
+layer = "infrastructure"
+role = "adapter"
+provider = "std"
+targets = ["rust-sdk"]
+msrv = "1.89"
+license = "Apache-2.0"
+availability = "installable"
+supported_modes = ["copy"]
+default_mode = "copy"
+
+[provenance]
+source_kind = "external"
+repo = "https://example.com/{id}.git"
+subdir = "."
+tag = "v{version}"
+rev = "1111111111111111111111111111111111111111"
+distribution_tree_sha256 = "{dist_tree}"
+templates_dir = "templates/sample"
+templates_tree_sha256 = "{tpl_tree}"
+notice_path = "NOTICE"
+update_policy = "pinned"
+
+[[copy_files]]
+from = "template"
+source = "lib.rs"
+dest = "src/lib.rs"
+
+[[template_files]]
+path = "lib.rs"
+sha256 = "{tpl_sha}"
+
+[[distribution_files]]
+path = "NOTICE"
+sha256 = "{dist_sha}"
+"#
+            );
+            fs::write(extra_cat.join(format!("blocks/{id}.toml")), content).unwrap();
+        };
+        write_block("sample-a", "0.1.0");
+        write_block("sample-b", "0.1.0");
+
+        let stack_dir = Dir::open(&stack_path).unwrap();
+        let store1 = LeasedCatalogStore::new(&stack_dir, vec![extra_cat.clone()], None, vec![]);
+        let snap1 = store1.load_index().unwrap();
+        assert_eq!(snap1.entries.len(), 2);
+        let ma = store1.load_manifest("sample-a").unwrap();
+        let mb = store1.load_manifest("sample-b").unwrap();
+        assert_eq!(ma.version, "0.1.0");
+        assert_eq!(mb.version, "0.1.0");
+        assert_eq!(
+            store1.index_load_count.load(AtomicOrdering::SeqCst),
+            1,
+            "load_index + multiple load_manifest calls on one store must parse index exactly once"
+        );
+
+        // Mutate extra catalog on disk and construct a fresh operation-scoped store:
+        // must immediately observe the updated version (zero cross-operation stale cache).
+        write_block("sample-a", "0.2.0");
+        let store2 = LeasedCatalogStore::new(&stack_dir, vec![extra_cat], None, vec![]);
+        let ma2 = store2.load_manifest("sample-a").unwrap();
+        assert_eq!(ma2.version, "0.2.0");
+        assert_eq!(store2.index_load_count.load(AtomicOrdering::SeqCst), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

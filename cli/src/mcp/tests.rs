@@ -50,9 +50,55 @@ fn blocks_install_reference_source_schema_matches_omission_preserves_locked_sour
     assert!(
         desc.contains("Omit to preserve the locked source on reapply")
             && desc.contains("fresh install")
-            && desc.contains("select or migrate"),
+            && desc.contains("select or migrate")
+            && desc.contains("newly installed transitive reference dependencies"),
         "unexpected reference_source description: {desc}"
     );
+
+    let coord = &install["inputSchema"]["properties"]["coordinate_upgrades"];
+    assert_eq!(coord["type"], "boolean");
+    assert_eq!(coord["default"], false);
+
+    let plan_sha = &install["inputSchema"]["properties"]["plan_sha256"];
+    assert_eq!(plan_sha["type"], "string");
+    assert_eq!(plan_sha["minLength"], 1);
+
+    let git_desc = install["inputSchema"]["properties"]["reference_git_url"]["description"]
+        .as_str()
+        .expect("reference_git_url description");
+    assert!(
+        git_desc.contains("strictly to the requested block"),
+        "unexpected reference_git_url description: {git_desc}"
+    );
+    let feat_desc = install["inputSchema"]["properties"]["features"]["description"]
+        .as_str()
+        .expect("features description");
+    assert!(
+        feat_desc.contains("strictly on the requested block"),
+        "unexpected features description: {feat_desc}"
+    );
+
+    let server = McpServer {
+        protocol_version: Some("2025-11-25"),
+        ..McpServer::new(true)
+    };
+    let listed = server.list_tools();
+    let install_listed = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "hachi_blocks_install")
+        .expect("listed hachi_blocks_install");
+    let out_props = &install_listed["outputSchema"]["properties"];
+    assert_eq!(out_props["plan_sha256"]["type"], "string");
+    assert_eq!(out_props["coordinated_lock_keys"]["type"], "array");
+    assert_eq!(out_props["read_preconditions"]["type"], "array");
+
+    let allowed = mcp_presentation::tools::allowed_keys_for_tool("hachi_blocks_install")
+        .expect("allowed keys for hachi_blocks_install");
+    assert!(allowed.contains(&"coordinate_upgrades"));
+    assert!(allowed.contains(&"plan_sha256"));
+    assert!(allowed.contains(&"reference_source"));
 }
 
 #[test]

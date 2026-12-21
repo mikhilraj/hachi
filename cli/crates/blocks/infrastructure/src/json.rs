@@ -2,7 +2,7 @@
 
 use blocks_application::verify::VerifyReport;
 use blocks_domain::model::BlockManifest;
-use blocks_domain::plan::BlockInstallPlan;
+use blocks_domain::plan::{BlockInstallPlan, ReadPreconditionKind};
 use blocks_domain::search::{SearchResponse, format_cursor};
 use shared_serialization_infrastructure::serde_json::{self, Value, json};
 
@@ -474,6 +474,8 @@ pub fn plan_to_change_plan_json(
         .iter()
         .map(|p| {
             json!({
+                "target": p.target,
+                "workspace_root": p.workspace_root,
                 "block_id": p.block_id,
                 "version": p.version,
                 "mode": p.mode,
@@ -487,7 +489,7 @@ pub fn plan_to_change_plan_json(
             })
         })
         .collect();
-    json!({
+    let mut value = json!({
         "schema_version": "hachi.change_plan/v1",
         "snapshot_id": snapshot_id,
         "contract_fingerprint": contract_fingerprint,
@@ -495,20 +497,42 @@ pub fn plan_to_change_plan_json(
         "expected_contract_fingerprint": contract_fingerprint,
         "replayable": true,
         "catalog_snapshot": plan.catalog_snapshot,
+        "plan_sha256": plan.plan_sha256,
         "target": plan.target,
         "workspace_root": plan.workspace_root,
         "requested_block": plan.requested_block,
+        "coordinated_lock_keys": plan.coordinated_lock_keys,
         "resolved_packages": resolved,
         "summary": {
             "create": plan.summary.create,
             "update": plan.summary.update,
             "noop": plan.summary.noop,
             "conflicts": plan.summary.conflicts,
+            "coordinated_blocks": plan.coordinated_lock_keys.len(),
         },
         "conflicts": conflicts,
         "warnings": plan.warnings,
         "operations": ops,
-    })
+    });
+    if !plan.read_preconditions.is_empty() {
+        let preconditions: Vec<Value> = plan
+            .read_preconditions
+            .iter()
+            .map(|p| match &p.kind {
+                ReadPreconditionKind::ExactSha256(sha) => json!({
+                    "path": p.path,
+                    "kind": "exact_sha256",
+                    "sha256": sha,
+                }),
+                ReadPreconditionKind::ExistsRegularFile => json!({
+                    "path": p.path,
+                    "kind": "exists_regular_file",
+                }),
+            })
+            .collect();
+        value["read_preconditions"] = Value::Array(preconditions);
+    }
+    value
 }
 
 pub fn verify_to_json(report: &VerifyReport) -> Value {

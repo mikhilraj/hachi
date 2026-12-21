@@ -320,7 +320,7 @@ fn tools_prompts_and_workflow_envelope() {
             (
                 "hachi_blocks_install",
                 "id repo_dir target",
-                "cache_dirs extra_catalogs features licenses mode msrv reference_git_url reference_source workspace_root",
+                "cache_dirs coordinate_upgrades extra_catalogs features licenses mode msrv plan_sha256 reference_git_url reference_source workspace_root",
                 json!({"repo_dir":repo,"id":"rust-clock","target":"rust-backend"}),
             ),
             (

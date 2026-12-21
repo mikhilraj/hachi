@@ -95,6 +95,8 @@ pub fn allowed_keys_for_tool(name: &str) -> Option<&'static [&'static str]> {
             "features",
             "msrv",
             "licenses",
+            "coordinate_upgrades",
+            "plan_sha256",
             "extra_catalogs",
             "cache_dirs",
         ]),

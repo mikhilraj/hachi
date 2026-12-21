@@ -1,7 +1,9 @@
 //! Check a complete plan against a single held repository. The writer guard
 //! stays with the adapter for the full preflight, publication and rollback.
 use catalog_domain::{
-    changes::{Action, Edit, Operation, Revision},
+    changes::{
+        Action, Constraint, Edit, Operation, ReadPrecondition, ReadPreconditionKind, Revision,
+    },
     paths::path,
 };
 use shared_kernel_domain::error::{HachiError, Result};
@@ -11,6 +13,7 @@ pub trait Repository {
     fn check_cancelled(&self) -> Result<()>;
     fn name_key(&self, path: &str) -> String;
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>>;
+    fn exists_regular_file(&self, path: &str) -> Result<bool>;
     fn digest(&self, bytes: &[u8]) -> String;
 }
 
@@ -68,11 +71,78 @@ pub fn prepare<'a>(
     Ok(edits)
 }
 
+pub fn verify_read_preconditions<'a>(
+    repo: &impl Repository,
+    preconditions: impl IntoIterator<Item = ReadPrecondition<'a>>,
+) -> Result<()> {
+    let mut seen_paths = BTreeSet::new();
+    for pre in preconditions {
+        repo.check_cancelled()?;
+        let raw = pre
+            .raw_path
+            .ok_or_else(|| HachiError::InvalidArgument("missing read_precondition path".into()))?;
+        let canonical = path(raw)?;
+        if raw != canonical
+            || canonical
+                .split('/')
+                .any(|p| p.ends_with(['.', ' ']) || p.len() > 255)
+            || !seen_paths.insert(repo.name_key(&canonical))
+        {
+            return Err(HachiError::InvalidArgument(
+                "noncanonical or duplicate read_precondition path".into(),
+            ));
+        }
+        match pre.kind {
+            ReadPreconditionKind::ExactSha256(expected) => {
+                let Constraint::Text(expected_sha) = expected else {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "invalid exact_sha256 read_precondition for {canonical}"
+                    )));
+                };
+                if expected_sha.len() != 64
+                    || !expected_sha
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "invalid exact_sha256 digest for {canonical}"
+                    )));
+                }
+                let bytes = repo.read(&canonical)?.ok_or_else(|| {
+                    HachiError::InvalidArgument(format!(
+                        "read_precondition failed: missing file {canonical}"
+                    ))
+                })?;
+                let actual = repo.digest(&bytes);
+                if actual != expected_sha {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "read_precondition sha256 mismatch for {canonical}"
+                    )));
+                }
+            }
+            ReadPreconditionKind::ExistsRegularFile => {
+                if !repo.exists_regular_file(&canonical)? {
+                    return Err(HachiError::InvalidArgument(format!(
+                        "read_precondition failed: missing regular file {canonical}"
+                    )));
+                }
+            }
+            ReadPreconditionKind::Invalid => {
+                return Err(HachiError::InvalidArgument(format!(
+                    "invalid read_precondition kind for {canonical}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub struct Request<'a> {
     pub approved: bool,
     pub replayable: bool,
     pub snapshot: Revision<'a>,
     pub contract: Revision<'a>,
+    pub plan_integrity_error: Option<String>,
 }
 pub struct Prepared<'a> {
     edits: Vec<Edit<'a>>,
@@ -90,9 +160,14 @@ pub fn preflight<'a>(
     repo: &impl Repository,
     request: Request<'_>,
     operations: impl IntoIterator<Item = Operation<'a>>,
+    read_preconditions: impl IntoIterator<Item = ReadPrecondition<'a>>,
     snapshot: &str,
     contract: &str,
 ) -> Result<std::result::Result<Prepared<'a>, Rejection>> {
+    repo.check_cancelled()?;
+    if let Some(error) = request.plan_integrity_error {
+        return Ok(Err(Rejection::Precondition(error)));
+    }
     let prepared = prepare(repo, operations, request.replayable);
     if matches!(prepared, Err(HachiError::Cancelled)) {
         return Err(HachiError::Cancelled);
@@ -108,6 +183,13 @@ pub fn preflight<'a>(
         if !revision.accepts(current, replay) {
             return Ok(Err(Rejection::Stale(key)));
         }
+    }
+    let read_check = verify_read_preconditions(repo, read_preconditions);
+    if matches!(read_check, Err(HachiError::Cancelled)) {
+        return Err(HachiError::Cancelled);
+    }
+    if let Err(error) = read_check {
+        return Ok(Err(Rejection::Precondition(error.to_string())));
     }
     Ok(prepared
         .map(|edits| Prepared {
@@ -189,6 +271,9 @@ mod tests {
         fn read(&self, _: &str) -> Result<Option<Vec<u8>>> {
             Ok(None)
         }
+        fn exists_regular_file(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
         fn digest(&self, _: &[u8]) -> String {
             unreachable!()
         }
@@ -218,6 +303,7 @@ mod tests {
             replayable: false,
             snapshot: Revision::default(),
             contract: Revision::default(),
+            plan_integrity_error: None,
         }
     }
     fn operations() -> [Operation<'static>; 2] {
@@ -237,6 +323,7 @@ mod tests {
                 &EmptyRepo { cancelled },
                 req,
                 operations(),
+                [],
                 "live",
                 "contract",
             );
@@ -254,6 +341,7 @@ mod tests {
             &EmptyRepo { cancelled: false },
             request(false),
             operations(),
+            [],
             "live",
             "contract",
         )
@@ -271,6 +359,7 @@ mod tests {
             &EmptyRepo { cancelled: false },
             request(true),
             operations(),
+            [],
             "live",
             "contract",
         )
@@ -282,5 +371,53 @@ mod tests {
             Err(Rejection::Publication { restored: true, .. })
         ));
         assert_eq!(events, ["a", "b", "rollback"]);
+    }
+    #[test]
+    fn read_preconditions_and_plan_integrity_reject_before_publication() {
+        let mut req = request(true);
+        req.plan_integrity_error = Some("plan_sha256 mismatch".into());
+        let err = preflight(
+            &EmptyRepo { cancelled: false },
+            req,
+            operations(),
+            [],
+            "live",
+            "contract",
+        )
+        .unwrap();
+        assert!(matches!(err, Err(Rejection::Precondition(msg)) if msg.contains("plan_sha256")));
+
+        let missing_exists = preflight(
+            &EmptyRepo { cancelled: false },
+            request(true),
+            operations(),
+            [ReadPrecondition {
+                raw_path: Some("runtime/crates/shared/clock/domain/src/lib.rs"),
+                kind: ReadPreconditionKind::ExistsRegularFile,
+            }],
+            "live",
+            "contract",
+        )
+        .unwrap();
+        assert!(
+            matches!(missing_exists, Err(Rejection::Precondition(msg)) if msg.contains("missing regular file"))
+        );
+
+        let sha = "a".repeat(64);
+        let missing_exact = preflight(
+            &EmptyRepo { cancelled: false },
+            request(true),
+            operations(),
+            [ReadPrecondition {
+                raw_path: Some("runtime/Cargo.toml"),
+                kind: ReadPreconditionKind::ExactSha256(Constraint::Text(&sha)),
+            }],
+            "live",
+            "contract",
+        )
+        .unwrap();
+        assert!(
+            matches!(missing_exact, Err(Rejection::Precondition(msg)) if msg.contains("missing file"))
+        );
     }
 }

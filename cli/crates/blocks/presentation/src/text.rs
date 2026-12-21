@@ -86,15 +86,22 @@ pub fn render_manifest(m: &BlockManifest) -> String {
 
 pub fn render_plan(plan: &BlockInstallPlan) -> String {
     let mut out = format!(
-        "[PREVIEW hachi.change_plan/v1] target={} workspace={} block={} create={} update={} noop={} conflicts={}\n",
+        "[PREVIEW hachi.change_plan/v1] target={} workspace={} block={} create={} update={} noop={} conflicts={} plan_sha256={}\n",
         plan.target,
         plan.workspace_root,
         plan.requested_block,
         plan.summary.create,
         plan.summary.update,
         plan.summary.noop,
-        plan.summary.conflicts
+        plan.summary.conflicts,
+        plan.plan_sha256
     );
+    if !plan.coordinated_lock_keys.is_empty() {
+        out.push_str(&format!(
+            "  coordinated_lock_keys: [{}]\n",
+            plan.coordinated_lock_keys.join(", ")
+        ));
+    }
     for conflict in &plan.conflicts {
         out.push_str(&format!(
             "  CONFLICT [{}] {}: {}\n",
