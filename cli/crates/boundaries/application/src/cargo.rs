@@ -136,6 +136,9 @@ pub fn evaluate<'a>(
         }
         for dep in &m.dependencies {
             let edge = index.resolve(dir, m, dep);
+            if m.native_cli && dep.kind != Kind::Workspace && edge.effective.name == "uniffi" {
+                report(dep.line, "the native SDK CLI cannot link UniFFI".into());
+            }
             if std::ptr::eq(edge.effective, dep) {
                 for message in cargo::path_findings(dir, dep, rules, artifact) {
                     report(dep.line, message);

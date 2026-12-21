@@ -2,6 +2,7 @@
 //! tables. Invoking cargo metadata here would evaluate the consumer's config.
 mod manifest;
 mod sanctions;
+mod sdk;
 use crate::inspect::Snapshot;
 use boundaries_domain::{
     Finding,
@@ -16,6 +17,7 @@ pub fn is_input(path: &str) -> bool {
         && !path.starts_with("sdk/fuzz/")
         && !boundaries_domain::registry::is_configuration(path))
         || sanctions::is_input(path)
+        || sdk::descriptor(path)
 }
 
 fn source_references(
@@ -82,7 +84,7 @@ pub fn check<'a>(
             });
             continue;
         }
-        if !is_input(path) {
+        if !is_input(path) || sdk::descriptor(path) {
             continue;
         }
         if sanctions::is_input(path) {
@@ -94,14 +96,9 @@ pub fn check<'a>(
             }
             continue;
         }
-        match manifest::read(
-            source,
-            path,
-            snapshot.root,
-            snapshot.links,
-            current,
-            |issue| findings.push((path.as_str(), issue)),
-        ) {
+        match manifest::read(source, path, snapshot, present, rules, |issue| {
+            findings.push((path.as_str(), issue))
+        }) {
             Ok(m) => {
                 manifests.insert(path.as_str(), m);
             }
