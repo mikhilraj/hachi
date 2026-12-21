@@ -11,7 +11,8 @@ void check_sdk(void) {
     assert(lib_sdk_create(&bad, &sdk) == LIB_STATUS_UNAVAILABLE && sdk == NULL);
     assert(lib_sdk_create(&cfg, &sdk) == LIB_STATUS_OK && sdk != NULL);
     lib_resource_surface_t *surface = lib_sdk_resource_surface(sdk);
-    char bytes[7] = "-------";
+    char bytes[7];
+    memset(bytes, '-', sizeof bytes);
     lib_resource_view_t view = {bytes, 5, 17, false};
     lib_error_t error;
     assert(lib_resource_surface_get(NULL, "sample", 6, &view, NULL) == LIB_STATUS_INVALID_ARGUMENT);
