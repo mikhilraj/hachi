@@ -190,6 +190,36 @@ fn replay(case: &Json, inventory: &Inventory) -> Vec<String> {
 }
 
 #[test]
+fn only_rust_sdk_consumers_need_the_rust_sdk_module_declaration() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let inventory = Inventory::open(root, &root.join("examples/library-runtime")).unwrap();
+    let path = "product/contracts/rust-sdk-modules.toml";
+    let mut ctx = inventory.primary();
+    assert!(ctx.app_files.remove(path));
+    ctx.files.remove(path);
+    ctx.citation_files.remove(path);
+    ctx.toml.remove(path);
+    let report = compliance_rows(&ctx);
+    assert!(report.passed(), "{:?}", report.failures);
+
+    // The same omission must still fail when the SDK's own prompts are active.
+    let sdk = configuration_infrastructure::context::Document::parse(
+        "[targets]\nactive = ['_cross_target', 'rust-sdk']".to_owned(),
+    )
+    .unwrap();
+    ctx.toml.insert("product/product.toml", &sdk);
+    let report = compliance_rows(&ctx);
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|failure| failure.starts_with("rust-sdk/") && failure.contains(path)),
+        "{:?}",
+        report.failures
+    );
+}
+
+#[test]
 fn configuration_reports_match_archived_fixtures() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut cached = None;
