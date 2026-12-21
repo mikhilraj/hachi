@@ -42,6 +42,10 @@ pub const ENV_OFFLINE: &str = "HACHI_OFFLINE";
 /// Maximum bytes accepted from `git ls-tree -r -z <commit>` (~300k files).
 const MAX_LS_TREE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Keep the open directory chain and the prefixes recorded for a new export bounded, matching
+/// the query walk. The root is at depth zero. Older entries still need to be removable.
+const MAX_EXPORT_DIRECTORY_DEPTH: usize = 128;
+
 /// Safety cap when reading a `.meta/<entry_key>.json` file (a few hundred bytes when genuine).
 const MAX_META_BYTES: u64 = 64 * 1024;
 
@@ -321,23 +325,17 @@ fn excluded_from_export(parent_rel: &str, name: &str) -> bool {
 fn tree_sha256_of(root: &Dir, kind: TreeKind) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
-    hash_dir(root, "", kind, &mut hasher, &mut buf)?;
+    hash_dir(root, kind, &mut hasher, &mut buf)?;
     Ok(finalize_hex(hasher))
 }
 
-/// Feed every regular file below `dir` (whose tree-relative path is `rel_dir`) into the digest.
-///
-/// Files are hashed in the lexicographic order of their full POSIX relative paths. Below a
-/// directory every path continues with `/`, so ordering a directory's entries by name, with `/`
-/// appended to the names of subdirectories, makes this depth-first walk visit the files in
-/// exactly that order while only the directories on the current path are held open.
-fn hash_dir(
+/// List one directory in digest order. Each path below a subdirectory continues with `/`,
+/// so its name sorts as if it ended with that separator.
+fn digest_entries(
     dir: &Dir,
     rel_dir: &str,
     kind: TreeKind,
-    hasher: &mut Sha256,
-    buf: &mut [u8],
-) -> Result<()> {
+) -> Result<std::vec::IntoIter<(String, bool)>> {
     check_cancelled()?;
     if kind == TreeKind::Published && dir.is_writable()? {
         return Err(writable_entry(dir.path()));
@@ -390,9 +388,21 @@ fn hash_dir(
         )));
     }
     entries.sort_by(digest_order);
+    Ok(entries.into_iter())
+}
 
-    for (name, is_dir) in entries {
+/// Hash files in lexicographic order of their full POSIX relative paths. Hold only the
+/// current chain of directories, with one heap frame per directory instead of recursing.
+/// The first frame borrows the root so it needs no duplicate descriptor.
+fn hash_dir(root: &Dir, kind: TreeKind, hasher: &mut Sha256, buf: &mut [u8]) -> Result<()> {
+    let mut walk = vec![(None, String::new(), digest_entries(root, "", kind)?)];
+    while let Some((opened, rel_dir, entries)) = walk.last_mut() {
+        let Some((name, is_dir)) = entries.next() else {
+            walk.pop();
+            continue;
+        };
         check_cancelled()?;
+        let dir = opened.as_ref().unwrap_or(root);
         let rel = join_rel(rel_dir, &name);
         let path = dir.path().join(&name);
         if is_dir {
@@ -402,7 +412,8 @@ fn hash_dir(
                     path.display()
                 ))
             })?;
-            hash_dir(&sub, &rel, kind, hasher, buf)?;
+            let children = digest_entries(&sub, &rel, kind)?;
+            walk.push((Some(sub), rel, children));
         } else {
             let (file, len) = dir
                 .open_file(&name)?
@@ -1263,6 +1274,20 @@ struct TreeBlob {
     size: u64,
 }
 
+fn check_export_depth(path: &str) -> Result<()> {
+    // One component after the directory chain is the file name.
+    if path
+        .split('/')
+        .nth(MAX_EXPORT_DIRECTORY_DEPTH + 1)
+        .is_some()
+    {
+        return Err(HachiError::StackTree(format!(
+            "refusing to export a path nested more than {MAX_EXPORT_DIRECTORY_DEPTH} directories deep"
+        )));
+    }
+    Ok(())
+}
+
 /// List the files of `commit`'s tree to export.
 ///
 /// Entries that must never reach the cache are refused before anything is written: git-committed
@@ -1382,6 +1407,7 @@ fn list_tree_blobs(
         if excluded {
             continue;
         }
+        check_export_depth(path)?;
         // Refused before any blob is written, so an oversized tree never fills the cache volume.
         total = total.saturating_add(size);
         if total > max_total_bytes {
@@ -1739,6 +1765,7 @@ impl<'a> ExportTree<'a> {
     /// `rel`, means the file system merged two spellings (for example by Unicode normalization),
     /// which is refused rather than written into.
     fn create_file(&mut self, rel: &str, executable: bool) -> Result<File> {
+        check_export_depth(rel)?;
         let mut components: Vec<&str> = rel.split('/').collect();
         let name = components.pop().unwrap_or_default();
         let kept = self
@@ -1969,13 +1996,25 @@ pub fn set_read_only_recursive(root: &Path) -> Result<()> {
     make_tree_read_only(&Dir::open(root)?)
 }
 
-fn make_tree_read_only(dir: &Dir) -> Result<()> {
-    for raw in dir.entry_names()? {
+fn make_tree_read_only(root: &Dir) -> Result<()> {
+    // Keep the directory open until its last child has been processed. Early errors drop the
+    // flat list of handles without unwinding a native call stack proportional to tree depth.
+    check_cancelled()?;
+    let mut walk = vec![(None, root.entry_names()?.into_iter())];
+    while let Some((opened, entries)) = walk.last_mut() {
+        check_cancelled()?;
+        let dir = opened.as_ref().unwrap_or(root);
+        let Some(raw) = entries.next() else {
+            require_read_only(dir.path(), dir.make_read_only()?)?;
+            walk.pop();
+            continue;
+        };
         let name = utf8_component(&raw, dir.path())?;
         match dir.kind(name)? {
             Some(EntryKind::Dir) => {
                 if let Some(sub) = dir.open_dir(name)? {
-                    make_tree_read_only(&sub)?;
+                    let children = sub.entry_names()?.into_iter();
+                    walk.push((Some(sub), children));
                 }
             }
             Some(EntryKind::File) => {
@@ -1985,7 +2024,7 @@ fn make_tree_read_only(dir: &Dir) -> Result<()> {
             Some(EntryKind::Symlink | EntryKind::Other) | None => {}
         }
     }
-    require_read_only(dir.path(), dir.make_read_only()?)
+    Ok(())
 }
 
 /// Make the directory at `path` (never a symlink) read-only itself (see [`Dir::make_read_only`]).
@@ -2373,6 +2412,45 @@ mod tests {
             exported_tree_sha256(&root).expect("exported digest"),
             expected
         );
+        remove_read_only_tree(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn bounded_exports_hash_and_publish_on_a_small_stack() {
+        use std::io::Write as _;
+
+        let root = scratch("deep-export");
+        let held = Dir::open(&root).expect("open");
+        let prefix = "d/".repeat(MAX_EXPORT_DIRECTORY_DEPTH);
+        let rel = format!("{prefix}leaf");
+        let mut tree = ExportTree::new(&held);
+        let err = tree
+            .create_file(&format!("{prefix}d/leaf"), false)
+            .expect_err("one directory beyond the export limit");
+        assert!(matches!(err, HachiError::StackTree(_)), "{err}");
+        assert!(held.entry_names().expect("names").is_empty());
+        tree.create_file(&rel, false)
+            .expect("at the export limit")
+            .write_all(b"content")
+            .expect("write");
+        drop(tree);
+        let expected = digest_as_previously_computed(&[(&rel, "content")]);
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                assert_eq!(
+                    tree_sha256_of(&held, TreeKind::Export).expect("digest"),
+                    expected
+                );
+                make_tree_read_only(&held).expect("publish read-only");
+                assert_eq!(
+                    tree_sha256_of(&held, TreeKind::Published).expect("verify"),
+                    expected
+                );
+            })
+            .expect("spawn")
+            .join()
+            .expect("deep walk");
         remove_read_only_tree(&root).expect("cleanup");
     }
 
@@ -3320,6 +3398,26 @@ mod tests {
             !err.contains("cached-user") && !err.contains("pinned-user"),
             "{err}"
         );
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn cancelling_publication_still_allows_stage_cleanup() {
+        use std::sync::atomic::AtomicBool;
+
+        let base = scratch("cancel-publish");
+        let staging = Dir::open(&base).expect("open staging");
+        let stage = staging.create_dir("stage", false).expect("mkdir");
+        stage.create_file("file", false).expect("file");
+        let _scope = CancelScope::enter(Arc::new(AtomicBool::new(true)));
+        assert!(matches!(
+            make_tree_read_only(&stage),
+            Err(HachiError::Cancelled)
+        ));
+        drop(stage);
+        staging.remove_tree("stage").expect("rollback");
+        assert!(staging.entry_names().expect("names").is_empty());
+        drop(staging);
         remove_read_only_tree(&base).expect("cleanup");
     }
 

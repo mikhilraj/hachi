@@ -83,8 +83,27 @@ pub fn parse(repo: &str, layout: &str) -> Result<Registry, String> {
             ))
         })
         .collect::<Result<_, String>>()?;
+    let sdk_packaging = match table
+        .get("workspaces")
+        .and_then(|v| v.get("sdk"))
+        .and_then(|v| v.get("native_cli"))
+    {
+        None => false,
+        Some(v)
+            if v.get("policy").and_then(Value::as_str)
+                == Some(boundaries_domain::cargo::sdk::NATIVE_CLI_POLICY) =>
+        {
+            true
+        }
+        Some(_) => {
+            return Err(format!(
+                "{REPO}: unsupported workspaces.sdk.native_cli.policy"
+            ));
+        }
+    };
     Ok(Registry {
         module_policy,
+        sdk_packaging,
         roots,
         top_level,
         reserved,
@@ -123,6 +142,15 @@ mod tests {
         assert!(r.allows("wear-app", "kotlin-sdk"));
         assert!(!r.allows("kotlin-sdk", "wear-app"));
         assert_eq!(r.owner("README.md.bak"), None);
+    }
+
+    #[test]
+    fn sdk_packaging_follows_the_pinned_registry() {
+        assert!(parse(REPOSITORY, LAYOUT_RULE).unwrap().sdk_packaging);
+        let old = REPOSITORY.replace("[workspaces.sdk.native_cli]", "[workspaces.sdk.unrelated]");
+        assert!(!parse(&old, LAYOUT_RULE).unwrap().sdk_packaging);
+        let unknown = REPOSITORY.replace("native-cli-v1", "native-cli-v2");
+        assert!(parse(&unknown, LAYOUT_RULE).is_err());
     }
 
     #[test]

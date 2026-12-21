@@ -13,6 +13,8 @@ pub enum ModulePolicy {
 #[derive(Debug)]
 pub struct Registry {
     pub module_policy: ModulePolicy,
+    /// Earlier pins delegated SDK package checks to the compliance review.
+    pub sdk_packaging: bool,
     pub roots: BTreeMap<String, String>,
     pub top_level: BTreeSet<String>,
     pub reserved: BTreeSet<String>,

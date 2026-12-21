@@ -13,7 +13,7 @@ struct Reader<'a> {
     out: Manifest,
 }
 
-fn item<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a dyn TableLike> {
+pub(super) fn item<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a dyn TableLike> {
     table.get(key).and_then(Item::as_table_like)
 }
 
@@ -146,11 +146,14 @@ impl Reader<'_> {
 pub(super) fn read(
     text: &str,
     path: &str,
-    root: &str,
-    links: &dyn crate::paths::Links,
-    current: bool,
-    report: impl FnMut(Finding),
+    snapshot: &crate::inspect::Snapshot<'_>,
+    present: &std::collections::BTreeSet<String>,
+    rules: &boundaries_domain::registry::Registry,
+    mut report: impl FnMut(Finding),
 ) -> Result<Manifest, Finding> {
+    let root = snapshot.root;
+    let links = snapshot.links;
+    let current = rules.module_policy == boundaries_domain::registry::ModulePolicy::DddV1;
     let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
     let mut r = Reader {
         dir,
@@ -165,7 +168,22 @@ pub(super) fn read(
     })?;
     let top = doc.as_table();
     if current {
-        r.targets(top, report);
+        r.targets(top, &mut report);
+        if path == "sdk/Cargo.toml" && rules.sdk_packaging {
+            // Keep inspecting dependency ownership even if packaging is invalid.
+            match super::sdk::native_cli(snapshot.sources) {
+                Ok(native) => {
+                    r.out.native_cli = native;
+                    if let Err(message) = super::sdk::root(top).check(native, present) {
+                        report(Finding {
+                            line: 0,
+                            message: message.into(),
+                        });
+                    }
+                }
+                Err(message) => report(Finding { line: 0, message }),
+            }
+        }
     }
     if let Some(package) = item(top, "package") {
         r.out.package = r.field(package, "name", 1)?;

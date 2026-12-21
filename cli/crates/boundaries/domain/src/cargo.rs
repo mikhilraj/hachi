@@ -2,6 +2,7 @@
 //! for version-only contracts and cannot override the physical destination.
 mod layout;
 mod owners;
+pub mod sdk;
 mod wire;
 
 use crate::registry::{ModulePolicy, Registry};
@@ -39,6 +40,7 @@ pub struct Manifest {
     pub package: Option<String>,
     pub lib: Option<String>,
     pub is_workspace: bool,
+    pub native_cli: bool,
     pub workspace: Option<String>,
     pub dependencies: Vec<Dependency>,
 }

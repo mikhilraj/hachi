@@ -1,5 +1,5 @@
 //! Serialize complete response frames under one lock after checking cancellations.
-use super::InFlight;
+use super::{FlightGuard, InFlight};
 use crate::MAX_RESPONSE_BYTES;
 use crate::encoding::encode_response;
 use shared_kernel_domain::error::{HachiError, Result};
@@ -51,14 +51,29 @@ impl ResponseFrame {
 pub(super) struct SharedWriter<'a, W> {
     pub(super) hub: &'a InFlight,
     pub(super) inner: Mutex<W>,
+    #[cfg(test)]
+    pub(super) before_lock: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl<W: Write> SharedWriter<'_, W> {
-    pub(super) fn write_frame(&self, frame: ResponseFrame) -> Result<()> {
+    pub(super) fn write_frame(
+        &self,
+        frame: ResponseFrame,
+        guard: Option<&mut FlightGuard<'_>>,
+    ) -> Result<()> {
         if frame.replies.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        if let Some(tx) = &self.before_lock {
+            let _ = tx.send(());
+        }
         let mut writer = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        // While queued, IDs must still reject duplicates and receive cancellations.
+        // Only a worker's final frame retires them, never a progress notification.
+        if let Some(guard) = guard {
+            guard.start_writing();
+        }
         frame.write_to(&mut *writer)
     }
 }
@@ -69,7 +84,7 @@ pub(super) fn emit<W: Write>(out: &SharedWriter<W>, resp: &Value) -> Result<()> 
         replies: Vec::new(),
     };
     frame.push(resp, MAX_RESPONSE_BYTES, None);
-    out.write_frame(frame)
+    out.write_frame(frame, None)
 }
 
 fn write_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> Result<()> {

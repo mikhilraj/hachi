@@ -455,6 +455,26 @@ generated paths, conditional inline module bases and custom target bodies
 outside these trees to the product build. The manifest check still verifies
 explicit target paths.
 
+The Rust SDK defaults to the `{project}-core` FFI library. For a native Rust
+library with one CLI, put this in `product/contracts/rust-sdk-modules.toml`
+under the active configuration directory.
+
+```toml
+[packaging]
+native_cli = true
+```
+
+In `sdk/Cargo.toml`, set `package.name` to `{project}-sdk` and
+`package.autobins` to `false`. Set `lib.path` to `src/lib.rs`. Omit
+`crate-type` or choose only `lib` or `rlib`. Declare exactly one `[[bin]]`
+named `{project}-cli` at `src/main.rs`.
+Track both files and keep both entry points thin. Put command parsing and
+output formatting in `crates/{module}/presentation/`. The same layer and
+dependency owner checks apply. Use the modules the product declares.
+Omit the FFI scaffolding, generated bindings and FFI artefact jobs. This
+profile forbids `src/bin/`, `cabi` and `cli` features, direct UniFFI dependencies,
+FFI exports and binding generators.
+
 An SDK can keep optional host dependencies in a separate Cargo workspace at
 `sdk/host/`. For example, `sdk/host/crates/orders/infrastructure/` can implement
 a port in `sdk/crates/orders/domain/`. The host uses the same module declarations,

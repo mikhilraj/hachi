@@ -212,6 +212,45 @@ In `46e0f767`, the section index records which sections contain each term. The J
 
 The local session used a small fixture. Its 264 repeat requests per build took 4.29 → 3.42 ms at the median and 5.23 → 4.16 ms at p95. First pack median improved from 137.22 to 131.00 ms, while p95 increased from 144.08 to 157.57 ms. Use the verified-pin measurements above for the cost of a complete stack.
 
+### Bounded traversal and response publication
+
+The TypeScript template renderer now tracks one parenthesized span at a time.
+It indexes opening brackets, skips empty elements without recording each comma
+and walks nested patterns in source order. Up to 64 group records use 2 KiB of
+fixed scratch space on a 64-bit host. Larger spans use a heap buffer sized to
+the number of opening brackets. The inline threshold belongs to the renderer.
+It is independent of the file size limit and the maximum accepted syntax depth.
+
+The comparison used Rust 1.97.1 on Apple silicon, 83 TypeScript template bodies
+and nine interleaved release timing rounds. The table covers binding discovery
+alone. Memory is the sum of the individual bodies’ peak live Rust allocations,
+including result sets. It is not a process memory measurement.
+
+| Scanner | Median time per corpus | Allocation calls | Sum of individual peaks |
+|---|---:|---:|---:|
+| Recursive baseline at `9beed7f9` | 439 µs | 103 | 7,136 bytes |
+| Iterative with a file-wide group index | 773 µs | 362 | 155,455 bytes |
+| Iterative with span-local storage | 564 µs | 25 | 6,784 bytes |
+
+The recursive baseline was faster on ordinary inputs. The iterative scanner
+handles 16,384 levels of destructuring on a 128 KiB test thread. The binding
+sets matched the baseline across the corpus and one million generated cases.
+Retest ordinary work and the threshold boundaries together when changing the
+representation. Run `cargo test --locked --manifest-path cli/Cargo.toml -p catalog-infrastructure typescript_`
+to check aliases, elisions, defaults, small stacks and the heap transition.
+
+Cache hashing, read-only publication and removal use explicit worklists.
+New Git exports accept up to 128 directory components before the filename.
+Existing entries remain eligible for cleanup. The walk keeps the current
+chain of directory handles open, subject to OS descriptor limits. Tests compare
+the digest in full path order, exercise both cleanup implementations and check
+that cancellation can still remove a partially published tree.
+
+An MCP request keeps its ID and cancellation flag while waiting for the output
+lock. The worker retires its ID when it owns the writer and begins publishing
+its final frame. The queued-output test holds that lock and checks individual
+and batch replies, duplicate IDs and cancellation without depending on timing.
+
 ## Repeating the checks
 
 Build a release binary for each candidate in a separate checkout. Use one fixed, compatible stack as the input to both. For a quick supervised comparison run these commands at the root of that input checkout, with `binary` set to the absolute path of the binary under test.

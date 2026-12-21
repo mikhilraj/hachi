@@ -104,6 +104,38 @@ pub const C_ABI: &str = "_cross_target/design-rules/contracts/c-abi-contract.tom
 pub const ERROR_CODES: &str = "_cross_target/design-rules/contracts/error-code-registry.toml";
 pub const PROVIDERS: &str = "product/contracts/providers.toml";
 
+pub const ERROR_CODE_FIELDS: [&str; 8] = [
+    "code",
+    "c_status",
+    "meaning",
+    "origin",
+    "transport",
+    "http_status",
+    "retired",
+    "since",
+];
+
+/// Only an explicit IPC-only product code can opt a server error out of HTTP.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorDelivery {
+    Http,
+    Ipc,
+    DeviceOrPlan,
+}
+
+pub fn error_delivery(
+    origin: &str,
+    transport: Option<&str>,
+) -> Result<ErrorDelivery, &'static str> {
+    match (origin, transport) {
+        ("server" | "both", None) => Ok(ErrorDelivery::Http),
+        ("server" | "both", Some("ipc")) => Ok(ErrorDelivery::Ipc),
+        ("device" | "plan", None) => Ok(ErrorDelivery::DeviceOrPlan),
+        ("server" | "both" | "device" | "plan", _) => Err("transport"),
+        _ => Err("origin"),
+    }
+}
+
 pub fn upper_snake(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
         && name.split('_').all(|word| {
