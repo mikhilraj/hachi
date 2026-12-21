@@ -4639,13 +4639,26 @@ pub(crate) fn validate_lock_row_structural_wiring(
 
     // 1. Verify `[workspace].members`, local `[workspace.dependencies]` keys & exact paths,
     //    and `[package]` name + explicit edition validity for every generated crate!
+    let mut owner_unobserved = false;
     for (member, pkg_name) in &expected_members {
         let member_cargo = join_workspace_rel_path(ws_root, &format!("{member}/Cargo.toml"));
-        if !is_declared_workspace_member(member, wiring) {
+        let declared = is_declared_workspace_member(member, wiring);
+        // Cargo may promote an undeclared path dependency. Check any observed
+        // member as usual, even when its explicit declaration is missing.
+        let unobserved = !declared
+            && !wiring.workspace_members.contains(member)
+            && !wiring.crate_packages.contains_key(member)
+            && !wiring.crate_dep_edges.contains_key(member);
+        if !declared {
+            let detail = if unobserved {
+                ". Package metadata and dependency edges were not inspected as a workspace member"
+            } else {
+                ""
+            };
             issues.push((
                 ws_cargo.clone(),
                 "missing_workspace_member".into(),
-                format!("{ws_cargo} [workspace].members is missing '{member}'"),
+                format!("{ws_cargo} [workspace].members is missing '{member}'{detail}"),
             ));
         }
 
@@ -4668,6 +4681,10 @@ pub(crate) fn validate_lock_row_structural_wiring(
             }
         }
 
+        if unobserved {
+            owner_unobserved |= member == &owner_path;
+            continue;
+        }
         match wiring.crate_packages.get(member) {
             None => {
                 issues.push((
@@ -4880,7 +4897,9 @@ pub(crate) fn validate_lock_row_structural_wiring(
             format!("{owner_cargo} has unexpected build-dependencies: {owner_build_edges:?}"),
         ));
     }
-    if let Some(port_pkg) = expected_port_pkg {
+    if let Some(port_pkg) = expected_port_pkg
+        && !owner_unobserved
+    {
         let port_edges: Vec<_> = owner_edges
             .iter()
             .filter(|e| e.kind == CrateDepKind::Normal && e.key == port_pkg)
@@ -5071,7 +5090,7 @@ pub(crate) fn validate_lock_row_structural_wiring(
                 ref_pkg,
                 &expected_normal,
                 &expected_by_cfg,
-                true,
+                !owner_unobserved,
                 wiring,
             ) {
                 issues.push((path, "reference_edge_conflict".into(), message));

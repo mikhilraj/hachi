@@ -30114,6 +30114,24 @@ fn retained_row_structural_invariants_block_before_writes_and_preserve_drift_and
         );
     };
 
+    let verify_clock = |repo: &Path, expected_ok: bool| -> Value {
+        let (ok, out, err) = run_hachi(
+            repo,
+            &[
+                "blocks",
+                "verify",
+                "--extra-catalog",
+                &clock_cat_str,
+                "--cache-dir",
+                &clock_dist_str,
+                "--format",
+                "json",
+            ],
+        );
+        assert_eq!(ok, expected_ok, "{out}\n{err}");
+        serde_json::from_str(&out).unwrap()
+    };
+
     // Helper: deliberately repair `rust-clock` inside its own closure and verify recovery.
     let assert_clock_deliberate_repair_passes = |repo: &Path, label: &str| {
         let (ok_rep, out_rep, err_rep) = run_hachi(
@@ -30139,23 +30157,7 @@ fn retained_row_structural_invariants_block_before_writes_and_preserve_drift_and
             ok_rep,
             "{label}: deliberate repair of rust-clock MUST succeed:\n{out_rep}\n{err_rep}"
         );
-        let (ok_v, out_v, err_v) = run_hachi(
-            repo,
-            &[
-                "blocks",
-                "verify",
-                "--extra-catalog",
-                &clock_cat_str,
-                "--cache-dir",
-                &clock_dist_str,
-                "--format",
-                "json",
-            ],
-        );
-        assert!(
-            ok_v,
-            "{label}: verify after deliberate repair MUST pass:\n{out_v}\n{err_v}"
-        );
+        assert_eq!(verify_clock(repo, true)["ok"], true, "{label}");
         assert!(run_cargo_metadata_offline(&repo.join("sdk")).0);
     };
 
@@ -30186,7 +30188,40 @@ fn retained_row_structural_invariants_block_before_writes_and_preserve_drift_and
         let mutated = raw.replace(", \"crates/shared/clock/infrastructure\"", "");
         assert_ne!(raw, mutated);
         write_file(&repo.join("sdk/Cargo.toml"), &mutated);
+        let report = verify_clock(&repo, false);
+        assert_eq!(report["wiring_drift_count"], 1, "{report}");
+        let issue = report["blocks"][0]["wiring_issues"][0].as_str().unwrap();
+        assert!(issue.contains("[workspace].members is missing"), "{report}");
+        assert!(issue.contains("not inspected"), "{report}");
+        assert_eq!(report["missing_files"], 0);
+        assert_eq!(report["modified_files"], 0);
         assert_obs_blocked_no_writes(&repo, "missing-workspace-member-infra");
+
+        // A path dependency promotes the undeclared owner back into the workspace.
+        // Its package name and port dependency are then available for inspection.
+        let app = repo.join("sdk/app/Cargo.toml");
+        let app_raw = fs::read_to_string(&app).unwrap();
+        write_file(
+            &app,
+            &format!("{app_raw}\n[dependencies]\nshared-clock-infrastructure.workspace = true\n"),
+        );
+        let owner = repo.join("sdk/crates/shared/clock/infrastructure/Cargo.toml");
+        let owner_raw = fs::read_to_string(&owner).unwrap();
+        let broken = owner_raw
+            .replace("shared-clock-infrastructure", "wrong-name")
+            .replace("shared-clock-domain = { workspace = true }", "");
+        write_file(&owner, &broken);
+        let report = verify_clock(&repo, false);
+        let issues = report["blocks"][0]["wiring_issues"].to_string();
+        assert!(
+            issues.contains("[workspace].members is missing"),
+            "{report}"
+        );
+        assert!(!issues.contains("not inspected"), "{report}");
+        assert!(issues.contains("[package].name 'wrong-name'"), "{report}");
+        assert!(issues.contains("exactly one dependency edge"), "{report}");
+        write_file(&app, &app_raw);
+        write_file(&owner, &owner_raw);
         assert_clock_deliberate_repair_passes(&repo, "missing-workspace-member-infra");
     }
 
